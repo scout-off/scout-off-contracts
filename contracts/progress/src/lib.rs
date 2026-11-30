@@ -8,7 +8,7 @@ pub use errors::ProgressError;
 use scoutchain_shared_types::{
     require_admin, safe_math::safe_add_u32, write_wiring_link, ContractHealth, ProgressLevel,
 };
-pub use types::{DataKey, HistoryProofStep, ProgressEntry, ProgressWiringState};
+pub use types::{DataKey, HistoryProofStep, ProgressEntry, ProgressWiringState, PurgeStatus};
 
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
@@ -971,6 +971,192 @@ impl ProgressContract {
             initialized,
             paused,
             pay_to_contact_paused: false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // GDPR erasure (issue #1781)
+    // -------------------------------------------------------------------------
+
+    /// Remove all on-chain data for `player_id` in a bounded page of work.
+    ///
+    /// Each call deletes up to `PURGE_PAGE_SIZE` entries beginning at the
+    /// stored cursor, then persists the new cursor so the next call resumes
+    /// exactly where this one left off.  A wrong caller-supplied cursor can
+    /// never skip entries: the function ignores the argument and always uses
+    /// the stored cursor.
+    ///
+    /// **First call** (no cursor stored yet):
+    /// - writes `PurgeCursor(player_id) = 0`
+    /// - emits `player_purge_started`
+    /// - removes scalar keys (PlayerLevel, HistoryCounter, HistoryRoot,
+    ///   HistoryVec)
+    /// - advances the cursor to 1 and continues removing HistoryEntry /
+    ///   HistoryPage records
+    ///
+    /// **Subsequent calls** resume from the stored cursor.
+    ///
+    /// **Last page**: emits `player_data_purged` (entries_removed, more=false)
+    /// then `player_purge_completed`, writes `PurgeCompleted(player_id)`,
+    /// and removes the cursor key.
+    ///
+    /// Admin-only.
+    pub fn purge_player_data(
+        env: Env,
+        admin: Address,
+        player_id: u64,
+    ) -> Result<(), ProgressError> {
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+
+        // Long TTL for purge tracking keys — auditors need this.
+        const PURGE_TTL: u32 = 518_400;
+        // Entries removed per call (bounded CPU cost).
+        const PURGE_PAGE_SIZE: u32 = 20;
+
+        // Reject if already completed.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCompleted(player_id))
+        {
+            // Already fully purged — idempotent success.
+            return Ok(());
+        }
+
+        let is_first_call = !env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCursor(player_id));
+
+        if is_first_call {
+            // Persist cursor = 0 and emit start event.
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCursor(player_id), &0u32);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCursor(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+            events::player_purge_started(&env, &admin, player_id);
+
+            // Remove scalar (non-indexed) keys on the first page.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PlayerLevel(player_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::HistoryCounter(player_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::HistoryRoot(player_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::HistoryVec(player_id));
+        }
+
+        let cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+
+        // Count how many history entries there were before we started.
+        // After the scalar removal we can no longer read HistoryCounter, so
+        // we probe HistoryEntry keys directly instead.
+        // We scan from cursor+1 upward, deleting up to PURGE_PAGE_SIZE entries.
+        let mut removed: u32 = 0;
+        let mut next_cursor = cursor;
+
+        for idx in (cursor + 1)..=(cursor + PURGE_PAGE_SIZE * 2 + 50) {
+            if removed >= PURGE_PAGE_SIZE {
+                break;
+            }
+            let entry_key = DataKey::HistoryEntry(player_id, idx);
+            if env.storage().persistent().has(&entry_key) {
+                env.storage().persistent().remove(&entry_key);
+                removed = removed.saturating_add(1);
+                next_cursor = idx;
+            } else {
+                // Check pages too.
+                let page_key = DataKey::HistoryPage(player_id, idx - 1);
+                if env.storage().persistent().has(&page_key) {
+                    env.storage().persistent().remove(&page_key);
+                    removed = removed.saturating_add(1);
+                    next_cursor = idx;
+                } else {
+                    // No entry at this index — we've exhausted the history.
+                    next_cursor = idx;
+                    break;
+                }
+            }
+        }
+
+        // Determine whether more work remains by probing beyond next_cursor.
+        let more = env
+            .storage()
+            .persistent()
+            .has(&DataKey::HistoryEntry(player_id, next_cursor + 1))
+            || env
+                .storage()
+                .persistent()
+                .has(&DataKey::HistoryPage(player_id, next_cursor));
+
+        events::player_data_purged(&env, &admin, player_id, removed, more);
+
+        if more {
+            // Persist the new cursor for the next call.
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCursor(player_id), &next_cursor);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCursor(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+        } else {
+            // All entries removed.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PurgeCursor(player_id));
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCompleted(player_id), &true);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCompleted(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+            events::player_purge_completed(&env, &admin, player_id);
+        }
+
+        Ok(())
+    }
+
+    /// Return the current erasure status for `player_id` on this contract.
+    ///
+    /// - `started`   — true once `purge_player_data` has been called at least once.
+    /// - `cursor`    — index at which the next page will resume; 0 if not started.
+    /// - `completed` — true once all data has been removed.
+    pub fn get_purge_status(env: Env, player_id: u64) -> PurgeStatus {
+        let completed = env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCompleted(player_id));
+        let cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+        let started = completed
+            || env
+                .storage()
+                .persistent()
+                .has(&DataKey::PurgeCursor(player_id));
+        PurgeStatus {
+            started,
+            cursor,
+            completed,
         }
     }
 

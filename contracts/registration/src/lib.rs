@@ -15,7 +15,7 @@ use types::{
 };
 
 pub use errors::ScoutChainError;
-pub use types::{MigrationAuthorization, MigrationRole};
+pub use types::{ErasureStatus, ContractPurgeStatus, MigrationAuthorization, MigrationRole};
 // `PlayerVitals` is an *input* type of the public `register_player` function, so
 // it must be nameable by external callers (integration tests, generated
 // clients). Re-export it at the crate root; this also brings it into local
@@ -37,6 +37,27 @@ mod progress_contract {
     #[allow(dead_code)]
     pub trait ProgressContractClient {
         fn get_level(env: Env, player_id: u64) -> ProgressLevel;
+    }
+}
+
+// Minimal cross-contract client stubs for reading purge status from the
+// three purging contracts (progress, verification, scout_access).
+// Used only by `get_erasure_status`; calls are read-only.
+mod purge_client {
+    use soroban_sdk::{contractclient, contracttype, Env};
+
+    #[contracttype]
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PurgeStatus {
+        pub started: bool,
+        pub cursor: u32,
+        pub completed: bool,
+    }
+
+    #[contractclient(name = "Client")]
+    #[allow(dead_code)]
+    pub trait PurgeContractClient {
+        fn get_purge_status(env: Env, player_id: u64) -> PurgeStatus;
     }
 }
 
@@ -1213,6 +1234,92 @@ impl RegistrationContract {
             initialized,
             paused,
             pay_to_contact_paused: false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // GDPR erasure aggregator (issue #1781)
+    // -------------------------------------------------------------------------
+
+    /// Register the verification contract address for erasure-status queries.
+    /// Admin-only. Used by `get_erasure_status`.
+    pub fn set_verification_contract(
+        env: Env,
+        addr: Address,
+    ) -> Result<(), ScoutChainError> {
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::VerificationContract, &addr);
+        Ok(())
+    }
+
+    /// Register the scout_access contract address for erasure-status queries.
+    /// Admin-only. Used by `get_erasure_status`.
+    pub fn set_scout_access_contract(
+        env: Env,
+        addr: Address,
+    ) -> Result<(), ScoutChainError> {
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::ScoutAccessContract, &addr);
+        Ok(())
+    }
+
+    /// Cross-call all three purging contracts and return a combined erasure
+    /// status for `player_id`.
+    ///
+    /// This is a read-only view function.  It requires all three contract
+    /// addresses (`ProgressContract`, `VerificationContract`,
+    /// `ScoutAccessContract`) to be configured via their respective
+    /// `set_*_contract` admin calls.  Any missing address causes that slot
+    /// to report `started=false, cursor=0, completed=false`.
+    ///
+    /// A GDPR auditor can call this single entry-point to answer "is player 42
+    /// fully erased?" without replaying event logs.
+    pub fn get_erasure_status(env: Env, player_id: u64) -> ErasureStatus {
+        fn fetch(env: &soroban_sdk::Env, addr: Option<Address>, player_id: u64) -> ContractPurgeStatus {
+            match addr {
+                None => ContractPurgeStatus { started: false, cursor: 0, completed: false },
+                Some(contract_addr) => {
+                    let client = purge_client::Client::new(env, &contract_addr);
+                    match client.try_get_purge_status(&player_id) {
+                        Ok(Ok(s)) => ContractPurgeStatus {
+                            started: s.started,
+                            cursor: s.cursor,
+                            completed: s.completed,
+                        },
+                        _ => ContractPurgeStatus { started: false, cursor: 0, completed: false },
+                    }
+                }
+            }
+        }
+
+        let progress_addr: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProgressContract);
+        let verification_addr: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::VerificationContract);
+        let scout_access_addr: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ScoutAccessContract);
+
+        let progress = fetch(&env, progress_addr, player_id);
+        let verification = fetch(&env, verification_addr, player_id);
+        let scout_access = fetch(&env, scout_access_addr, player_id);
+
+        let all_completed = progress.completed && verification.completed && scout_access.completed;
+
+        ErasureStatus {
+            progress,
+            verification,
+            scout_access,
+            all_completed,
         }
     }
 

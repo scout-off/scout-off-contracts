@@ -284,6 +284,12 @@ pub enum DataKey {
     /// scanning every grant a popular player has ever accumulated. See
     /// `ACCESS_GRANT_PAGE_SIZE` in `lib.rs`.
     EvidenceAccessGrantPage(u64, u32),
+
+    // ── GDPR erasure (issue #1781) ──
+    /// Stored cursor for an in-progress purge of `player_id`'s data.
+    PurgeCursor(u64),
+    /// Completion tombstone written when the purge finishes.
+    PurgeCompleted(u64),
 }
 
 /// Snapshot of both cross-contract peer address pointers held by the
@@ -308,4 +314,17 @@ impl ScoutAccessWiringState {
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured() && self.registration_contract.is_configured()
     }
+}
+
+/// On-chain erasure progress for a single player on this contract.
+/// Returned by `get_purge_status`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PurgeStatus {
+    /// True after the first `purge_player_data` page call for this player.
+    pub started: bool,
+    /// The cursor at which the next page will resume; 0 before the first call.
+    pub cursor: u32,
+    /// True after all data has been removed (last page completed).
+    pub completed: bool,
 }

@@ -239,4 +239,22 @@ echo "✓ Audit passed"
 - [INDEXER.md](INDEXER.md) — Reconciliation against the Postgres mirror; when to run each tool
 - [CONTRACT_REFERENCE.md](CONTRACT_REFERENCE.md) — Full reference for contract getters
 - [RUNBOOK.md](RUNBOOK.md) — Emergency procedures and operational tasks
+- [PLAYER_ERASURE.md](PLAYER_ERASURE.md) — GDPR right-to-erasure procedure and on-chain status model
+
+---
+
+## Erasure Events (v1.2.0+)
+
+Three new events are emitted by each of `progress`, `verification`, and `scout_access` during `purge_player_data`:
+
+| Event name | Topics | Data | When |
+|---|---|---|---|
+| `player_purge_started` | `(event_name, admin)` | `player_id: u64` | First `purge_player_data` call for a player |
+| `player_data_purged` | `(event_name, admin)` | `(player_id: u64, entries_removed: u32, more: bool)` | Every `purge_player_data` call (including the last) |
+| `player_purge_completed` | `(event_name, admin)` | `player_id: u64` | Last `purge_player_data` call; `more=false` in the same-transaction `player_data_purged` |
+
+An auditor can confirm complete erasure by:
+1. Finding a `player_purge_started` event on each contract.
+2. Finding a `player_purge_completed` event on each contract (always after the final `player_data_purged` with `more=false`).
+3. Or simply calling `registration.get_erasure_status(player_id)` and asserting `all_completed = true`.
 

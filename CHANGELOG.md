@@ -28,6 +28,12 @@ Use the structure below for upcoming MINOR or MAJOR contract changes:
 
 > **Breaking-change classification rules:** See [docs/VERSIONING.md — What Constitutes a Breaking Change](VERSIONING.md#what-constitutes-a-breaking-change) for the full criteria (storage layout changes, function signature changes, error code renumbering, event schema changes, cross-contract interface changes).
 
+- Version: `v1.2.0`
+- Release date: `2026-08-21`
+- Contracts affected: `progress`, `verification`, `scout_access`, `registration`
+- Summary: Added on-chain GDPR erasure progress tracking (issue #1781). Each of `progress`, `verification`, and `scout_access` now stores `PurgeCursor(player_id)` and `PurgeCompleted(player_id)` in persistent storage and exposes `purge_player_data(admin, player_id)` and `get_purge_status(player_id)`. `purge_player_data` self-advances from the stored cursor — a wrong or missing caller cursor cannot skip entries. It emits `player_purge_started` on the first page, `player_data_purged` (with `entries_removed` and `more`) on every page, and `player_purge_completed` on the last page. `registration` gains `get_erasure_status(player_id)` which cross-calls all three purge-status views and returns a combined `ErasureStatus { progress, verification, scout_access, all_completed }`. New types: `PurgeStatus` (on each purging contract) and `ErasureStatus` / `ContractPurgeStatus` (on registration). New storage keys: `PurgeCursor(u64)`, `PurgeCompleted(u64)` on progress/verification/scout_access; `VerificationContract`, `ScoutAccessContract` on registration.
+- Classification: `Non-breaking (MINOR)`
+
 - Version: `v0.4.0`
 - Release date: `2026-08-19`
 - Contracts affected: `verification`

@@ -406,3 +406,41 @@ pub fn dispute_tallied(
         (milestone_index, upheld, votes_for, votes_against),
     );
 }
+
+// ── GDPR erasure events (issue #1781) ────────────────────────────────────────
+
+/// Emitted on the **first** `purge_player_data` call for a player.
+/// topics: (event_name, admin)  data: player_id
+pub fn player_purge_started(env: &Env, admin: &Address, player_id: u64) {
+    env.events().publish(
+        (Symbol::new(env, "player_purge_started"), admin.clone()),
+        player_id,
+    );
+}
+
+/// Emitted on **every** `purge_player_data` call (including the last).
+/// topics: (event_name, admin)  data: (player_id, entries_removed, more)
+pub fn player_data_purged(
+    env: &Env,
+    admin: &Address,
+    player_id: u64,
+    entries_removed: u32,
+    more: bool,
+) {
+    env.events().publish(
+        (Symbol::new(env, "player_data_purged"), admin.clone()),
+        (player_id, entries_removed, more),
+    );
+}
+
+/// Emitted on the **last** `purge_player_data` call, after all entries are removed.
+/// topics: (event_name, admin)  data: player_id
+pub fn player_purge_completed(env: &Env, admin: &Address, player_id: u64) {
+    env.events().publish(
+        (
+            Symbol::new(env, "player_purge_completed"),
+            admin.clone(),
+        ),
+        player_id,
+    );
+}
