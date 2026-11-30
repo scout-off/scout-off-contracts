@@ -261,6 +261,13 @@ pub enum DataKey {
     /// cleared by `reactivate_scout`.
     ScoutDeactivated(u64),
 
+    // ── Erasure aggregator (issue #1781) ──
+    /// Address of the verification contract, used by `get_erasure_status`
+    /// to cross-call `get_purge_status`.
+    VerificationContract,
+    /// Address of the scout_access contract, used by `get_erasure_status`
+    /// to cross-call `get_purge_status`.
+    ScoutAccessContract,
     // ── Scout verification history ──
     /// Bounded append-only `Vec<ScoutVerificationRecord>` for a scout; one
     /// snapshot is appended on every verify / unverify.
@@ -285,4 +292,32 @@ impl RegistrationWiringState {
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured()
     }
+}
+
+/// Per-contract erasure progress for one player, as reported by
+/// `get_purge_status` on each of the three purging contracts.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContractPurgeStatus {
+    /// True after the first `purge_player_data` page call for this player.
+    pub started: bool,
+    /// The cursor at which the next page will resume; 0 before the first call.
+    pub cursor: u32,
+    /// True after all data has been removed (last page completed).
+    pub completed: bool,
+}
+
+/// Aggregate erasure status across all three purging contracts.
+/// Returned by `registration.get_erasure_status(player_id)`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ErasureStatus {
+    /// Erasure progress on the `progress` contract.
+    pub progress: ContractPurgeStatus,
+    /// Erasure progress on the `verification` contract.
+    pub verification: ContractPurgeStatus,
+    /// Erasure progress on the `scout_access` contract.
+    pub scout_access: ContractPurgeStatus,
+    /// True iff all three contracts report `completed = true`.
+    pub all_completed: bool,
 }

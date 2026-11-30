@@ -245,6 +245,28 @@ pub enum DataKey {
     /// Re-wiring epoch for [`DataKey::ScoutAccessContract`], bumped by
     /// every `set_scout_access_contract` call.
     ScoutAccessContractEpoch,
+
+    // ── GDPR erasure (issue #1781) ──
+    /// Stored cursor for an in-progress purge of `player_id`'s data.
+    /// Written on the first page call (cursor == 0) and updated after each
+    /// page until the purge completes.  Absent means no purge has started.
+    PurgeCursor(u64),
+    /// Completion tombstone written when purge finishes.
+    /// Long-TTL: auditors need proof that erasure completed.
+    PurgeCompleted(u64),
+}
+
+/// On-chain erasure progress for a single player, returned by
+/// `get_purge_status`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PurgeStatus {
+    /// True after the first `purge_player_data` page call for this player.
+    pub started: bool,
+    /// The cursor at which the next page will resume; 0 before the first call.
+    pub cursor: u32,
+    /// True after all data has been removed (last page completed).
+    pub completed: bool,
     /// The next accepted cursor for a player's paged erasure. Absent before
     /// erasure starts and after it completes.
     PurgeCursor(u64),

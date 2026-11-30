@@ -590,6 +590,13 @@ pub enum DataKey {
     /// from which the next `continue_revocation_cascade` call should resume.
     /// Absent when no cascade is in progress or when the sweep is complete.
     RevocationCascadeCursor(Address),
+
+    // ── GDPR erasure (issue #1781) ──
+    /// Stored cursor for an in-progress purge of `player_id`'s data on this
+    /// contract.  Absent until the first `purge_player_data` call.
+    PurgeCursor(u64),
+    /// Completion tombstone written when the purge finishes.
+    PurgeCompleted(u64),
     /// Prior `RevocationRecord` entries preserved when a Routine revocation
     /// is escalated to ForCause (issue #1393). The current record remains
     /// under `RevocationRecord(wallet)`; this list holds superseded ones so
@@ -639,6 +646,17 @@ impl VerificationWiringState {
     }
 }
 
+/// On-chain erasure progress for a single player on this contract.
+/// Returned by `get_purge_status`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PurgeStatus {
+    /// True after the first `purge_player_data` page call for this player.
+    pub started: bool,
+    /// The cursor at which the next page will resume; 0 before the first call.
+    pub cursor: u32,
+    /// True after all data has been removed (last page completed).
+    pub completed: bool,
 /// Compile-time protocol limits exposed to clients by
 /// [`VerificationContract::get_limits`] so UIs can pre-validate input
 /// instead of copying constants from source.

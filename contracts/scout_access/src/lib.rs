@@ -8,6 +8,7 @@ use types::{FeeConfigProposal, ProContactPeriod, ScoutAccessWiringState};
 pub use errors::ScoutAccessError;
 pub use types::{
     ContactRecord, DataKey, EvidenceAccessGrant, FeeConfig, FeeConfigHistoryEntry,
+    PurgeStatus, ScoutContactsPage, Subscription, SubscriptionTier, TrialEscrow, TrialOffer,
     ScoutContactsPage, Subscription, SubscriptionTier, TrialEscrow, TrialOffer, TrialOfferEntry,
     TrialOfferPage,
 };
@@ -3365,6 +3366,175 @@ impl ScoutAccessContract {
             _ => return Err(ScoutAccessError::ErasureNotAuthorized),
         }
 
+    // -------------------------------------------------------------------------
+    // GDPR erasure (issue #1781)
+    // -------------------------------------------------------------------------
+
+    /// Remove all on-chain contact and trial-offer data for `player_id` in a
+    /// bounded page of work.
+    ///
+    /// Uses an on-chain cursor so each call resumes exactly where the previous
+    /// one left off — a wrong or missing caller cursor cannot skip entries.
+    ///
+    /// **First call**: emits `player_purge_started`, removes per-player scalar
+    /// keys (PlayerContacts, TrialCounter, EvidenceAccessGrantCount), then
+    /// removes up to `PURGE_PAGE_SIZE` indexed entries.
+    ///
+    /// **Subsequent calls** resume from the stored cursor.
+    ///
+    /// **Last page**: emits `player_data_purged` (more=false) then
+    /// `player_purge_completed`, writes `PurgeCompleted`, removes cursor.
+    ///
+    /// Admin-only.  Idempotent after completion.
+    pub fn purge_player_data(
+        env: Env,
+        admin: Address,
+        player_id: u64,
+    ) -> Result<(), ScoutAccessError> {
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+
+        const PURGE_TTL: u32 = 518_400;
+        const PURGE_PAGE_SIZE: u32 = 20;
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCompleted(player_id))
+        {
+            return Ok(());
+        }
+
+        let is_first_call = !env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCursor(player_id));
+
+        if is_first_call {
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCursor(player_id), &0u32);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCursor(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+            events::player_purge_started(&env, &admin, player_id);
+
+            // Remove scalar per-player keys.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PlayerContacts(player_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::EvidenceAccessGrantCount(player_id));
+
+            // Remove trial counter; remember trial count before removal.
+            let trial_count: u32 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::TrialCounter(player_id))
+                .unwrap_or(0u32);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::TrialCounter(player_id));
+
+            // Remove individual trial offers on the first page.
+            let first_page_trials = trial_count.min(PURGE_PAGE_SIZE);
+            for idx in 0..first_page_trials {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::TrialOffer(player_id, idx));
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::TrialEscrow(player_id, idx));
+            }
+        }
+
+        let cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+
+        let mut removed: u32 = 0;
+        let mut next_cursor = cursor;
+
+        // Remove evidence access grant pages.
+        for page_idx in cursor..=(cursor + PURGE_PAGE_SIZE + 10) {
+            if removed >= PURGE_PAGE_SIZE {
+                break;
+            }
+            let page_key = DataKey::EvidenceAccessGrantPage(player_id, page_idx);
+            if env.storage().persistent().has(&page_key) {
+                env.storage().persistent().remove(&page_key);
+                removed = removed.saturating_add(1);
+                next_cursor = page_idx + 1;
+            } else {
+                next_cursor = page_idx;
+                break;
+            }
+        }
+
+        let more = env
+            .storage()
+            .persistent()
+            .has(&DataKey::EvidenceAccessGrantPage(player_id, next_cursor));
+
+        events::player_data_purged(&env, &admin, player_id, removed, more);
+
+        if more {
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCursor(player_id), &next_cursor);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCursor(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+        } else {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PurgeCursor(player_id));
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCompleted(player_id), &true);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCompleted(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+            events::player_purge_completed(&env, &admin, player_id);
+        }
+
+        Ok(())
+    }
+
+    /// Return the current erasure status for `player_id` on this contract.
+    pub fn get_purge_status(env: Env, player_id: u64) -> PurgeStatus {
+        let completed = env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCompleted(player_id));
+        let cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+        let started = completed
+            || env
+                .storage()
+                .persistent()
+                .has(&DataKey::PurgeCursor(player_id));
+        PurgeStatus {
+            started,
+            cursor,
+            completed,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
         const PAGE_SIZE: u32 = 50;
         let mut removed: u32 = 0;
 

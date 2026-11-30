@@ -19,6 +19,9 @@ pub use errors::VerificationError;
 pub use types::{
     AttestationStatus, ContractHealth, DataKey, DisputeVote, DiversityConfig, GlobalMilestoneEntry,
     GlobalMilestoneIndexPage, JuryConfig, Milestone, MilestoneAttestation, MilestoneDispute,
+    MilestoneRef, MilestoneRefPage, MilestoneWithValidatorStatus, PendingMilestoneClaim,
+    PendingVoteRef, PurgeStatus, RevocationRecord, RevocationSeverity, Validator,
+    ValidatorActivityReport, ValidatorPlayersPage, ValidatorStatus, VerificationWiringState,
     MilestoneRef, MilestoneRefPage, MilestoneThresholdStatus, MilestoneWithValidatorStatus,
     PendingMilestoneClaim, PendingVoteRef, RevocationRecord, RevocationSeverity, Validator,
     ValidatorActivityReport, ValidatorPlayersPage, ValidatorStatus, VerificationLimits,
@@ -3385,6 +3388,190 @@ impl VerificationContract {
         }
 
         Ok(())
+    }
+
+    pub fn health(env: Env) -> ContractHealth {
+        let initialized = env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::Initialized)
+            .unwrap_or(false);
+        let paused = env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::Paused)
+            .unwrap_or(false);
+        ContractHealth {
+            initialized,
+            paused,
+            pay_to_contact_paused: false,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // GDPR erasure (issue #1781)
+    // -------------------------------------------------------------------------
+
+    /// Remove all on-chain milestone and dispute data for `player_id` in a
+    /// bounded page of work.
+    ///
+    /// Uses an on-chain cursor so each call resumes exactly where the previous
+    /// one left off — a wrong or missing caller cursor cannot skip entries.
+    ///
+    /// **First call**: emits `player_purge_started`, removes scalar counters
+    /// and affiliation indices, then processes up to `PURGE_PAGE_SIZE`
+    /// milestone entries beginning at index 1.
+    ///
+    /// **Subsequent calls**: resume from the stored cursor.
+    ///
+    /// **Last page**: emits `player_data_purged` (more=false) then
+    /// `player_purge_completed`, writes `PurgeCompleted`, removes cursor.
+    ///
+    /// Admin-only.  Idempotent after completion.
+    pub fn purge_player_data(
+        env: Env,
+        admin: Address,
+        player_id: u64,
+    ) -> Result<(), VerificationError> {
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+
+        const PURGE_TTL: u32 = 518_400;
+        const PURGE_PAGE_SIZE: u32 = 20;
+
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCompleted(player_id))
+        {
+            return Ok(());
+        }
+
+        let is_first_call = !env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCursor(player_id));
+
+        if is_first_call {
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCursor(player_id), &0u32);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCursor(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+            events::player_purge_started(&env, &admin, player_id);
+
+            // Remove scalar keys.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::MilestoneCounter(player_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PlayerAffiliations(player_id));
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PlayerDisputes(player_id));
+        }
+
+        let cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+
+        let mut removed: u32 = 0;
+        let mut next_cursor = cursor;
+
+        for idx in (cursor + 1)..=(cursor + PURGE_PAGE_SIZE * 3 + 50) {
+            if removed >= PURGE_PAGE_SIZE {
+                break;
+            }
+            let ms_key = DataKey::Milestone(player_id, idx);
+            let disp_key = DataKey::MilestoneDispute(player_id, idx);
+            let found_ms = env.storage().persistent().has(&ms_key);
+            let found_disp = env.storage().persistent().has(&disp_key);
+
+            if found_ms {
+                env.storage().persistent().remove(&ms_key);
+                removed = removed.saturating_add(1);
+                next_cursor = idx;
+            }
+            if found_disp {
+                env.storage().persistent().remove(&disp_key);
+                removed = removed.saturating_add(1);
+            }
+
+            if !found_ms && !found_disp {
+                next_cursor = idx;
+                break;
+            }
+        }
+
+        let more = env
+            .storage()
+            .persistent()
+            .has(&DataKey::Milestone(player_id, next_cursor + 1))
+            || env
+                .storage()
+                .persistent()
+                .has(&DataKey::MilestoneDispute(player_id, next_cursor + 1));
+
+        events::player_data_purged(&env, &admin, player_id, removed, more);
+
+        if more {
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCursor(player_id), &next_cursor);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCursor(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+        } else {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PurgeCursor(player_id));
+            env.storage()
+                .persistent()
+                .set(&DataKey::PurgeCompleted(player_id), &true);
+            env.storage().persistent().extend_ttl(
+                &DataKey::PurgeCompleted(player_id),
+                PURGE_TTL,
+                PURGE_TTL,
+            );
+            events::player_purge_completed(&env, &admin, player_id);
+        }
+
+        Ok(())
+    }
+
+    /// Return the current erasure status for `player_id` on this contract.
+    pub fn get_purge_status(env: Env, player_id: u64) -> PurgeStatus {
+        let completed = env
+            .storage()
+            .persistent()
+            .has(&DataKey::PurgeCompleted(player_id));
+        let cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+        let started = completed
+            || env
+                .storage()
+                .persistent()
+                .has(&DataKey::PurgeCursor(player_id));
+        PurgeStatus {
+            started,
+            cursor,
+            completed,
+        }
+    }
+
+    /// Returns the deployed crate version (from Cargo.toml at build time).
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, CONTRACT_VERSION)
     }
 
     // -------------------------------------------------------------------------
