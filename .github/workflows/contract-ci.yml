@@ -1036,7 +1036,7 @@ jobs:
           set -a; source .env.local; set +a
           node dist/server.js &
           for i in $(seq 1 24); do
-            curl -sf http://localhost:3000/health >/dev/null && echo "Backend ready" && exit 0
+            curl -sf http://localhost:3000/healthz >/dev/null && echo "Backend ready" && exit 0
             sleep 5
           done
           exit 1

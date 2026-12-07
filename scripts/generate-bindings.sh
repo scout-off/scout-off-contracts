@@ -143,8 +143,19 @@ with open(generated_path) as f:
     data = json.load(f)
 with open(tracked_path) as f:
     tracked = json.load(f)
+DEP_KEYS = ("dependencies", "devDependencies", "peerDependencies")
+generated_deps = {
+    pkg for key in DEP_KEYS for pkg in (data.get(key) or {})
+}
 for key, value in tracked.items():
-    if isinstance(value, dict) and isinstance(data.get(key), dict):
+    if key in DEP_KEYS and isinstance(value, dict):
+        # The generated code targets the SDK version the CLI chose: keep the
+        # generator's versions and only add tracked packages it doesn't list.
+        extra = {k: v for k, v in value.items() if k not in generated_deps}
+        merged = {**extra, **(data.get(key) or {})}
+        if merged:
+            data[key] = merged
+    elif isinstance(value, dict) and isinstance(data.get(key), dict):
         data[key] = {**data[key], **value}
     else:
         data[key] = value
