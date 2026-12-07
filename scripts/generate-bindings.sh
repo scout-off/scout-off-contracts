@@ -159,6 +159,18 @@ for key, value in tracked.items():
         data[key] = {**data[key], **value}
     else:
         data[key] = value
+# Consumers bring their own SDK: keep the generator's SDK version, but as a
+# peer (and dev, so the package still builds) dependency, never a direct one.
+SDK = "@stellar/stellar-sdk"
+deps = data.get("dependencies") or {}
+if SDK in deps:
+    sdk_version = deps.pop(SDK)
+    data.setdefault("peerDependencies", {})[SDK] = sdk_version
+    data.setdefault("devDependencies", {})[SDK] = sdk_version
+    if deps:
+        data["dependencies"] = deps
+    else:
+        data.pop("dependencies", None)
 with open(generated_path, "w") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
