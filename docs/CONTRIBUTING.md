@@ -298,7 +298,7 @@ After `dev-up.sh` completes:
 ### Running the e2e tests
 
 ```bash
-npx jest --config e2e/jest.config.ts --no-coverage
+npx jest --config e2e/jest.config.js --no-coverage
 ```
 
 The suite (`e2e/*.e2e.test.ts`) creates fresh keypairs, funds them via

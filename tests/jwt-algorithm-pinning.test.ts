@@ -23,7 +23,7 @@ const { privateKey: unknownPriv } = generateKeyPairSync("ed25519");
 // Mocks (must be declared before importing the modules under test)
 // ---------------------------------------------------------------------------
 jest.mock("../src/db", () => ({
-  prisma: { revokedToken: { findFirst: jest.fn().mockResolvedValue(null) } },
+  prisma: { revokedToken: { findUnique: jest.fn().mockResolvedValue(null) } },
 }));
 
 // Mock config with the same key pairs used for signing in the tests.

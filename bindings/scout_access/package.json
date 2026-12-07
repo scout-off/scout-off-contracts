@@ -18,6 +18,7 @@
     "url": "https://github.com/scout-off/scout-off-contracts/issues"
   },
   "license": "MIT",
+  "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -43,7 +44,7 @@
     "vitest": "^2.1.0",
     "@stellar/stellar-sdk": "^13.0.0",
     "publint": "^0.2.12",
-    "@arethetypeswrong/cli": "^0.17.0"
+    "@arethetypeswrong/cli": "^0.18.5"
   },
   "peerDependencies": {
     "@stellar/stellar-sdk": "^13.0.0"

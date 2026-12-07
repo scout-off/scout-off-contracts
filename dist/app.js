@@ -20,8 +20,16 @@ const metricsAuth_1 = require("./middleware/metricsAuth");
 const metrics_1 = require("./metrics");
 const jwks_1 = require("./jwks");
 const players_1 = require("./services/players");
+const httpHardening_1 = require("./httpHardening");
+const requestValidation_2 = require("./requestValidation");
 const app = (0, express_1.default)();
 exports.app = app;
+// Security headers, CORS allow-list and the size-limited JSON parser (with
+// JSON error responses) apply to every route, health checks included.
+(0, httpHardening_1.applyHttpHardening)(app);
+// On-chain ids and timestamps are u64 (BigInt from Prisma); JSON has no
+// BigInt, so emit them as decimal strings to avoid precision loss.
+app.set("json replacer", (_key, value) => typeof value === "bigint" ? value.toString() : value);
 // Health endpoints are registered before the JSON body parser and any
 // auth/rate-limiting/logging middleware so they stay unauthenticated and
 // generate no logging noise.
@@ -93,7 +101,6 @@ const pinoMiddleware = (0, pino_http_1.default)({
     },
 });
 app.use(pinoMiddleware);
-app.use(express_1.default.json());
 // Metrics endpoint must come before other routes to avoid being captured by request duration middleware
 app.use("/metrics", metricsAuth_1.metricsAuthMiddleware);
 app.get("/metrics", async (req, res) => {
@@ -146,14 +153,19 @@ app.get("/auth", rateLimitMiddleware.getAuth, rateLimitMiddleware.getAuthAccount
         logger_1.logger.warn({ requestId }, "GET /auth: missing account parameter");
         return res.status(400).json({ error: "account query parameter is required" });
     }
-    if (!isValidAccount(account)) {
-        logger_1.logger.warn({ requestId }, "GET /auth: invalid account format", {
-            account,
+    const parsed = requestValidation_2.AccountQuery.safeParse({ account });
+    if (!parsed.success) {
+        logger_1.logger.warn({ requestId }, "GET /auth: invalid account format");
+        return res.status(400).json({
+            error: "invalid_request",
+            details: parsed.error.issues.map((i) => ({
+                path: i.path.join("."),
+                message: i.message,
+            })),
         });
-        return res.status(400).json({ error: "invalid account" });
     }
     try {
-        const challenge = await (0, sep10_1.buildChallengeTx)(account);
+        const challenge = await (0, sep10_1.buildChallengeTx)(parsed.data.account);
         logger_1.logger.info({ requestId, account }, "GET /auth: challenge generated");
         metrics_1.authChallengesIssued.inc();
         res.json({ challenge });
@@ -296,11 +308,12 @@ app.post("/api/admin/tokens/revoke", rateLimitMiddleware.admin, auth_1.requireAu
     return res.json({ revoked: true });
 });
 // Protected route — returns the authenticated caller's token claims.
-app.get("/api/tokens/me", auth_1.requireAuth, async (req, res) => {
+// Unregistered wallets may call this route (onboarding scope).
+app.get("/api/tokens/me", auth_1.requireAuthAllowUnknown, async (req, res) => {
     const requestId = req.requestId;
-    const { sub, role, jti } = req.user;
+    const { sub, role, jti, scope } = req.user;
     logger_1.logger.info({ requestId, sub, role, jti }, "GET /api/tokens/me: token claims returned");
-    return res.json({ sub, role, jti });
+    return res.json({ sub, role, jti, ...(scope !== undefined ? { scope } : {}) });
 });
 // Player discovery endpoint — scouts only
 // GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...
@@ -339,18 +352,17 @@ app.get("/api/players", auth_1.requireAuth, (0, auth_1.requireRole)(["scout", "a
 app.get("/api/players/:playerId", auth_1.requireAuth, async (req, res) => {
     const { sub: requesterWallet, role } = req.user;
     const { playerId } = req.params;
+    if (!/^\d{1,20}$/.test(playerId)) {
+        return res.status(400).json({ error: "invalid_player_id" });
+    }
     try {
-        const playerIdBigInt = BigInt(playerId);
-        const player = await (0, players_1.getPlayer)(playerIdBigInt, requesterWallet, role);
+        const player = await (0, players_1.getPlayer)(BigInt(playerId), requesterWallet, role);
         if (!player) {
             return res.status(404).json({ error: "player_not_found" });
         }
         res.json(player);
     }
     catch (error) {
-        if (error instanceof Error && error.message.includes("invalid BigInt")) {
-            return res.status(400).json({ error: "invalid_player_id" });
-        }
         console.error("GET /api/players/:playerId: unexpected error", error);
         return res.status(500).json({ error: "Internal server error" });
     }

@@ -1042,7 +1042,7 @@ jobs:
           exit 1
 
       - name: Run e2e tests
-        run: npx jest --config e2e/jest.config.ts --no-coverage
+        run: npx jest --config e2e/jest.config.js --no-coverage
         env:
           E2E_BACKEND_URL: http://localhost:3000
           E2E_RPC_URL: http://localhost:8000/soroban/rpc

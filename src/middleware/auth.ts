@@ -14,6 +14,8 @@ declare global {
         jti: string;
         /** Session id (#1978) when the token was minted by a session. */
         sid?: string;
+        /** OAuth-style scope, e.g. `onboarding` for unknown-role wallets. */
+        scope?: string;
       };
     }
   }
@@ -97,6 +99,7 @@ export async function verifyToken(token: string): Promise<{
   role: string;
   jti?: string;
   sid?: string;
+  scope?: string;
 }> {
   const { signingKeys, allowHs256Migration, jwtSecret } = config;
 
@@ -119,6 +122,7 @@ export async function verifyToken(token: string): Promise<{
       role: payload.role as string,
       jti: payload.jti as string | undefined,
       sid: typeof payload.sid === "string" ? payload.sid : undefined,
+      scope: typeof payload.scope === "string" ? payload.scope : undefined,
     };
   }
 
@@ -129,7 +133,7 @@ export async function verifyToken(token: string): Promise<{
       algorithms: ["HS256"],
       issuer: config.jwtIssuer || undefined,
       audience: config.jwtAudience || undefined,
-    }) as { sub: string; role: string; jti?: string; sid?: string };
+    }) as { sub: string; role: string; jti?: string; sid?: string; scope?: string };
     return payload;
   }
 
@@ -196,12 +200,25 @@ export async function requireAuth(
       role: payload.role,
       jti: payload.jti,
       ...(payload.sid !== undefined ? { sid: payload.sid } : {}),
+      ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
     };
 
     next();
   } catch {
     res.status(401).json({ error: "Unauthorized - invalid token" });
   }
+}
+
+/**
+ * requireAuth variant for routes that opt in to unregistered (`unknown`)
+ * wallets, e.g. so onboarding clients can inspect their own token.
+ */
+export function requireAuthAllowUnknown(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  return requireAuth(req, res, next, { allowUnknown: true });
 }
 
 export function requireRole(allowedRoles: string[]) {

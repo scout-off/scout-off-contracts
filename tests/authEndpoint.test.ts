@@ -2,12 +2,20 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { logOutput, mockLogger } from "./setupEnv";
 
-jest.mock("../src/db", () => ({ prisma: {} }));
+jest.mock("../src/db", () => ({
+  prisma: {
+    revokedToken: { findUnique: jest.fn().mockResolvedValue(null) },
+    sep10Challenge: {
+      findMany: jest.fn().mockResolvedValue([]),
+      deleteMany: jest.fn(),
+    },
+  },
+}));
 jest.mock("../src/services/sep10", () => ({
   buildChallengeTx: jest.fn(),
   verifyChallengeTx: jest.fn(),
-  deriveRole: jest.fn(() => "player"),
-  issueSep10Token: jest.fn(() => "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0Iiwicm9sZSI6InBsYXllciIsImp0aSI6InRlc3QifQ.test"),
+  issueSession: jest.fn(),
+  refreshSession: jest.fn(),
 }));
 
 // Mock the logger module BEFORE importing app.ts
@@ -26,9 +34,10 @@ import { app } from "../src/app";
 import {
   buildChallengeTx,
   verifyChallengeTx,
-  deriveRole,
-  issueSep10Token,
+  issueSession,
+  refreshSession,
 } from "../src/services/sep10";
+import { AuthError } from "../src/services/errors";
 import { config } from "../src/config";
 import { verifyToken } from "../src/middleware/auth";
 
@@ -105,7 +114,7 @@ describe("POST /auth", () => {
 
   it("maps verification failures to stable codes", async () => {
     (verifyChallengeTx as jest.Mock).mockRejectedValue(
-      new Error("The transaction has expired")
+      new AuthError("challenge_expired", "The transaction has expired")
     );
     const res = await request(app)
       .post("/auth")
@@ -141,6 +150,10 @@ describe("x-request-id header", () => {
 });
 
 describe("JWT iss/aud enforcement", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
   const sign = (payload: object, options: jwt.SignOptions = {}) =>
     jwt.sign(payload, config.jwtSecret, {
       algorithm: "HS256",
@@ -219,20 +232,27 @@ describe("JWT iss/aud enforcement", () => {
 });
 
 describe("unknown-role policy", () => {
+  const sign = (payload: object) =>
+    jwt.sign(payload, config.jwtSecret, {
+      algorithm: "HS256",
+      issuer: config.jwtIssuer,
+      audience: config.jwtAudience,
+    });
+  const unknownToken = () =>
+    sign({ sub: VALID_ACCOUNT, role: "unknown", scope: "onboarding", jti: "unknown-jti" });
+
   beforeEach(() => {
     jest.spyOn(console, "error").mockImplementation(() => {});
     jest.spyOn(console, "warn").mockImplementation(() => {});
   });
   afterEach(() => jest.restoreAllMocks());
 
-  it("issues an onboarding-scoped token with the short refresh TTL for an unknown wallet", async () => {
-    (verifyChallengeTx as jest.Mock).mockResolvedValue({ account: VALID_ACCOUNT });
-    (deriveRole as jest.Mock).mockResolvedValue("unknown");
-    (issueSep10Token as jest.Mock).mockResolvedValue({
-      accessToken: "access-unknown",
+  it("returns the onboarding session with the short refresh TTL for an unknown wallet", async () => {
+    (verifyChallengeTx as jest.Mock).mockResolvedValue(VALID_ACCOUNT);
+    (issueSession as jest.Mock).mockResolvedValue({
+      token: unknownToken(),
       refreshToken: "refresh-unknown",
-      role: "unknown",
-      scope: "onboarding",
+      expiresIn: 900,
       refreshExpiresIn: 3600,
     });
 
@@ -241,38 +261,40 @@ describe("unknown-role policy", () => {
       .send({ transaction: "tx", account: VALID_ACCOUNT });
 
     expect(res.status).toBe(200);
-    expect(res.body.role).toBe("unknown");
-    expect(res.body.scope).toBe("onboarding");
     expect(res.body.refreshExpiresIn).toBe(3600);
-    expect(issueSep10Token).toHaveBeenCalledWith(
-      expect.objectContaining({ role: "unknown" })
-    );
+    expect(issueSession).toHaveBeenCalledWith(VALID_ACCOUNT);
   });
 
   it("rejects an unknown-role token on a protected route by default", async () => {
     const res = await request(app)
-      .get("/api/validators")
-      .set("Authorization", "Bearer unknown-role-token");
+      .get("/api/players")
+      .set("Authorization", `Bearer ${unknownToken()}`);
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "not_registered" });
+    expect(res.body).toEqual({ error: "Forbidden - wallet not registered" });
   });
 
   it("accepts an unknown-role token on the opt-in /api/tokens/me route", async () => {
     const res = await request(app)
       .get("/api/tokens/me")
-      .set("Authorization", "Bearer unknown-role-token");
+      .set("Authorization", `Bearer ${unknownToken()}`);
     expect(res.status).toBe(200);
     expect(res.body.role).toBe("unknown");
     expect(res.body.scope).toBe("onboarding");
   });
 
-  it("returns the real role after the wallet registers and refreshes", async () => {
-    (deriveRole as jest.Mock).mockResolvedValue("player");
+  it("returns the refreshed session after the wallet registers", async () => {
+    (refreshSession as jest.Mock).mockResolvedValue({
+      token: sign({ sub: VALID_ACCOUNT, role: "player", jti: "player-jti" }),
+      refreshToken: "refresh-player",
+      expiresIn: 900,
+      refreshExpiresIn: 604800,
+    });
     const res = await request(app)
-      .post("/api/tokens/refresh")
+      .post("/auth/refresh")
       .send({ refreshToken: "refresh-unknown" });
     expect(res.status).toBe(200);
-    expect(res.body.role).toBe("player");
-    expect(res.body.scope).not.toBe("onboarding");
+    const claims = jwt.decode(res.body.token) as { role: string; scope?: string };
+    expect(claims.role).toBe("player");
+    expect(claims.scope).toBeUndefined();
   });
 });

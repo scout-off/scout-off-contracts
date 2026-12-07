@@ -7,6 +7,13 @@ process.env.SEP10_SIGNING_SECRET ??= "SCQAXBYFEN4M237TXXDUHGDHAGOO4M5E65RWCGCL5N
 process.env.HOME_DOMAIN ??= "scoutchain.test";
 process.env.WEB_AUTH_DOMAIN ??= "auth.scoutchain.test";
 process.env.STELLAR_NETWORK ??= "testnet";
+// Suites drive the auth endpoints many times per minute from one IP and
+// account; raise the per-minute rate limits so they are not throttled.
+process.env.GET_AUTH_IP_LIMIT ??= "1000";
+process.env.GET_AUTH_ACCOUNT_LIMIT ??= "1000";
+process.env.POST_AUTH_IP_LIMIT ??= "1000";
+process.env.POST_AUTH_REFRESH_IP_LIMIT ??= "1000";
+process.env.ADMIN_IP_LIMIT ??= "1000";
 
 // Mock pino logger to capture log output for testing
 interface LogEntry {

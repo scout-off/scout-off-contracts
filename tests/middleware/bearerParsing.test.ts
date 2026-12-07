@@ -3,13 +3,13 @@ import { requireAuth } from "../../src/middleware/auth";
 import { config } from "../../src/config";
 
 jest.mock("../../src/db", () => ({
-  prisma: { revokedToken: { findFirst: jest.fn().mockResolvedValue(null) } },
+  prisma: { revokedToken: { findUnique: jest.fn().mockResolvedValue(null) } },
 }));
 
 const token = jwt.sign(
   { sub: "GTESTACCOUNT", role: "player", jti: "bearer-parse-jti" },
   config.jwtSecret,
-  { algorithm: "HS256" }
+  { algorithm: "HS256", issuer: config.jwtIssuer, audience: config.jwtAudience }
 );
 
 async function run(header?: string) {

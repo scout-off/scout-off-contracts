@@ -10,7 +10,7 @@ import {
 } from "./services/sep10";
 import { AuthError } from "./services/errors";
 import { validate, RevokeBody } from "./requestValidation";
-import { requireAuth, requireRole } from "./middleware/auth";
+import { requireAuth, requireAuthAllowUnknown, requireRole } from "./middleware/auth";
 import { initRateLimiting, checkChallengeLimit } from "./middleware/rateLimit";
 import { prisma } from "./db";
 import { logger, generateRequestId, attachRequestIdToResponse } from "./logger";
@@ -27,7 +27,20 @@ import {
 } from "./metrics";
 import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
+import { applyHttpHardening } from "./httpHardening";
+import { AccountQuery } from "./requestValidation";
+
 const app = express();
+
+// Security headers, CORS allow-list and the size-limited JSON parser (with
+// JSON error responses) apply to every route, health checks included.
+applyHttpHardening(app);
+
+// On-chain ids and timestamps are u64 (BigInt from Prisma); JSON has no
+// BigInt, so emit them as decimal strings to avoid precision loss.
+app.set("json replacer", (_key: string, value: unknown) =>
+  typeof value === "bigint" ? value.toString() : value
+);
 
 // Health endpoints are registered before the JSON body parser and any
 // auth/rate-limiting/logging middleware so they stay unauthenticated and
@@ -102,7 +115,6 @@ const pinoMiddleware = pinoHttp({
 });
 
 app.use(pinoMiddleware);
-app.use(express.json());
 
 // Metrics endpoint must come before other routes to avoid being captured by request duration middleware
 app.use("/metrics", metricsAuthMiddleware);
@@ -167,15 +179,20 @@ app.get(
     logger.warn({ requestId }, "GET /auth: missing account parameter");
     return res.status(400).json({ error: "account query parameter is required" });
   }
-  if (!isValidAccount(account)) {
-    logger.warn({ requestId }, "GET /auth: invalid account format", {
-      account,
+  const parsed = AccountQuery.safeParse({ account });
+  if (!parsed.success) {
+    logger.warn({ requestId }, "GET /auth: invalid account format");
+    return res.status(400).json({
+      error: "invalid_request",
+      details: parsed.error.issues.map((i) => ({
+        path: i.path.join("."),
+        message: i.message,
+      })),
     });
-    return res.status(400).json({ error: "invalid account" });
   }
 
   try {
-    const challenge = await buildChallengeTx(account);
+    const challenge = await buildChallengeTx(parsed.data.account);
     logger.info({ requestId, account }, "GET /auth: challenge generated");
     authChallengesIssued.inc();
     res.json({ challenge });
@@ -359,15 +376,16 @@ app.post(
 );
 
 // Protected route — returns the authenticated caller's token claims.
-app.get("/api/tokens/me", requireAuth, async (req: Request, res: Response) => {
+// Unregistered wallets may call this route (onboarding scope).
+app.get("/api/tokens/me", requireAuthAllowUnknown, async (req: Request, res: Response) => {
   const requestId = (req as Request & { requestId?: string }).requestId;
-  const { sub, role, jti } = req.user!;
+  const { sub, role, jti, scope } = req.user!;
 
   logger.info(
     { requestId, sub, role, jti },
     "GET /api/tokens/me: token claims returned"
   );
-  return res.json({ sub, role, jti });
+  return res.json({ sub, role, jti, ...(scope !== undefined ? { scope } : {}) });
 });
 
 // Player discovery endpoint — scouts only
@@ -423,9 +441,12 @@ app.get(
     const { sub: requesterWallet, role } = req.user!;
     const { playerId } = req.params;
 
+    if (!/^\d{1,20}$/.test(playerId)) {
+      return res.status(400).json({ error: "invalid_player_id" });
+    }
+
     try {
-      const playerIdBigInt = BigInt(playerId);
-      const player = await getPlayer(playerIdBigInt, requesterWallet, role);
+      const player = await getPlayer(BigInt(playerId), requesterWallet, role);
 
       if (!player) {
         return res.status(404).json({ error: "player_not_found" });
@@ -433,9 +454,6 @@ app.get(
 
       res.json(player);
     } catch (error) {
-      if (error instanceof Error && error.message.includes("invalid BigInt")) {
-        return res.status(400).json({ error: "invalid_player_id" });
-      }
       console.error("GET /api/players/:playerId: unexpected error", error);
       return res.status(500).json({ error: "Internal server error" });
     }

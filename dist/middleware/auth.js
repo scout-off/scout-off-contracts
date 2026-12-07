@@ -6,6 +6,7 @@ exports.clearSessionRevocationCache = clearSessionRevocationCache;
 exports.isSessionRevoked = isSessionRevoked;
 exports.verifyToken = verifyToken;
 exports.requireAuth = requireAuth;
+exports.requireAuthAllowUnknown = requireAuthAllowUnknown;
 exports.requireRole = requireRole;
 const jose_1 = require("jose");
 const db_1 = require("../db");
@@ -90,6 +91,7 @@ async function verifyToken(token) {
             role: payload.role,
             jti: payload.jti,
             sid: typeof payload.sid === "string" ? payload.sid : undefined,
+            scope: typeof payload.scope === "string" ? payload.scope : undefined,
         };
     }
     if (allowHs256Migration) {
@@ -148,12 +150,20 @@ async function requireAuth(req, res, next, options = {}) {
             role: payload.role,
             jti: payload.jti,
             ...(payload.sid !== undefined ? { sid: payload.sid } : {}),
+            ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
         };
         next();
     }
     catch {
         res.status(401).json({ error: "Unauthorized - invalid token" });
     }
+}
+/**
+ * requireAuth variant for routes that opt in to unregistered (`unknown`)
+ * wallets, e.g. so onboarding clients can inspect their own token.
+ */
+function requireAuthAllowUnknown(req, res, next) {
+    return requireAuth(req, res, next, { allowUnknown: true });
 }
 function requireRole(allowedRoles) {
     return function (req, res, next) {

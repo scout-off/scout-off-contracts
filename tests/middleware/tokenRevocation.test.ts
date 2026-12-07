@@ -82,7 +82,8 @@ describe("Token revocation through real SEP-10 flow", () => {
     );
     const manualToken = jwt.sign(
       { sub: "user123", role: "validator" },
-      config.jwtSecret
+      config.jwtSecret,
+      { algorithm: "HS256", issuer: config.jwtIssuer, audience: config.jwtAudience }
     );
 
     await request(app)
