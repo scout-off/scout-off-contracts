@@ -121,6 +121,50 @@ PYEOF
   fi
 }
 
+# `--overwrite` regenerates the package from the CLI's template, dropping the
+# scripts/devDependencies we track (check:package, test:integration, ...) and
+# any tracked files such as examples/. Back the directory up first, then merge
+# the tracked package.json over the generated one and restore missing files.
+BINDINGS_BACKUP="$(mktemp -d)"
+trap 'rm -rf "$BINDINGS_BACKUP"' EXIT
+
+restore_tracked_binding_files() {
+  local name="$1"
+  local backup="${BINDINGS_BACKUP}/${name}"
+  local out="bindings/${name}"
+  [[ -d "$backup" ]] || return 0
+
+  if [[ -f "$backup/package.json" && -f "$out/package.json" ]]; then
+    python3 - "$out/package.json" "$backup/package.json" <<'PYEOF'
+import json, sys
+
+generated_path, tracked_path = sys.argv[1:3]
+with open(generated_path) as f:
+    data = json.load(f)
+with open(tracked_path) as f:
+    tracked = json.load(f)
+for key, value in tracked.items():
+    if isinstance(value, dict) and isinstance(data.get(key), dict):
+        data[key] = {**data[key], **value}
+    else:
+        data[key] = value
+with open(generated_path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+    echo "    Merged tracked package.json fields into $out/package.json"
+  fi
+
+  # Restore tracked files the generator removed (never overwrite generated ones).
+  (cd "$backup" && find . -type f ! -path './node_modules/*' ! -path './dist/*') |
+    while IFS= read -r rel; do
+      if [[ ! -e "$out/$rel" ]]; then
+        mkdir -p "$(dirname "$out/$rel")"
+        cp "$backup/$rel" "$out/$rel"
+      fi
+    done
+}
+
 CONTRACTS=(registration verification progress scout_access)
 
 declare -A IDS=(
@@ -135,6 +179,10 @@ for name in "${CONTRACTS[@]}"; do
   out="bindings/${name}"
 
   echo "==> Generating TypeScript bindings for $name ($id)..."
+  if [[ -d "$out" ]]; then
+    mkdir -p "${BINDINGS_BACKUP}/${name}"
+    cp -R "$out/." "${BINDINGS_BACKUP}/${name}/"
+  fi
   stellar contract bindings typescript \
     --contract-id "$id" \
     --network "$NETWORK" \
@@ -142,6 +190,7 @@ for name in "${CONTRACTS[@]}"; do
     --overwrite
 
   echo "    Written to $out/"
+  restore_tracked_binding_files "$name"
 
   # The CLI regenerates package.json from its own template on every run, so
   # re-apply the workspace version and repository metadata afterwards to keep

@@ -992,7 +992,7 @@ jobs:
           PROGRESS_CONTRACT_ID=$PROG
           SCOUT_ACCESS_CONTRACT_ID=$SCOUT
           NETWORK=local
-          NETWORK_PASSPHRASE=$NETWORK_PASSPHRASE
+          NETWORK_PASSPHRASE="$NETWORK_PASSPHRASE"
           XLM_TOKEN_ADDRESS=$XLM_TOKEN
           ADMIN_ADDRESS=$ADMIN
           EOF
@@ -1018,7 +1018,7 @@ jobs:
           HOME_DOMAIN=localhost:3000
           WEB_AUTH_DOMAIN=localhost:3000
           STELLAR_NETWORK=local
-          NETWORK_PASSPHRASE=$NETWORK_PASSPHRASE
+          NETWORK_PASSPHRASE="$NETWORK_PASSPHRASE"
           REGISTRATION_CONTRACT_ID=${REGISTRATION_CONTRACT_ID}
           VERIFICATION_CONTRACT_ID=${VERIFICATION_CONTRACT_ID}
           PROGRESS_CONTRACT_ID=${PROGRESS_CONTRACT_ID}
@@ -1026,10 +1026,15 @@ jobs:
           ADMIN_ADDRESS=${ADMIN_ADDRESS}
           EOF
 
+      - name: Build backend
+        run: |
+          npx prisma generate
+          npm run build
+
       - name: Start backend
         run: |
           set -a; source .env.local; set +a
-          node dist/src/server.js &
+          node dist/server.js &
           for i in $(seq 1 24); do
             curl -sf http://localhost:3000/health >/dev/null && echo "Backend ready" && exit 0
             sleep 5
