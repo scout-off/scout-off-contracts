@@ -16,6 +16,7 @@ const jose_1 = require("jose");
 const stellar_sdk_1 = require("@stellar/stellar-sdk");
 const db_1 = require("../db");
 const config_1 = require("../config");
+const errors_1 = require("./errors");
 /** Challenge validity window; also used as the WebAuth `timeout`. */
 const CHALLENGE_TTL_SECONDS = 300;
 /** Hard ceiling on access-token lifetime (#1606). */
@@ -155,13 +156,13 @@ async function verifyChallengeTx(challengeTx, clientAccount) {
     const serverAccount = serverKeypair.publicKey();
     // readChallengeTx validates the structure, time bounds, sequence, home
     // domain, web auth domain and network passphrase.
-    const { tx, clientAccountID } = stellar_sdk_1.WebAuth.readChallengeTx(challengeTx, serverAccount, networkPassphrase, homeDomain, webAuthDomain);
+    const { tx, clientAccountID } = (0, errors_1.wrapSdkAuth)(() => stellar_sdk_1.WebAuth.readChallengeTx(challengeTx, serverAccount, networkPassphrase, homeDomain, webAuthDomain));
     if (clientAccountID !== clientAccount) {
-        throw new AuthError("account_mismatch", "Challenge account mismatch");
+        throw new errors_1.AuthError("account_mismatch", "Challenge account mismatch");
     }
     // The client account must have signed the transaction. Done before the
     // challenge is consumed so an unsigned submission cannot burn it.
-    wrapSdkAuth(() => stellar_sdk_1.WebAuth.verifyChallengeTxSigners(challengeTx, serverAccount, networkPassphrase, [clientAccount], homeDomain, webAuthDomain));
+    (0, errors_1.wrapSdkAuth)(() => stellar_sdk_1.WebAuth.verifyChallengeTxSigners(challengeTx, serverAccount, networkPassphrase, [clientAccount], homeDomain, webAuthDomain));
     // Replay protection: atomically mark the challenge consumed. Zero rows
     // updated means it is unknown, expired, or already used.
     const now = new Date();
@@ -175,7 +176,7 @@ async function verifyChallengeTx(challengeTx, clientAccount) {
         data: { consumedAt: now },
     });
     if (count !== 1) {
-        throw new AuthError("challenge_replayed", "Challenge has already been used");
+        throw new errors_1.AuthError("challenge_replayed", "Challenge has already been used");
     }
     return clientAccountID;
 }

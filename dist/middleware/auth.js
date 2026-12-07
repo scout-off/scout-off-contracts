@@ -1,29 +1,50 @@
 "use strict";
-var __importDefault = (this && this.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.UNKNOWN_ROLE = void 0;
 exports.isTokenRevoked = isTokenRevoked;
+exports.clearSessionRevocationCache = clearSessionRevocationCache;
 exports.isSessionRevoked = isSessionRevoked;
 exports.verifyToken = verifyToken;
 exports.requireAuth = requireAuth;
 exports.requireRole = requireRole;
-const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
+const jose_1 = require("jose");
+const db_1 = require("../db");
+const config_1 = require("../config");
 // Sentinel role assigned to wallets that have not registered as any known role.
 // Tokens carrying this role are only accepted by routes that explicitly opt in
 // via `requireAuth({ allowUnknown: true })`.
 exports.UNKNOWN_ROLE = "unknown";
 async function isTokenRevoked(jti) {
-    return Boolean(await prisma.revokedToken.findUnique({ where: { jti } }));
+    if (!jti) {
+        return false;
+    }
+    const existingRevocation = await db_1.prisma.revokedToken.findUnique({
+        where: { jti },
+    });
+    return !!existingRevocation;
 }
+// Session revocation lookups (#1978) are cached briefly so requireAuth does
+// not hit the database on every request; revoking a session clears its entry.
+const SESSION_CACHE_TTL_MS = 30000;
+const sessionRevocationCache = new Map();
+function clearSessionRevocationCache(sessionIds) {
+    if (!sessionIds) {
+        sessionRevocationCache.clear();
+        return;
+    }
+    for (const sid of sessionIds) {
+        sessionRevocationCache.delete(sid);
+    }
+}
+/** True when the session is unknown or has been revoked (fails closed). */
 async function isSessionRevoked(sid) {
     const cached = sessionRevocationCache.get(sid);
     if (cached && cached.expiresAt > Date.now()) {
         return cached.revoked;
     }
-    const existingRevocation = await prisma.revokedToken.findUnique({
-        where: { jti },
+    const session = await db_1.prisma.session.findUnique({
+        where: { id: sid },
+        select: { revokedAt: true },
     });
     const revoked = !session || session.revokedAt !== null;
     sessionRevocationCache.set(sid, {
@@ -46,7 +67,7 @@ const BEARER_JWT_PATTERN = /^Bearer\s+([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z
  *   the allowed algorithms list.
  */
 async function verifyToken(token) {
-    const { signingKeys, allowHs256Migration, jwtSecret } = config;
+    const { signingKeys, allowHs256Migration, jwtSecret } = config_1.config;
     if (signingKeys) {
         // Decode header to pick the right public key by kid (before full verify).
         const parts = token.split(".");
@@ -59,15 +80,16 @@ async function verifyToken(token) {
         const pubKey = signingKeys.publicKeys.get(kid);
         if (!pubKey)
             throw new Error(`unknown kid: ${kid}`);
-        const { payload } = await jwtVerify(token, pubKey, {
+        const { payload } = await (0, jose_1.jwtVerify)(token, pubKey, {
             algorithms: ["EdDSA"],
-            issuer: config.jwtIssuer || undefined,
-            audience: config.jwtAudience || undefined,
+            issuer: config_1.config.jwtIssuer || undefined,
+            audience: config_1.config.jwtAudience || undefined,
         });
         return {
             sub: payload.sub,
             role: payload.role,
             jti: payload.jti,
+            sid: typeof payload.sid === "string" ? payload.sid : undefined,
         };
     }
     if (allowHs256Migration) {
@@ -75,8 +97,8 @@ async function verifyToken(token) {
         const jwt = require("jsonwebtoken");
         const payload = jwt.verify(token, jwtSecret, {
             algorithms: ["HS256"],
-            issuer: config.jwtIssuer || undefined,
-            audience: config.jwtAudience || undefined,
+            issuer: config_1.config.jwtIssuer || undefined,
+            audience: config_1.config.jwtAudience || undefined,
         });
         return payload;
     }
@@ -97,68 +119,46 @@ async function requireAuth(req, res, next, options = {}) {
             .json({ error: "Unauthorized - malformed authorization header" });
         return;
     }
-    return secret;
-}
-const token = match[1];
-let secret;
-try {
-    const payload = await verifyToken(token);
-    if (!payload.jti) {
-        res.status(401).json({ error: "Unauthorized - token has no jti claim" });
-        return;
+    const token = match[1];
+    try {
+        const payload = await verifyToken(token);
+        if (!payload.jti) {
+            res.status(401).json({ error: "Unauthorized - token has no jti claim" });
+            return;
+        }
+        const revoked = await isTokenRevoked(payload.jti);
+        if (revoked) {
+            res
+                .status(401)
+                .json({ error: "Unauthorized - token has been revoked" });
+            return;
+        }
+        if (payload.sid !== undefined && (await isSessionRevoked(payload.sid))) {
+            res
+                .status(401)
+                .json({ error: "Unauthorized - session has been revoked" });
+            return;
+        }
+        if (payload.role === exports.UNKNOWN_ROLE && !allowUnknown) {
+            res.status(403).json({ error: "Forbidden - wallet not registered" });
+            return;
+        }
+        req.user = {
+            sub: payload.sub,
+            role: payload.role,
+            jti: payload.jti,
+            ...(payload.sid !== undefined ? { sid: payload.sid } : {}),
+        };
+        next();
     }
-    payload = verified;
-}
-catch {
-    res.status(401).json({ error: "Unauthorized - invalid token" });
-    return;
-}
-let payload;
-try {
-    const verified = jsonwebtoken_1.default.verify(authHeader.slice(7), secret, {
-        algorithms: ["HS256"],
-    });
-    if (typeof verified === "string") {
-        res.status(401).json({ error: "Unauthorized" });
-        return;
+    catch {
+        res.status(401).json({ error: "Unauthorized - invalid token" });
     }
-    payload = verified;
 }
-catch {
-    res.status(401).json({ error: "Unauthorized" });
-    return;
-}
-if (typeof payload.sub !== "string" ||
-    typeof payload.role !== "string" ||
-    typeof payload.jti !== "string" ||
-    payload.jti.length === 0) {
-    res.status(401).json({ error: "Unauthorized" });
-    return;
-}
-if (payload.role === exports.UNKNOWN_ROLE && !allowUnknown) {
-    res.status(403).json({ error: "Forbidden - wallet not registered" });
-    return;
-}
-if (payload.role === exports.UNKNOWN_ROLE && !allowUnknown) {
-    res.status(403).json({ error: "Forbidden - wallet not registered" });
-    return;
-}
-req.user = {
-    sub: payload.sub,
-    role: payload.role,
-    jti: payload.jti,
-    ...(typeof payload.sid === "string" ? { sid: payload.sid } : {}),
-};
-next();
-try { }
-catch {
-    res.status(401).json({ error: "Unauthorized - invalid token" });
-}
-;
-function requireRole(roles) {
-    return (req, res, next) => {
-        if (!req.user) {
-            res.status(401).json({ error: "Unauthorized" });
+function requireRole(allowedRoles) {
+    return function (req, res, next) {
+        if (!req.user || !req.user.role) {
+            res.status(401).json({ error: "Unauthorized - no user role" });
             return;
         }
         if (!allowedRoles.includes(req.user.role)) {

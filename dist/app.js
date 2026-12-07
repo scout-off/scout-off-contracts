@@ -10,6 +10,7 @@ const stellar_sdk_1 = require("@stellar/stellar-sdk");
 const config_1 = require("./config");
 const sep10_1 = require("./services/sep10");
 const errors_1 = require("./services/errors");
+const requestValidation_1 = require("./requestValidation");
 const auth_1 = require("./middleware/auth");
 const rateLimit_1 = require("./middleware/rateLimit");
 const db_1 = require("./db");
@@ -185,7 +186,7 @@ app.post("/auth", rateLimitMiddleware.postAuth, async (req, res) => {
     try {
         const verifiedAccount = await (0, sep10_1.verifyChallengeTx)(transaction, account);
         // Cap outstanding unconsumed challenges per account
-        await (0, sep10_1.checkChallengeLimit)(account, config_1.config.maxUnconsumedChallengesPerAccount);
+        await (0, rateLimit_1.checkChallengeLimit)(account, config_1.config.maxUnconsumedChallengesPerAccount);
         const session = await (0, sep10_1.issueSession)(verifiedAccount);
         logger_1.logger.info({ requestId, account: verifiedAccount, jti: session.token.split(".")[1] }, "POST /auth: session issued");
         metrics_1.authVerifications.labels("ok").inc();
@@ -230,7 +231,7 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req, res) 
 // Revoke token endpoint (admin only) — requireAuth must precede requireRole
 // so req.user is populated before the role check runs.
 // Rate limiting is applied to all admin endpoints.
-app.post("/api/admin/tokens/revoke", rateLimitMiddleware.admin, auth_1.requireAuth, (0, auth_1.requireRole)(["admin"]), validate({ body: RevokeBody }), async (req, res) => {
+app.post("/api/admin/tokens/revoke", rateLimitMiddleware.admin, auth_1.requireAuth, (0, auth_1.requireRole)(["admin"]), (0, requestValidation_1.validate)({ body: requestValidation_1.RevokeBody }), async (req, res) => {
     const requestId = req.requestId;
     const { token } = req.body;
     if (!token) {
@@ -239,87 +240,61 @@ app.post("/api/admin/tokens/revoke", rateLimitMiddleware.admin, auth_1.requireAu
     }
     let jti;
     let exp = null;
-    let payload;
     try {
-        const verified = jwt.verify(token, dependencies.jwtSecret, {
-            algorithms: ["HS256"],
-        });
-        if (typeof verified === "string") {
-            res.status(400).json({ error: "Invalid token" });
-            return;
+        // Use the same asymmetric / migration verification logic as requireAuth.
+        const { signingKeys, allowHs256Migration, jwtSecret } = config_1.config;
+        let jtiValue;
+        if (signingKeys) {
+            const parts = token.split(".");
+            if (parts.length !== 3)
+                throw new Error("malformed");
+            const header = JSON.parse(Buffer.from(parts[0], "base64url").toString());
+            const kid = typeof header.kid === "string" ? header.kid : undefined;
+            const pubKey = kid ? signingKeys.publicKeys.get(kid) : undefined;
+            if (!pubKey)
+                return res.status(400).json({ error: "Invalid token" });
+            const { payload } = await (0, jose_1.jwtVerify)(token, pubKey, {
+                algorithms: ["EdDSA"],
+                issuer: config_1.config.jwtIssuer || undefined,
+                audience: config_1.config.jwtAudience || undefined,
+            });
+            jtiValue = payload.jti;
+            exp = typeof payload.exp === "number" ? payload.exp : null;
         }
-        payload = verified;
+        else if (allowHs256Migration) {
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            const jwt = require("jsonwebtoken");
+            const payload = jwt.verify(token, jwtSecret, {
+                algorithms: ["HS256"],
+                issuer: config_1.config.jwtIssuer || undefined,
+                audience: config_1.config.jwtAudience || undefined,
+            });
+            jtiValue = payload.jti;
+            exp = payload.exp ?? null;
+        }
+        else {
+            return res.status(500).json({ error: "No verification key available" });
+        }
+        if (!jtiValue) {
+            return res.status(400).json({ error: "Token does not contain a jti claim" });
+        }
+        jti = jtiValue;
     }
     catch {
-        res.status(400).json({ error: "Invalid token" });
-        return;
+        logger_1.logger.warn({ requestId }, "POST /api/admin/tokens/revoke: invalid token");
+        return res.status(400).json({ error: "Invalid token" });
     }
-    if (signingKeys) {
-        const parts = token.split(".");
-        if (parts.length !== 3)
-            throw new Error("malformed");
-        const header = JSON.parse(Buffer.from(parts[0], "base64url").toString());
-        const kid = typeof header.kid === "string" ? header.kid : undefined;
-        const pubKey = kid ? signingKeys.publicKeys.get(kid) : undefined;
-        if (!pubKey)
-            return res.status(400).json({ error: "Invalid token" });
-        const { payload } = await (0, jose_1.jwtVerify)(token, pubKey, {
-            algorithms: ["EdDSA"],
-            issuer: config_1.config.jwtIssuer || undefined,
-            audience: config_1.config.jwtAudience || undefined,
-        });
-        jtiValue = payload.jti;
-        exp = typeof payload.exp === "number" ? payload.exp : null;
-    }
-    else if (allowHs256Migration) {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const jwt = require("jsonwebtoken");
-        const payload = jwt.verify(token, jwtSecret, {
-            algorithms: ["HS256"],
-            issuer: config_1.config.jwtIssuer || undefined,
-            audience: config_1.config.jwtAudience || undefined,
-        });
-        jtiValue = payload.jti;
-        exp = payload.exp ?? null;
-    }
-    else {
-        return res.status(500).json({ error: "No verification key available" });
-    }
-    try {
-        await dependencies.database.query("INSERT INTO revoked_tokens (jti) VALUES ($1) ON CONFLICT (jti) DO NOTHING", [payload.jti]);
-        res.json({ revoked: true });
-    }
-    catch (error) {
-        next(error);
-    }
-    jti = jtiValue;
+    // Store the token expiry so cleanup can properly track when to delete the revocation
+    await db_1.prisma.revokedToken.create({
+        data: {
+            jti,
+            expiresAt: exp ? new Date(exp * 1000) : undefined,
+        },
+    });
+    logger_1.logger.info({ requestId, jti }, "POST /api/admin/tokens/revoke: token revoked");
+    metrics_1.tokensRevoked.inc();
+    return res.json({ revoked: true });
 });
-try { }
-catch {
-    logger_1.logger.warn({ requestId }, "POST /api/admin/tokens/revoke: invalid token");
-    return res.status(400).json({ error: "Invalid token" });
-}
-;
-app.use("/api/evidence", createEvidenceRouter({
-    database: dependencies.database,
-    grantChecker: dependencies.grantChecker,
-    masterKey: dependencies.masterKey,
-    authenticate,
-}));
-app.use((_error, _req, res, _next) => {
-    res.status(500).json({ error: "Internal server error" });
-});
-// Store the token expiry so cleanup can properly track when to delete the revocation
-await db_1.prisma.revokedToken.create({
-    data: {
-        jti,
-        expiresAt: exp ? new Date(exp * 1000) : undefined,
-    },
-});
-logger_1.logger.info({ requestId, jti }, "POST /api/admin/tokens/revoke: token revoked");
-metrics_1.tokensRevoked.inc();
-return res.json({ revoked: true });
-;
 // Protected route — returns the authenticated caller's token claims.
 app.get("/api/tokens/me", auth_1.requireAuth, async (req, res) => {
     const requestId = req.requestId;

@@ -70,14 +70,6 @@ wait_with_backoff() {
   sleep "$(echo "scale=3; $sleep_ms / 1000" | bc)"
 }
 
-# Helper: check if contract is unpaused
-is_unpaused() {
-  local contract_id=$1
-  local result
-  result=$(stellar contract invoke --id "$contract_id" "${NETWORK_ARGS[@]}" -- health 2>/dev/null || echo '{"paused":null}')
-  echo "$result" | grep -q '"paused":false' && echo "true" || echo "false"
-}
-
 # Helper: unpause a single contract with retries
 unpause_contract_with_retry() {
   local name=$1

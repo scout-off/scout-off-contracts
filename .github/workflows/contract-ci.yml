@@ -964,17 +964,27 @@ jobs:
               -- "$@" | grep -oE 'C[A-Z0-9]{55}' | tail -1
           }
 
-          REG=$(_deploy registration --admin "$ADMIN" --xlm-token "$XLM_TOKEN" \
-              --fee-config "$FEE_CONFIG_JSON")
-          VER=$(_deploy verification --admin "$ADMIN" --registration-contract "$REG")
-          PROG=$(_deploy progress --admin "$ADMIN" --registration-contract "$REG")
-          SCOUT=$(_deploy scout_access --admin "$ADMIN" --xlm-token "$XLM_TOKEN" \
-              --fee-config "$FEE_CONFIG_JSON" --registration-contract "$REG")
+          # Constructors take only `admin` (scout_access also takes the
+          # payment token and fee config); cross-contract wiring is done by
+          # scripts/initialize.sh, exactly as in the bindings smoke-test job.
+          REG=$(_deploy registration --admin "$ADMIN")
+          VER=$(_deploy verification --admin "$ADMIN")
+          PROG=$(_deploy progress --admin "$ADMIN")
+          SCOUT=$(_deploy scout_access --admin "$ADMIN" \
+              --xlm_token "$XLM_TOKEN" --fee_config "$FEE_CONFIG_JSON")
+          for id in "$REG" "$VER" "$PROG" "$SCOUT"; do
+            [ -n "$id" ] || { echo "ERROR: a contract deploy returned an empty ID"; exit 1; }
+          done
 
-          stellar contract invoke --id "$VER" --source ci-deployer --network local \
-            -- set_progress_contract --progress-contract "$PROG" >/dev/null
-          stellar contract invoke --id "$SCOUT" --source ci-deployer --network local \
-            -- set_progress_contract --progress-contract "$PROG" >/dev/null
+          {
+            echo "REGISTRATION_CONTRACT_ID=$REG"
+            echo "VERIFICATION_CONTRACT_ID=$VER"
+            echo "PROGRESS_CONTRACT_ID=$PROG"
+            echo "SCOUT_ACCESS_CONTRACT_ID=$SCOUT"
+          } > .env.contracts
+          ADMIN_ADDRESS="$ADMIN" XLM_TOKEN_ADDRESS="$XLM_TOKEN" \
+            DEPLOYER_SECRET="$(stellar keys show ci-deployer)" \
+            bash scripts/initialize.sh local
 
           cat > .env.contracts <<EOF
           REGISTRATION_CONTRACT_ID=$REG

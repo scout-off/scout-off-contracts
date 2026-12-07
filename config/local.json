@@ -4,8 +4,13 @@
   "xlm_token_address": null,
   "xlm_token_address_note": "Derived at runtime via 'stellar contract id asset --asset native --network local', or supplied through the XLM_TOKEN_ADDRESS environment variable.",
   "fee_config": {
-    "base_fee": 100,
-    "fee_bps": 30,
-    "treasury": "GDNQ2CT3R5J7Z5J7Z5J7Z5J7Z5J7Z5J7Z5J7Z5J7Z5J7Z5J7Z5J7Z5"
+    "contact_fee_stroops": "1000000",
+    "basic_sub_stroops": "10000000",
+    "pro_sub_stroops": "30000000",
+    "elite_sub_stroops": "70000000",
+    "sub_duration_secs": 2592000,
+    "trial_offer_escrow_stroops": "5000000",
+    "trial_offer_expiry_secs": 604800,
+    "pro_contact_limit": 10
   }
 }
