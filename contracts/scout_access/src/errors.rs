@@ -236,6 +236,9 @@ pub enum ScoutAccessError {
     /// The player has been erased via `registration.deregister_player`; all
     /// player-scoped writes are permanently blocked for this player_id.
     PlayerErased = 61,
+    /// `purge_player_data` was called but the registration contract is not
+    /// wired or did not confirm a pending erasure for the player (#1807).
+    ErasureNotAuthorized = 62,
 }
 
 impl AdminError for ScoutAccessError {

@@ -69,7 +69,7 @@ async function revokeFamily(sessionId: string, reason: string): Promise<void> {
       where: { id: sessionId, revokedAt: null },
       data: { revokedAt: now, revokedReason: reason },
     });
-    await tx.refreshToken.updateMany({
+    await tx.sessionRefreshToken.updateMany({
       where: { sessionId, revokedAt: null },
       data: { revokedAt: now },
     });
@@ -112,7 +112,7 @@ export async function revokeAccountSessions(
       where: { account, revokedAt: null },
       data: { revokedAt: now, revokedReason: reason },
     });
-    await tx.refreshToken.updateMany({
+    await tx.sessionRefreshToken.updateMany({
       where: { session: { is: { account } }, revokedAt: null },
       data: { revokedAt: now },
     });
@@ -142,7 +142,7 @@ export async function refreshSession(
   }
 
   const tokenHash = hashRefreshToken(presentedToken);
-  const current = await prisma.refreshToken.findUnique({
+  const current = await prisma.sessionRefreshToken.findUnique({
     where: { id: tokenHash },
     include: { session: true },
   });
@@ -170,7 +170,7 @@ export async function refreshSession(
       return false;
     }
 
-    const claimed = await tx.refreshToken.updateMany({
+    const claimed = await tx.sessionRefreshToken.updateMany({
       where: {
         id: tokenHash,
         revokedAt: null,
@@ -182,7 +182,7 @@ export async function refreshSession(
     if (claimed.count !== 1) {
       return false;
     }
-    await tx.refreshToken.create({
+    await tx.sessionRefreshToken.create({
       data: {
         id: nextHash,
         sessionId: current.sessionId,
@@ -194,7 +194,7 @@ export async function refreshSession(
   });
 
   if (!rotated) {
-    const latest = await prisma.refreshToken.findUnique({
+    const latest = await prisma.sessionRefreshToken.findUnique({
       where: { id: tokenHash },
       select: { rotatedAt: true, sessionId: true },
     });

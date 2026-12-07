@@ -608,6 +608,9 @@ pub enum DataKey {
     /// registration pushes the tombstone to each contract rather than each
     /// contract pulling from registration on every write (issue #1622).
     Erased(u64),
+    /// O(1) distinct-player counter for a validator, mirroring the length of
+    /// `ValidatorPlayers(validator)`. Read by `get_validator_activity_report`.
+    ValidatorPlayerCount(Address),
 }
 
 /// Snapshot of both cross-contract peer address pointers held by the

@@ -32,6 +32,10 @@ const ADMIN_BUMP_LEDGERS: u32 = 518_400;
 
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HISTORY_PAGE_SIZE: u32 = 8;
+/// History entries removed per `purge_player_data` call, sized so a call
+/// (entries, their history pages and the final-page scalars) stays under
+/// Soroban's 50 write-entry / 100 footprint-entry transaction limits.
+pub const PURGE_PAGE_SIZE: u32 = 32;
 
 // Minimal client for the registration contract.
 // Used to sync a player's level after advance_level / reset_player_level.
@@ -1310,7 +1314,6 @@ impl ProgressContract {
             _ => return Err(ProgressError::ErasureNotAuthorized),
         }
 
-        const PAGE_SIZE: u32 = 50;
         let mut removed: u32 = 0;
 
         let total: u32 = env
@@ -1328,7 +1331,7 @@ impl ProgressContract {
         }
 
         // Remove history entries starting at cursor+1 (entries are 1-indexed).
-        let next_cursor = cursor.saturating_add(PAGE_SIZE).min(total);
+        let next_cursor = cursor.saturating_add(PURGE_PAGE_SIZE).min(total);
         for offset in 0..(next_cursor - cursor) {
             let idx = cursor + offset + 1;
             let key = DataKey::HistoryEntry(player_id, idx);
@@ -2224,7 +2227,8 @@ impl ProgressContract {
             .storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::RegistrationContract);
-        let registration_addr = registration_addr.ok_or(ProgressError::RegistrationNotConfigured)?;
+        let registration_addr =
+            registration_addr.ok_or(ProgressError::RegistrationNotConfigured)?;
 
         registration_addr.require_auth();
 
@@ -2232,9 +2236,11 @@ impl ProgressContract {
         env.storage()
             .persistent()
             .set(&DataKey::Erased(player_id), &true);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Erased(player_id), PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Erased(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         Ok(())
     }
@@ -3942,6 +3948,9 @@ mod tests {
                 .set(&DataKey::MigrationCursor(player), &player);
         });
 
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         // Purge to completion.
         let mut cursor = 0u32;
         loop {
@@ -4160,6 +4169,9 @@ mod tests {
         client.advance_level(&validator, &player_id, &1u32);
         assert_eq!(client.get_history_count(&player_id), 1);
 
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         client.pause_contract();
 
         // Paused must not block erasure.
@@ -4206,8 +4218,11 @@ mod tests {
 
     #[test]
     fn test_purge_player_data_u32_max_cursor_returns_typed_error() {
-        let (_env, client, validator) = setup();
+        let (env, client, validator) = setup();
         let player_id = 88u64;
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
 
         client.advance_level(&validator, &player_id, &1u32);
 

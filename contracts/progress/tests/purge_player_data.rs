@@ -8,7 +8,7 @@ use soroban_sdk::{
     Address, BytesN, Env,
 };
 
-const PAGE: u32 = 50;
+use scoutchain_progress::PURGE_PAGE_SIZE as PAGE;
 
 fn setup() -> (Env, ProgressContractClient<'static>) {
     let env = Env::default();
@@ -16,6 +16,9 @@ fn setup() -> (Env, ProgressContractClient<'static>) {
     let id = env.register(ProgressContract, (Address::generate(&env),));
     let client = ProgressContractClient::new(&env, &id);
     client.open_migration_window();
+    client.set_registration_contract(&scoutchain_shared_types::testutils::active_registry_stub(
+        &env,
+    ));
     (env, client)
 }
 
@@ -145,7 +148,7 @@ fn test_purge_120_entries_is_paged_with_monotonic_cursor() {
             break;
         }
     }
-    assert_eq!(calls, 3);
+    assert_eq!(calls, total.div_ceil(PAGE));
     assert_eq!(cursor, total);
     assert_erased(&client, player_id);
 }

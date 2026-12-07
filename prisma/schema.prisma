@@ -12,8 +12,8 @@ datasource db {
 }
 
 model RevokedToken {
-  jti       String   @id @db.VarChar(128)
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  jti       String    @id @db.VarChar(128)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   expiresAt DateTime? @map("expires_at") @db.Timestamptz(6)
 
   @@index([createdAt], map: "idx_revoked_tokens_created_at")
@@ -40,6 +40,35 @@ model RefreshToken {
 
   @@index([expiresAt], map: "idx_refresh_tokens_expires_at")
   @@map("refresh_tokens")
+}
+
+/// Revocable login session (#1978); access tokens carry its id as `sid`.
+/// Mirrors migrations/018_session_management.sql.
+model Session {
+  id            String                @id
+  account       String
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  revokedAt     DateTime?             @map("revoked_at") @db.Timestamptz(6)
+  revokedReason String?               @map("revoked_reason")
+  refreshTokens SessionRefreshToken[]
+
+  @@index([account, revokedAt], map: "sessions_account_revoked_at_idx")
+  @@map("sessions")
+}
+
+/// One refresh token in a session's rotation family; `id` is sha256(token).
+model SessionRefreshToken {
+  id         String    @id
+  sessionId  String    @map("session_id")
+  role       String
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  rotatedAt  DateTime? @map("rotated_at") @db.Timestamptz(6)
+  replacedBy String?   @map("replaced_by")
+  session    Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([sessionId, revokedAt], map: "session_refresh_tokens_session_revoked_at_idx")
+  @@map("session_refresh_tokens")
 }
 
 model Player {
@@ -79,11 +108,11 @@ model Scout {
 }
 
 model ScoutSubscription {
-  scout         String   @id @map("scout") @db.VarChar(56)
-  tier          String   @db.VarChar(16)
-  subscribedAt  BigInt   @map("subscribed_at")
-  expiresAt     BigInt   @map("expires_at")
-  updatedAt     DateTime @default(now()) @map("updated_db_at") @db.Timestamptz(6)
+  scout        String   @id @map("scout") @db.VarChar(56)
+  tier         String   @db.VarChar(16)
+  subscribedAt BigInt   @map("subscribed_at")
+  expiresAt    BigInt   @map("expires_at")
+  updatedAt    DateTime @default(now()) @map("updated_db_at") @db.Timestamptz(6)
 
   scoutRel Scout @relation(fields: [scout], references: [wallet])
 

@@ -208,6 +208,7 @@ Implements the GDPR right-to-erasure. The `player_id` is permanently freed.
 |---|---|
 | **Auth** | Admin must sign |
 | **Errors** | `PlayerNotFound` · `NotInitialized` · `Unauthorized` |
+| **Cross-contract calls:** | progress.mark_player_erased · verification.mark_player_erased · scout_access.mark_player_erased — sets the erasure tombstone on each wired peer (see `begin_erasure`) |
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
@@ -3898,6 +3899,7 @@ back in while the returned `more` flag is `true`. See
 | **Guards** | `require_not_paused` then `require_initialized`, both before auth and before any state change |
 | **Returns** | `(next_cursor, more)` — `next_cursor` is the cursor to pass on the next call; `more` is `true` when at least one further page remains |
 | **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` |
+| **Cross-contract calls:** | registration.try_is_erasure_authorized — the purge fails with `ErasureNotAuthorized` unless registration confirms a pending (or completed) erasure. The same check runs in verification and scout_access. |
 | **Emits** | `player_data_purged` with `(player_id, next_cursor, more)` |
 
 Keys removed, by page:
@@ -5658,6 +5660,7 @@ pub struct TrialOffer {
 | 19 | `InvalidCooldown` | Cooldown value exceeds the maximum allowed (7 days) |
 | 20 | `ScoutCapReached` | `register_scout` / `admin_seed_scout` would exceed `MAX_SCOUTS` (10,000) live scouts — a hard stop (#1641) |
 | 21 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
+| 22 | `PlayerErased` | The player has been erased via `deregister_player`; all player-scoped writes are permanently blocked for this `player_id`. |
 
 ### `VerificationError` (verification contract)
 
@@ -5727,6 +5730,9 @@ pub struct TrialOffer {
 | 61 | `InvalidCooldown` | Cooldown value exceeds the maximum allowed (7 days). |
 | 62 | `RegistrationNotConfigured` | The registration contract is not wired (`set_registration_contract`); milestone commits fail closed rather than skipping the player check. |
 | 63 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
+| 65 | `InvalidPurgeCursor` | `purge_player_data` was called with a cursor other than the next expected cursor for this player. |
+| 66 | `PlayerErased` | The player has been erased via `registration.deregister_player`; all player-scoped writes are permanently blocked. |
+| 67 | `ErasureNotAuthorized` | `purge_player_data` was called but registration is not wired or did not confirm a pending erasure for the player (#1807). |
 
 ### `ProgressError` (progress contract)
 
@@ -5760,6 +5766,9 @@ pub struct TrialOffer {
 | 26 | `SeedTimestampRegression` | `admin_seed_history` entry's timestamp or ledger precedes the previous entry. |
 | 27 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
 | 28 | `HistoryRootMissing` | `verify_and_seal_root` could not find a stored Merkle root for the player during an idempotent seeding replay. The player exists but the expected root is absent, so this is not a `PlayerNotFound` condition. |
+| 29 | `InvalidPurgeCursor` | `purge_player_data` was called with a cursor other than the next expected cursor for this player. |
+| 30 | `PlayerErased` | The player has been erased via `registration.deregister_player`; all player-scoped writes are permanently blocked. |
+| 31 | `ErasureNotAuthorized` | `purge_player_data` was called but registration is not wired or did not confirm a pending erasure for the player (#1807). |
 
 ### `ScoutAccessError` (scout_access contract)
 
@@ -5824,6 +5833,10 @@ pub struct TrialOffer {
 | 52 | `PlayerDeactivated` | The target player has been deactivated by the registration admin and is no longer discoverable; contacts and trial offers are rejected without charging the scout. |
 | 53 | `PlayerNotFound` | The target player is not registered (unknown `player_id`). Closes #301. |
 | 58 | `InvalidTrialIndex` | `admin_seed_trial_offer` was called with a `trial_index` that is not exactly `TrialCounter + 1` for the target player. Mirrors progress's `InvalidHistoryIndex` for the same contiguity violation. |
+| 59 | `TrialEscrowOutstanding` | `purge_player_data` found an unexpired, non-zero `TrialEscrow` for the player; refund or expire it first. |
+| 60 | `InvalidPurgeCursor` | `purge_player_data` was called with a cursor other than the next expected cursor for this player. |
+| 61 | `PlayerErased` | The player has been erased via `registration.deregister_player`; all player-scoped writes are permanently blocked. |
+| 62 | `ErasureNotAuthorized` | `purge_player_data` was called but registration is not wired or did not confirm a pending erasure for the player (#1807). |
 
 ---
 
@@ -6188,6 +6201,49 @@ errors and the `player_data_purged` event) are documented under
 and [scout_access](#purge_player_data--scout_access). See
 [`docs/PLAYER_ERASURE.md`](PLAYER_ERASURE.md) for the end-to-end erasure
 procedure.
+
+#### `begin_erasure(player_id: u64) -> Result<(), ScoutChainError>` — registration
+
+Admin-only, idempotent. Deactivates the player and records
+`ErasurePending(player_id)`, which authorises the `purge_player_data`
+entrypoints on progress, verification and scout_access. `deregister_player`
+completes the erasure.
+
+#### `is_erasure_pending(player_id: u64) -> bool` — registration
+
+`true` once `begin_erasure` has been called and before `deregister_player`
+has completed the erasure.
+
+#### `is_erasure_authorized(player_id: u64) -> bool` — registration
+
+Check called by the purging contracts: `true` when erasure is pending or the
+player no longer exists (so purges can be re-run after deregistration).
+Purges fail with `ErasureNotAuthorized` when this returns `false`.
+
+#### `mark_player_erased(player_id: u64) -> Result<(), Error>` — verification, progress, scout_access
+
+Sets the `Erased(player_id)` tombstone. Called by
+`registration.deregister_player` after the purges; only the wired registration
+contract may call it (`require_auth` on its address). Afterwards every
+player-scoped write fails with `PlayerErased`.
+
+#### `get_xlm_token() -> Option<Address>` — scout_access
+
+The native XLM token contract configured at initialization; `None` before
+initialization. Used by the off-chain solvency monitor to query the contract's
+balance.
+
+#### `get_outstanding_escrows_page(offset: u32, limit: u32) -> (Vec<(u64, u32, i128)>, bool)` — scout_access
+
+Pages through outstanding trial escrows as `(player_id, trial_index, amount)`.
+`limit` is clamped to `1..=50`; the flag is `true` while more entries follow.
+The solvency monitor sums these to check escrow coverage.
+
+#### `get_scout_verification_history(scout_id: u64) -> Result<Vec<ScoutVerificationRecord>, ScoutChainError>` — registration
+
+Bounded, append-only history (last `MAX_SCOUT_VERIFICATION_HISTORY` entries,
+oldest first) of the scout's verification records; one snapshot is appended
+on every `verify_scout` and `unverify_scout`. `ScoutNotFound` for unknown IDs.
 
 #### `unverify_scout(scout_id, reason) -> Result<(), ScoutChainError>` — registration
 

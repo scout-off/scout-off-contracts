@@ -53,6 +53,11 @@ pub struct RegistrationStub;
 
 #[contractimpl]
 impl RegistrationStub {
+    /// Every player counts as pending erasure so purge tests run (#1807).
+    pub fn is_erasure_authorized(_env: Env, _player_id: u64) -> bool {
+        true
+    }
+
     pub fn get_scout_by_wallet(env: Env, wallet: Address) -> ScoutProfile {
         ScoutProfile {
             scout_id: 1,

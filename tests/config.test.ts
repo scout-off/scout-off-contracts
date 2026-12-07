@@ -29,6 +29,9 @@ const VALID_MIGRATION = {
   STELLAR_NETWORK: "testnet",
 };
 
+/** Alias used by the issuer/audience/admin tests below. */
+const VALID = VALID_ASYMMETRIC;
+
 const VALID_ADMIN_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
 describe("loadConfig", () => {

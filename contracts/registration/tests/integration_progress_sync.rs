@@ -21,27 +21,30 @@
 /// contracts/scout_access/tests/integration_trial_offer_flow.rs.
 use scoutchain_progress::{ProgressContract, ProgressContractClient};
 use scoutchain_registration::{PlayerVitals, RegistrationContract, RegistrationContractClient};
+use scoutchain_shared_types::testutils::active_registry_stub;
 use scoutchain_shared_types::ProgressLevel;
-use soroban_sdk::{testutils::Address as _, vec, Address, Env, String};
+use scoutchain_verification::{VerificationContract, VerificationContractClient};
+use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
 
 struct Harness {
     env: Env,
     registration: RegistrationContractClient<'static>,
     progress: ProgressContractClient<'static>,
-    // Stands in for the verification contract, which is the whitelisted
-    // caller of advance_level. The verification <-> progress link itself is
-    // out of scope here — it's already covered by progress's own unit tests
-    // and doesn't need a real verification contract deployed for this file
-    // to exercise the registration <-> progress link in isolation.
+    // The whitelisted caller of advance_level. A real verification contract
+    // is deployed because advance_level validates `milestone_ref` against it
+    // (#457); its own registration peer is a stub so the registration under
+    // test here is exercised only through the progress link.
     verification: Address,
+    verifier: VerificationContractClient<'static>,
+    validator: Address,
 }
 
 fn dummy_vitals(env: &Env, region: &str) -> PlayerVitals {
     PlayerVitals {
         age: 20,
-        position: String::from_str(env, "Midfielder"),
+        position: String::from_str(env, "CM"),
         region: String::from_str(env, region),
-        nationality: String::from_str(env, "Nigeria"),
+        nationality: String::from_str(env, "NG"),
     }
 }
 
@@ -51,27 +54,49 @@ fn setup() -> Harness {
 
     let admin = Address::generate(&env);
 
-    let reg_id = env.register(RegistrationContract, ());
+    let reg_id = env.register(RegistrationContract, (admin.clone(),));
     let registration = RegistrationContractClient::new(&env, &reg_id);
-    registration.initialize(&admin);
 
-    let prog_id = env.register(ProgressContract, ());
+    let prog_id = env.register(ProgressContract, (admin.clone(),));
     let progress = ProgressContractClient::new(&env, &prog_id);
-    progress.initialize(&admin);
 
-    let verification = Address::generate(&env);
-    progress.set_verification_contract(&verification);
+    let ver_id = env.register(VerificationContract, (admin.clone(),));
+    let verifier = VerificationContractClient::new(&env, &ver_id);
+    verifier.set_registration_contract(&active_registry_stub(&env));
+    let validator = Address::generate(&env);
+    verifier.register_validator(
+        &validator,
+        &String::from_str(&env, "UEFA-B-License-2026"),
+        &String::from_str(&env, "Academy"),
+        &Vec::new(&env),
+    );
+    progress.set_verification_contract(&ver_id);
 
     Harness {
         env,
         registration,
         progress,
-        verification,
+        verification: ver_id,
+        verifier,
+        validator,
     }
 }
 
+/// Approve one milestone for `player_id` so `advance_level(.., 1)` has a
+/// valid `milestone_ref`.
+fn approve_first_milestone(h: &Harness, player_id: u64) {
+    h.verifier.approve_milestone(
+        &h.validator,
+        &player_id,
+        &String::from_str(&h.env, "first milestone"),
+        &String::from_str(&h.env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"),
+        &None,
+    );
+}
+
 fn wire_registration_link(h: &Harness) {
-    h.progress.set_registration_contract(&h.registration.address);
+    h.progress
+        .set_registration_contract(&h.registration.address);
     h.registration.set_progress_contract(&h.progress.address);
 }
 
@@ -83,10 +108,13 @@ fn test_advance_level_syncs_into_registration_level_index() {
     let h = setup();
     wire_registration_link(&h);
 
-    let region = "West Africa";
+    let region = "NG";
     let wallet = Address::generate(&h.env);
     let vitals = dummy_vitals(&h.env, region);
-    let hashes = vec![&h.env, String::from_str(&h.env, "QmTest")];
+    let hashes = vec![
+        &h.env,
+        String::from_str(&h.env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"),
+    ];
     let player_id = h.registration.register_player(&wallet, &vitals, &hashes);
 
     let region_str = String::from_str(&h.env, region);
@@ -107,6 +135,7 @@ fn test_advance_level_syncs_into_registration_level_index() {
     // trigger progress.advance_level -> registration.set_player_level,
     // moving the player from the Unverified bucket into the
     // VerifiedIdentity bucket.
+    approve_first_milestone(&h, player_id);
     h.progress.advance_level(&h.verification, &player_id, &1u32);
 
     let after = h.registration.filter_players(
@@ -135,8 +164,11 @@ fn test_set_player_level_rejects_non_progress_contract_caller() {
     wire_registration_link(&h);
 
     let wallet = Address::generate(&h.env);
-    let vitals = dummy_vitals(&h.env, "Europe");
-    let hashes = vec![&h.env, String::from_str(&h.env, "QmTest")];
+    let vitals = dummy_vitals(&h.env, "GB");
+    let hashes = vec![
+        &h.env,
+        String::from_str(&h.env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"),
+    ];
     let player_id = h.registration.register_player(&wallet, &vitals, &hashes);
 
     // Clear mocked auths so the registered progress contract address's
@@ -162,14 +194,19 @@ fn test_set_player_level_rejects_non_progress_contract_caller() {
 fn test_advance_level_returns_registration_call_failed_when_registration_side_unwired() {
     let h = setup();
 
-    h.progress.set_registration_contract(&h.registration.address);
+    h.progress
+        .set_registration_contract(&h.registration.address);
     // Deliberately skip: h.registration.set_progress_contract(...)
 
     let wallet = Address::generate(&h.env);
-    let vitals = dummy_vitals(&h.env, "Europe");
-    let hashes = vec![&h.env, String::from_str(&h.env, "QmTest")];
+    let vitals = dummy_vitals(&h.env, "GB");
+    let hashes = vec![
+        &h.env,
+        String::from_str(&h.env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"),
+    ];
     let player_id = h.registration.register_player(&wallet, &vitals, &hashes);
 
+    approve_first_milestone(&h, player_id);
     let result = h
         .progress
         .try_advance_level(&h.verification, &player_id, &1u32);
@@ -186,27 +223,27 @@ fn test_advance_level_returns_registration_call_failed_when_registration_side_un
     );
 }
 
-/// Documents that the registration link is optional, backward-compatible
-/// configuration, not a required dependency: with neither
-/// set_registration_contract nor set_progress_contract ever called,
-/// advance_level must not attempt (and therefore cannot fail) a sync it was
-/// never configured to perform. registration.get_player still resolves the
-/// correct level on its own via a live cross-call to progress.get_level,
-/// entirely independent of set_player_level ever having run — see the
-/// module-level comment for why that distinction is the whole point of this
-/// file.
+/// The registration link is required: with no registration contract wired,
+/// `advance_level` fails closed with `RegistrationNotConfigured` rather than
+/// skipping the level sync (see `ProgressError::RegistrationNotConfigured`).
 #[test]
-fn test_advance_level_succeeds_without_registration_contract_configured() {
+fn test_advance_level_fails_closed_without_registration_contract_configured() {
     let h = setup();
 
     let wallet = Address::generate(&h.env);
-    let vitals = dummy_vitals(&h.env, "Europe");
-    let hashes = vec![&h.env, String::from_str(&h.env, "QmTest")];
+    let vitals = dummy_vitals(&h.env, "GB");
+    let hashes = vec![
+        &h.env,
+        String::from_str(&h.env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"),
+    ];
     let player_id = h.registration.register_player(&wallet, &vitals, &hashes);
 
-    let level = h.progress.advance_level(&h.verification, &player_id, &1u32);
-    assert_eq!(level, ProgressLevel::VerifiedIdentity);
-
-    let profile = h.registration.get_player(&player_id);
-    assert_eq!(profile.level, ProgressLevel::VerifiedIdentity);
+    approve_first_milestone(&h, player_id);
+    let result = h
+        .progress
+        .try_advance_level(&h.verification, &player_id, &1u32);
+    assert!(
+        format!("{result:?}").contains("RegistrationNotConfigured"),
+        "expected RegistrationNotConfigured, got: {result:?}"
+    );
 }

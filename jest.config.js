@@ -1,8 +1,9 @@
 module.exports = {
   preset: "ts-jest",
   testEnvironment: "node",
-  testMatch: ["**/*.test.ts"],
-  roots: ["<rootDir>/tests"],
+  testMatch: ["**/*.test.ts", "<rootDir>/scripts/__tests__/**/*.test.js"],
+  roots: ["<rootDir>/tests", "<rootDir>/src"],
+  setupFiles: ["<rootDir>/tests/setupEnv.ts"],
   transform: {
     "^.+\\.tsx?$": "ts-jest"
   },

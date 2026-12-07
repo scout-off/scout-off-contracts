@@ -886,7 +886,8 @@ jobs:
           node-version: '20'
 
       - name: Install npm dependencies
-        run: npm ci --ignore-scripts
+        # package-lock.json is gitignored, so `npm ci` cannot be used.
+        run: npm install --ignore-scripts --no-audit --no-fund
 
       - name: Build WASM contracts
         run: cargo build --workspace --target wasm32v1-none --release --locked

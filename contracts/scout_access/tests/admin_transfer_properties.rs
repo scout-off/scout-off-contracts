@@ -7,7 +7,7 @@
 //! 4. A replaced proposal cannot be accepted by the old proposed address.
 
 use scoutchain_scout_access::{FeeConfig, ScoutAccessContract, ScoutAccessContractClient};
-use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke};
 use soroban_sdk::{vec, Address, Env, Symbol, Val, Vec};
 
 struct Harness {
@@ -252,19 +252,17 @@ fn test_transfer_admin_emits_propose_event() {
     let new_admin = Address::generate(&h.env);
 
     // Capture the events emitted by propose_admin.
-    let propose_events = h.env.events().all();
     propose(&h, &new_admin);
-    let propose_events = h.env.events().all();
-    let propose_count = propose_events.len();
+    let propose_count = h.env.events().all().events().len();
     assert!(propose_count > 0);
 
     // Capture the events emitted by transfer_admin.
     let other = Address::generate(&h.env);
     transfer(&h, &other);
-    let transfer_events = h.env.events().all();
+    let transfer_count = h.env.events().all().events().len();
 
     // The alias must emit the same event shape as propose_admin.
-    assert_eq!(transfer_events.len(), propose_count);
+    assert_eq!(transfer_count, propose_count);
 }
 
 #[test]

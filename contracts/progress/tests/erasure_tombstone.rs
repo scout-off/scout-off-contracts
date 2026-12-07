@@ -3,9 +3,9 @@
 //! Once a player is erased via `registration.deregister_player`, all player-scoped
 //! writes must be permanently blocked with `PlayerErased` error.
 
-use scoutchain_progress::{ProgressContract, ProgressContractClient, ProgressError, ProgressEntry};
+use scoutchain_progress::{ProgressContract, ProgressContractClient, ProgressEntry, ProgressError};
 use scoutchain_shared_types::ProgressLevel;
-use soroban_sdk::{testutils::Address as_, Address, Env, BytesN};
+use soroban_sdk::{testutils::Address as _, Address, BytesN, Env};
 
 #[test]
 fn test_mark_player_erased_sets_tombstone() {
@@ -13,7 +13,7 @@ fn test_mark_player_erased_sets_tombstone() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(ProgressContract, (admin.clone(),));
     let client = ProgressContractClient::new(&env, &contract_id);
@@ -23,25 +23,27 @@ fn test_mark_player_erased_sets_tombstone() {
 
     // Mark player as erased (authorized by registration contract)
     let player_id = 123u64;
-    client
-        .try_mark_player_erased(&player_id)
-        .unwrap();
+    client.mark_player_erased(&player_id);
 
     // Verify the tombstone is set
-    let erased = env
-        .storage()
-        .persistent()
-        .get::<scoutchain_progress::DataKey, bool>(&scoutchain_progress::DataKey::Erased(player_id))
-        .unwrap();
+    let erased = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<scoutchain_progress::DataKey, bool>(&scoutchain_progress::DataKey::Erased(
+                player_id,
+            ))
+            .unwrap()
+    });
     assert!(erased);
 }
 
 #[test]
 fn test_mark_player_erased_requires_registration_auth() {
     let env = Env::default();
+    env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
     let unauthorized = Address::generate(&env);
 
     let contract_id = env.register(ProgressContract, (admin.clone(),));
@@ -52,7 +54,8 @@ fn test_mark_player_erased_requires_registration_auth() {
 
     // Try to mark as erased with unauthorized caller
     let player_id = 123u64;
-    env.mock_auths(&unauthorized, &[]);
+    let _ = &unauthorized;
+    env.set_auths(&[]);
     let result = client.try_mark_player_erased(&player_id);
     assert!(result.is_err());
 }
@@ -79,7 +82,7 @@ fn test_reset_player_level_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(ProgressContract, (admin.clone(),));
     let client = ProgressContractClient::new(&env, &contract_id);
@@ -103,7 +106,7 @@ fn test_admin_seed_history_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(ProgressContract, (admin.clone(),));
     let client = ProgressContractClient::new(&env, &contract_id);
@@ -139,7 +142,7 @@ fn test_restore_player_level_record_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(ProgressContract, (admin.clone(),));
     let client = ProgressContractClient::new(&env, &contract_id);

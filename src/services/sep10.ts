@@ -5,6 +5,7 @@ import { WebAuth, Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { prisma } from "../db";
 import { config } from "../config";
 import type { SigningKeys } from "../keys";
+import { AuthError, wrapSdkAuth } from "./errors";
 
 interface Sep10TokenPayload {
   sub: string;
@@ -195,12 +196,14 @@ export async function verifyChallengeTx(
 
   // readChallengeTx validates the structure, time bounds, sequence, home
   // domain, web auth domain and network passphrase.
-  const { tx, clientAccountID } = WebAuth.readChallengeTx(
-    challengeTx,
-    serverAccount,
-    networkPassphrase,
-    homeDomain,
-    webAuthDomain
+  const { tx, clientAccountID } = wrapSdkAuth(() =>
+    WebAuth.readChallengeTx(
+      challengeTx,
+      serverAccount,
+      networkPassphrase,
+      homeDomain,
+      webAuthDomain
+    )
   );
 
   if (clientAccountID !== clientAccount) {
