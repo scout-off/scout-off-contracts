@@ -21,7 +21,7 @@
  *   npx vitest run examples/updateProfile.integration.test.ts
  */
 import { describe, it, expect } from "vitest";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-base";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { Client as RegistrationClient, networks } from "@scoutchain/bindings-registration";
 import { updateProfile } from "./updateProfile";
 

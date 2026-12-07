@@ -32,7 +32,7 @@
  *   curl "https://friendbot.stellar.org?addr=<PUBLIC_KEY>"
  */
 import { describe, it, expect } from "vitest";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-base";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import {
   Client as ScoutAccessClient,
   networks,
