@@ -64,6 +64,7 @@ describe.skipIf(!hasLiveConfig)("updateProfile (live contract)", () => {
     const readClient = new RegistrationClient({
       ...networks[network],
       rpcUrl: INTEGRATION_RPC_URL as string,
+      allowHttp: (INTEGRATION_RPC_URL as string).startsWith("http://"),
     });
     const assembled = await readClient.get_player({ player_id: playerId });
     const player =

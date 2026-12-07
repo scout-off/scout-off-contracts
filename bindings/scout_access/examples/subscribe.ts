@@ -156,6 +156,7 @@ export async function subscribeScout(params: SubscribeParams): Promise<Subscribe
   const client = new ScoutAccessClient({
     ...networks[network],
     rpcUrl,
+    allowHttp: rpcUrl.startsWith("http://"),
     publicKey,
     signTransaction,
   });
@@ -164,7 +165,8 @@ export async function subscribeScout(params: SubscribeParams): Promise<Subscribe
   try {
     const assembled = await client.subscribe({
       scout,
-      tier: { [tier]: {} } as Parameters<typeof client.subscribe>[0]["tier"],
+      // Soroban enums are tagged unions in the generated bindings.
+      tier: { tag: tier, values: undefined },
     });
     sent = await assembled.signAndSend();
   } catch (err) {
@@ -193,6 +195,7 @@ export async function payToContact(params: PayToContactParams): Promise<PayToCon
   const client = new ScoutAccessClient({
     ...networks[network],
     rpcUrl,
+    allowHttp: rpcUrl.startsWith("http://"),
     publicKey,
     signTransaction,
   });

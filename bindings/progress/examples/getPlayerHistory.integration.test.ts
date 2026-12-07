@@ -21,7 +21,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { Client as ProgressClient, networks } from "@scoutchain/bindings-progress";
-import { getPlayerHistory } from "./getPlayerHistory";
+import { getPlayerHistory, levelName } from "./getPlayerHistory";
 
 const { INTEGRATION_RPC_URL, INTEGRATION_NETWORK, INTEGRATION_PLAYER_ID } = process.env;
 
@@ -53,8 +53,8 @@ describe.skipIf(!hasLiveConfig)("getPlayerHistory (live contract)", () => {
 
       // Both level fields are valid ProgressLevel strings
       const validLevels = ["Unverified", "VerifiedIdentity", "PerformanceMilestones", "EliteTier"];
-      expect(validLevels).toContain(String(entry.old_level));
-      expect(validLevels).toContain(String(entry.new_level));
+      expect(validLevels).toContain(levelName(entry.old_level));
+      expect(validLevels).toContain(levelName(entry.new_level));
 
       // updated_at is a plausible Unix timestamp (after 2024-01-01)
       expect(Number(entry.updated_at)).toBeGreaterThan(1_704_067_200);
@@ -117,7 +117,7 @@ describe.skipIf(!hasLiveConfig)("getPlayerHistory (live contract)", () => {
     expect(paged.history.length).toBe(pageSize);
     for (let i = 0; i < pageSize; i++) {
       expect(paged.history[i].updated_at).toEqual(full.history[i].updated_at);
-      expect(String(paged.history[i].new_level)).toEqual(String(full.history[i].new_level));
+      expect(levelName(paged.history[i].new_level)).toEqual(levelName(full.history[i].new_level));
     }
   });
 
@@ -126,6 +126,7 @@ describe.skipIf(!hasLiveConfig)("getPlayerHistory (live contract)", () => {
     const client = new ProgressClient({
       ...networks[network],
       rpcUrl,
+      allowHttp: rpcUrl.startsWith("http://"),
     });
 
     const countAssembled = await client.get_history_count({ player_id: playerId });

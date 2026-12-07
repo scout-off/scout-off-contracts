@@ -18,7 +18,7 @@ NETWORK_ARGS=(--rpc-url "$RPC_URL" --network-passphrase "${NETWORK_PASSPHRASE:-S
 source .env.contracts
 
 for name in it-player it-scout it-validator; do
-  stellar keys show "$name" &>/dev/null || stellar keys generate --no-fund "$name"
+  stellar keys show "$name" &>/dev/null || stellar keys generate "$name"
   curl -sf "$FRIENDBOT_URL?addr=$(stellar keys address "$name")" >/dev/null || true
 done
 sleep 5
@@ -30,15 +30,24 @@ VALIDATOR_ADDRESS="$(stellar keys address it-validator)"
 invoke() { stellar contract invoke "${NETWORK_ARGS[@]}" "$@"; }
 
 invoke --id "$VERIFICATION_CONTRACT_ID" --source "$DEPLOYER" -- register_validator \
-  --wallet "$VALIDATOR_ADDRESS" --credentials "CI Validator" --affiliation "CI Academy" >&2
+  --wallet "$VALIDATOR_ADDRESS" --credentials "CI Validator" --affiliation "CI Academy" \
+  --specializations '["ST"]' >&2
 
 PLAYER_ID="$(invoke --id "$REGISTRATION_CONTRACT_ID" --source it-player -- register_player \
   --wallet "$PLAYER_ADDRESS" \
-  --vitals '{"age":19,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
+  --vitals '{"age":19,"position":"ST","region":"GH","nationality":"GH"}' \
   --ipfs_hashes '["QmTestHighlight1","QmTestPhoto1"]' | tr -d '"[:space:]')"
 
 invoke --id "$REGISTRATION_CONTRACT_ID" --source it-scout -- register_scout \
-  --wallet "$SCOUT_ADDRESS" --region "Europe" >&2
+  --wallet "$SCOUT_ADDRESS" --region "GB" >&2
+
+# One approved milestone advances the player's level via progress.advance_level,
+# so the progress bindings test has non-empty history to read. Evidence hashes
+# must be real CIDs (validate_cid): this is a well-known CIDv0.
+EVIDENCE_HASH="QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+invoke --id "$VERIFICATION_CONTRACT_ID" --source it-validator -- approve_milestone \
+  --validator_wallet "$VALIDATOR_ADDRESS" --player_id "$PLAYER_ID" \
+  --description "CI seeded milestone" --evidence_hash "$EVIDENCE_HASH" >&2
 
 {
   echo "INTEGRATION_RPC_URL=$RPC_URL"
@@ -48,6 +57,7 @@ invoke --id "$REGISTRATION_CONTRACT_ID" --source it-scout -- register_scout \
   echo "INTEGRATION_SCOUT_SECRET=$(stellar keys show it-scout)"
   echo "INTEGRATION_VALIDATOR_SECRET=$(stellar keys show it-validator)"
   echo "INTEGRATION_TIER=Basic"
-  echo "INTEGRATION_EVIDENCE_HASH=QmCiEvidenceHash"
+  # A different CID from the seeded milestone: evidence must be unique per player.
+  echo "INTEGRATION_EVIDENCE_HASH=QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn"
 } > "$OUT"
 echo "==> Fixtures written to $OUT (player_id=$PLAYER_ID)"

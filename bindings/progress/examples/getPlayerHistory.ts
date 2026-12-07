@@ -110,6 +110,17 @@ function unwrapResult<T>(result: unknown, context: string): T {
   return result as T;
 }
 
+/**
+ * Name of a ProgressLevel value. The generated bindings model Soroban enums as
+ * tagged unions (`{ tag: "VerifiedIdentity", values: undefined }`).
+ */
+export function levelName(level: unknown): string {
+  if (level && typeof level === "object" && "tag" in level) {
+    return String((level as { tag: unknown }).tag);
+  }
+  return String(level);
+}
+
 export async function getPlayerHistory(
   params: GetPlayerHistoryParams,
 ): Promise<GetPlayerHistoryResult> {
@@ -119,6 +130,7 @@ export async function getPlayerHistory(
   const client = new ProgressClient({
     ...networks[network],
     rpcUrl,
+    allowHttp: rpcUrl.startsWith("http://"),
   });
 
   // --- current level ---
@@ -126,7 +138,7 @@ export async function getPlayerHistory(
   try {
     const assembled = await client.get_level({ player_id: playerId });
     // get_level returns ProgressLevel directly (not a Result), so no isErr check.
-    currentLevel = String(assembled.result);
+    currentLevel = levelName(assembled.result);
   } catch (err) {
     throw new Error(
       `getPlayerHistory: get_level failed for player ${playerId}: ` +

@@ -7,7 +7,11 @@
 import { Client as VerificationClient, networks } from "@scoutchain/bindings-verification";
 
 export async function getLimits(network: keyof typeof networks, rpcUrl: string) {
-  const client = new VerificationClient({ ...networks[network], rpcUrl });
+  const client = new VerificationClient({
+    ...networks[network],
+    rpcUrl,
+    allowHttp: rpcUrl.startsWith("http://"),
+  });
   const tx = await client.get_limits();
   return tx.result;
 }

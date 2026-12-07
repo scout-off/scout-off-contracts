@@ -62,6 +62,8 @@ export interface ApproveMilestoneParams {
    * approvals for the same player (`DuplicateEvidence`, code 16).
    */
   evidenceHash: string;
+  /** Optional milestone category; the validator must hold it as a specialization. */
+  milestoneCategory?: string;
   network: keyof typeof networks;
   rpcUrl: string;
   /** Public key of the validator's wallet — must match a registered, active validator. */
@@ -99,6 +101,7 @@ export async function approveMilestone(
     playerId,
     description,
     evidenceHash,
+    milestoneCategory,
     network,
     rpcUrl,
     publicKey,
@@ -108,6 +111,7 @@ export async function approveMilestone(
   const client = new VerificationClient({
     ...networks[network],
     rpcUrl,
+    allowHttp: rpcUrl.startsWith("http://"),
     publicKey,
     signTransaction,
   });
@@ -119,6 +123,8 @@ export async function approveMilestone(
       player_id: playerId,
       description,
       evidence_hash: evidenceHash,
+      // Optional specialization tag; when set, the validator must hold it.
+      milestone_category: milestoneCategory,
     });
     sent = await assembled.signAndSend();
   } catch (err) {

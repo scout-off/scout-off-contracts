@@ -86,6 +86,7 @@ describe.skipIf(!hasLiveConfig)("approveMilestone (live contract)", () => {
     const readClient = new VerificationClient({
       ...networks[network],
       rpcUrl: INTEGRATION_RPC_URL as string,
+      allowHttp: (INTEGRATION_RPC_URL as string).startsWith("http://"),
     });
 
     const milestoneAssembled = await readClient.get_milestone({

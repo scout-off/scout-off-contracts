@@ -406,7 +406,15 @@ jobs:
           set -a; source integration.env; set +a
           for pkg in registration verification progress scout_access; do
             echo "==> Integration tests for bindings/$pkg..."
-            (cd "bindings/$pkg" && npm run test:integration) 2>&1 | tee "integration-logs/$pkg.log"
+            # Each example signs as INTEGRATION_SECRET: the player by default,
+            # the validator for approve_milestone, the scout for subscribe.
+            secret="$INTEGRATION_SECRET"
+            case "$pkg" in
+              verification) secret="$INTEGRATION_VALIDATOR_SECRET" ;;
+              scout_access) secret="$INTEGRATION_SCOUT_SECRET" ;;
+            esac
+            (cd "bindings/$pkg" && INTEGRATION_SECRET="$secret" npm run test:integration) 2>&1 \
+              | tee "integration-logs/$pkg.log"
           done
 
       - name: Upload bindings integration logs
