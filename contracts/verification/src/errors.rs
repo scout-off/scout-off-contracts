@@ -236,6 +236,18 @@ pub enum VerificationError {
     /// `purge_player_data` was called but the registration contract is not
     /// wired or did not confirm a pending erasure for the player (#1807).
     ErasureNotAuthorized = 67,
+
+    // ── Cross-contract state migration replay (issue #1038) ──
+    /// A seeded milestone's evidence hash is already present in the
+    /// `EvidenceUsed` uniqueness index (either from a live approval or from a
+    /// previously seeded milestone). Seeding the same evidence hash twice —
+    /// even under a different `(player_id, milestone_index)` pair — is
+    /// rejected to preserve the global evidence-uniqueness invariant.
+    SeedDuplicateEvidence = 68,
+    /// A seed entrypoint was given data that violates a reconstructed
+    /// on-chain invariant (e.g. a `MilestoneCounter` that disagrees with the
+    /// seeded milestone set, or a milestone index that is out of range).
+    SeedInvariantViolation = 69,
 }
 
 impl AdminError for VerificationError {
@@ -284,6 +296,13 @@ mod tests {
         let result =
             client.try_approve_milestone(&validator, &1u64, &description_256, &evidence, &None);
         assert!(result.is_ok(), "256-byte description should succeed");
+    }
+
+    #[test]
+    fn test_migration_seed_error_discriminants_are_stable() {
+        // Append-only contract: these codes must never be renumbered.
+        assert_eq!(VerificationError::SeedDuplicateEvidence as u32, 68);
+        assert_eq!(VerificationError::SeedInvariantViolation as u32, 69);
     }
 
     #[test]

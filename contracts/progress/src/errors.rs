@@ -111,6 +111,18 @@ pub enum ProgressError {
     /// `purge_player_data` was called but the registration contract is not
     /// wired or did not confirm a pending erasure for the player (#1807).
     ErasureNotAuthorized = 31,
+
+    // ── Migration seed surface (#1038) ──
+    /// `admin_seed_history` was called with a batch whose entries conflict
+    /// with already-seeded history at the same index (different content).
+    /// Identical replays are no-ops; conflicting replays are rejected.
+    SeedEntryConflict = 32,
+    /// `admin_seed_history` was called with an empty batch, or the batch did
+    /// not cover the full contiguous history required to finalize the root.
+    SeedRootNotFinalized = 33,
+    /// `admin_seed_history` was called with a batch that is not contiguous
+    /// with the player's already-seeded history (gap or out-of-order index).
+    SeedBatchNotContiguous = 34,
 }
 
 impl AdminError for ProgressError {
@@ -151,5 +163,9 @@ mod tests {
         assert_eq!(ProgressError::HistoryRootMissing as u32, 28);
         assert_eq!(ProgressError::InvalidPurgeCursor as u32, 29);
         assert_eq!(ProgressError::PlayerErased as u32, 30);
+        assert_eq!(ProgressError::ErasureNotAuthorized as u32, 31);
+        assert_eq!(ProgressError::SeedEntryConflict as u32, 32);
+        assert_eq!(ProgressError::SeedRootNotFinalized as u32, 33);
+        assert_eq!(ProgressError::SeedBatchNotContiguous as u32, 34);
     }
 }
