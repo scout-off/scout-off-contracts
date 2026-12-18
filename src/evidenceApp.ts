@@ -2,6 +2,7 @@ import express, { type Express, type NextFunction, type Request, type Response, 
 import jwt from "jsonwebtoken";
 import { createEvidenceRouter, type EvidenceDatabase } from "./routes/evidence";
 import type { EvidenceGrantChecker } from "./services/evidenceGrantChecker";
+import { logger } from "./logger";
 
 export interface EvidenceAppDependencies {
   database: EvidenceDatabase;
@@ -84,7 +85,15 @@ export function createApp(dependencies: EvidenceAppDependencies): Express {
       authenticate: createAuthenticate(dependencies.jwtSecret, dependencies.isTokenRevoked),
     })
   );
-  app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
+    // Log only name/message/path: never request bodies or key material.
+    logger.error(
+      {
+        err: error instanceof Error ? { name: error.name, message: error.message } : String(error),
+        path: req.path,
+      },
+      "evidence API: unhandled error"
+    );
     res.status(500).json({ error: "Internal server error" });
   });
   return app;
