@@ -17,6 +17,9 @@ pub use types::{
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
 
+/// Maximum entries returned by any history page query.
+pub const MAX_HISTORY_PAGE_LIMIT: u32 = 50;
+
 const INSTANCE_TTL_MIN: u32 = 100;
 const INSTANCE_TTL_MAX: u32 = 500;
 
@@ -668,14 +671,13 @@ impl ProgressContract {
     }
 
     /// Paginated history retrieval. Returns entries from `offset+1` to `offset+limit`.
-    /// `limit` is clamped to 1..=50. Returns an empty Vec when `offset` >= total count.
+    /// `limit` is clamped to `1..=MAX_HISTORY_PAGE_LIMIT`. Returns an empty Vec when `offset` >= total count.
     pub fn get_progress_history_page(
         env: Env,
         player_id: u64,
         offset: u32,
         limit: u32,
     ) -> Vec<ProgressEntry> {
-        const MAX_PAGE: u32 = 50;
 
         let count: u32 = env
             .storage()
@@ -687,7 +689,7 @@ impl ProgressContract {
             return Vec::new(&env);
         }
 
-        let effective_limit = limit.clamp(1, MAX_PAGE);
+        let effective_limit = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
         let start = offset.saturating_add(1); // entries are 1-indexed
                                               // Use saturating_add / saturating_sub to prevent overflow when
                                               // start or effective_limit are near u32::MAX.
@@ -756,7 +758,6 @@ impl ProgressContract {
         cursor_next_index: Option<u32>,
         limit: u32,
     ) -> (Vec<ProgressEntry>, u32, u32) {
-        const MAX_PAGE: u32 = 50;
 
         // Read the actual current count from storage — used both for the
         // initial snapshot and to clamp any caller-supplied snapshot.
@@ -786,7 +787,7 @@ impl ProgressContract {
             return (Vec::new(&env), 0u32, snapshot_count);
         }
 
-        let effective_limit = limit.clamp(1, MAX_PAGE);
+        let effective_limit = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
         // Use saturating_add / saturating_sub to prevent overflow when
         // next_index or effective_limit are near u32::MAX.
         let end = next_index
@@ -830,6 +831,9 @@ impl ProgressContract {
     /// `since_timestamp` (history is chronological, so everything older also
     /// fails the filter).
     ///
+    /// `limit` is clamped to `1..=MAX_HISTORY_PAGE_LIMIT`. If more matching entries exist beyond the
+    /// scanned pages, callers should use `get_history_page_with_cursor` with a
+    /// snapshot taken at the desired timestamp for complete results.
     /// `limit` is clamped to 1..=50. This getter does **not** tell callers
     /// when results were cut off by `limit` or the page cap; use
     /// `get_history_since_v2`, which reports `truncated`.
@@ -841,6 +845,64 @@ impl ProgressContract {
         since_timestamp: u64,
         limit: u32,
     ) -> Vec<ProgressEntry> {
+        const MAX_PAGES_SCAN: u32 = 10; // bounds cost to ~80 entries max
+
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HistoryCounter(player_id))
+            .unwrap_or(0u32);
+
+        if count == 0 {
+            return Vec::new(&env);
+        }
+
+        let effective_limit = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
+        let total_pages = count.div_ceil(HISTORY_PAGE_SIZE);
+        let pages_to_scan = total_pages.min(MAX_PAGES_SCAN);
+
+        let mut result: Vec<ProgressEntry> = Vec::new(&env);
+
+        // Scan from newest page backwards, at most `pages_to_scan` pages.
+        for page_index in (0..total_pages).rev().take(pages_to_scan as usize) {
+            let page_key = DataKey::HistoryPage(player_id, page_index);
+            let page: Vec<ProgressEntry> = match env.storage().persistent().get(&page_key) {
+                Some(p) => p,
+                None => {
+                    // Reconstruct from individual entries if page missing
+                    let start = page_index * HISTORY_PAGE_SIZE + 1;
+                    let end = (start + HISTORY_PAGE_SIZE - 1).min(count);
+                    let mut reconstructed: Vec<ProgressEntry> = Vec::new(&env);
+                    for idx in start..=end {
+                        if let Some(entry) = env
+                            .storage()
+                            .persistent()
+                            .get(&DataKey::HistoryEntry(player_id, idx))
+                        {
+                            reconstructed.push_back(entry);
+                        }
+                    }
+                    reconstructed
+                }
+            };
+
+            // Page entries are in chronological order (oldest first).
+            // Since we're scanning pages backwards, iterate page entries in reverse.
+            for i in (0..page.len()).rev() {
+                if let Some(entry) = page.get(i) {
+                    if entry.updated_at >= since_timestamp {
+                        result.push_back(entry);
+                        if result.len() >= effective_limit {
+                            return result;
+                        }
+                    } else {
+                        // Since we're going backwards in time and entries within
+                        // a page are chronological, we can stop scanning this page.
+                        break;
+                    }
+                }
+            }
+        }
         Self::history_since(&env, player_id, since_timestamp, limit).0
     }
 

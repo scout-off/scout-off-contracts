@@ -67,11 +67,9 @@ mod scout_access_contract {
     }
 }
 
-// Bounded well below the Stellar ledger key size limit (250 bytes): the
-// `PlayersByLevelRegion(level, region)` composite index embeds this string
-// directly in a persistent ledger key, so a region anywhere near 128 bytes
-// can push that key past the network limit and make registration fail.
-const MAX_REGION_LEN: u32 = 100;
+/// Pre-canonicalisation byte bound shared by position, region and nationality.
+/// Canonical regions are at most 6 bytes, which keeps the
+/// `PlayersByLevelRegion(level, region)` ledger key well under network limits.
 const MAX_STRING_LEN: u32 = 64;
 const MAX_IPFS_HASHES: u32 = 10;
 const MAX_BATCH_SIZE: u32 = 20;
@@ -178,6 +176,9 @@ fn canonicalize_region(env: &Env, region: &String) -> Result<String, ScoutChainE
     if !bytes[0].is_ascii_uppercase() || !bytes[1].is_ascii_uppercase() {
         return Err(ScoutChainError::InvalidInput);
     }
+    if !types::is_valid_alpha2(&[bytes[0], bytes[1]]) {
+        return Err(ScoutChainError::InvalidInput);
+    }
 
     // If there's a subdivision, it must start with '-' and have 1-3 alphanumeric chars
     if bytes.len() > 2 {
@@ -226,7 +227,7 @@ fn canonicalize_position(env: &Env, position: &String) -> Result<String, ScoutCh
 /// Canonicalize a nationality string to ISO 3166-1 alpha-2.
 /// - Trims whitespace
 /// - Uppercases the string
-/// - Validates exactly 2 uppercase letters
+/// - Validates an assigned ISO 3166-1 alpha-2 code
 fn canonicalize_nationality(env: &Env, nationality: &String) -> Result<String, ScoutChainError> {
     let mut buf = [0u8; MAX_STRING_LEN as usize];
     let (start, end) = trim_upper_into(nationality, &mut buf)?;
@@ -236,6 +237,9 @@ fn canonicalize_nationality(env: &Env, nationality: &String) -> Result<String, S
     }
 
     if !bytes[0].is_ascii_uppercase() || !bytes[1].is_ascii_uppercase() {
+        return Err(ScoutChainError::InvalidInput);
+    }
+    if !types::is_valid_alpha2(&[bytes[0], bytes[1]]) {
         return Err(ScoutChainError::InvalidInput);
     }
 
@@ -619,7 +623,7 @@ impl RegistrationContract {
 
         // Validate vitals string lengths (pre-canonicalization bounds)
         if vitals.position.len() > MAX_STRING_LEN
-            || vitals.region.len() > MAX_REGION_LEN
+            || vitals.region.len() > MAX_STRING_LEN
             || vitals.nationality.len() > MAX_STRING_LEN
         {
             return Err(ScoutChainError::InvalidInput);
@@ -2974,7 +2978,7 @@ mod tests {
         let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
-        // 129 bytes — beyond MAX_REGION_LEN (100)
+        // 129 bytes — beyond MAX_STRING_LEN (64)
         let long = String::from_str(&env, &"A".repeat(129));
         let vitals = PlayerVitals {
             age: 20,
@@ -2987,18 +2991,39 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Issue #415: MAX_REGION_LEN (100) boundary tests for register_player
+    // Issue #415 / #2137: MAX_STRING_LEN (64) region boundary tests
     // -------------------------------------------------------------------------
 
-    /// A 101-byte region string must be rejected with InvalidInput.
+    /// A 64-byte region that trims to a valid code is accepted.
     #[test]
+    fn test_register_player_region_64_bytes_accepted() {
+        let (env, client) = setup();
     fn test_register_player_region_101_bytes_returns_invalid_input() {
         let env = setup_env();
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
-        let region_101 = String::from_str(&env, &"A".repeat(101));
+        let padded = format!("{}NG", " ".repeat(62));
+        let vitals = PlayerVitals {
+            age: 20,
+            position: String::from_str(&env, "ST"),
+            region: String::from_str(&env, &padded),
+            nationality: String::from_str(&env, "GH"),
+        };
+        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        assert!(client.try_register_player(&wallet, &vitals, &hashes).is_ok());
+    }
+
+    /// A 65-byte region string must be rejected with InvalidInput.
+    #[test]
+    fn test_register_player_region_65_bytes_returns_invalid_input() {
+        let (env, client) = setup();
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let wallet = Address::generate(&env);
+        let region_101 = String::from_str(&env, &format!("{}NG", " ".repeat(63)));
         let vitals = PlayerVitals {
             age: 20,
             position: String::from_str(&env, "ST"),
@@ -5398,6 +5423,59 @@ mod tests {
 }
 
 #[cfg(test)]
+mod iso_validation_tests {
+    use super::*;
+
+    fn ok_region(env: &Env, s: &str) -> Result<String, ScoutChainError> {
+        canonicalize_region(env, &String::from_str(env, s))
+    }
+
+    fn ok_nat(env: &Env, s: &str) -> Result<String, ScoutChainError> {
+        canonicalize_nationality(env, &String::from_str(env, s))
+    }
+
+    // Issue #2135
+    #[test]
+    fn region_accepts_assigned_codes() {
+        let env = Env::default();
+        assert_eq!(ok_region(&env, "NG").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_region(&env, "ng").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_region(&env, " NG-LA ").unwrap(), String::from_str(&env, "NG-LA"));
+        assert_eq!(ok_region(&env, "XK").unwrap(), String::from_str(&env, "XK"));
+    }
+
+    #[test]
+    fn region_rejects_unassigned_codes() {
+        let env = Env::default();
+        for s in ["ZZ", "QQ", "ZZ-LA", "XX-1"] {
+            assert_eq!(ok_region(&env, s), Err(ScoutChainError::InvalidInput));
+        }
+        assert_eq!(
+            normalize_filter_region(&env, &String::from_str(&env, "ZZ")),
+            Err(ScoutChainError::InvalidInput)
+        );
+    }
+
+    // Issue #2136
+    #[test]
+    fn nationality_accepts_assigned_codes() {
+        let env = Env::default();
+        assert_eq!(ok_nat(&env, "ng").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_nat(&env, "NG").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_nat(&env, " GB ").unwrap(), String::from_str(&env, "GB"));
+    }
+
+    #[test]
+    fn nationality_rejects_unassigned_codes() {
+        let env = Env::default();
+        for s in ["ZZ", "AA", "QQ"] {
+            assert_eq!(ok_nat(&env, s), Err(ScoutChainError::InvalidInput));
+        }
+    }
+
+    #[test]
+    fn iso_table_is_sorted() {
+        assert!(types::ISO_3166_ALPHA2.windows(2).all(|w| w[0] < w[1]));
 mod issue_1641_tests {
     use super::*;
     use scoutchain_shared_types::testutils::count_events;

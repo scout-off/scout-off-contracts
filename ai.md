@@ -44,7 +44,7 @@ pub struct PlayerVitals {
     pub age:         u32,
     pub position:    String,  // max 64 bytes
     pub region:      String,  // max 128 bytes
-    pub nationality: String,  // max 64 bytes
+    pub nationality: String,  // assigned ISO 3166-1 alpha-2 code (e.g. "NG"), max 64 bytes before trimming
 }
 ```
 

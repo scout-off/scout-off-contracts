@@ -51,9 +51,10 @@ fn setup() -> Harness {
         vec![
             &env,
             wallet.into_val(&env),
-            String::from_str(&env, "EU").into_val(&env),
+            String::from_str(&env, "GB").into_val(&env),
         ],
     );
+    let scout_id = client.register_scout(&wallet, &String::from_str(&env, "GB"));
     let _scout_id = client.register_scout(&wallet, &String::from_str(&env, "EU"));
 
     Harness {

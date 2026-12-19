@@ -18,6 +18,11 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 
 ## Unreleased
 
+### Registration: ISO 3166-1 validation for region and nationality (#2135, #2136, #2137)
+
+- Contracts affected: `registration`
+- Summary: `canonicalize_region` and `canonicalize_nationality` now reject unassigned ISO 3166-1 alpha-2 country codes (e.g. `ZZ`, `QQ`, `AA`, `ZZ-LA`) with `InvalidInput`. This applies to player and scout regions, player nationality, and the `filter_players` region filter. `XK` (Kosovo) is accepted. The misleading `MAX_REGION_LEN` (100) constant is removed; the region pre-canonicalisation bound is now `MAX_STRING_LEN` (64 bytes), shared with position and nationality. Existing on-chain records with invalid codes are not migrated.
+- Classification: `Non-breaking (MINOR)` — no signature or error-code changes; previously accepted invalid codes are now rejected.
 ### Bug fixes (#1784, #1785)
 
 - **scout_access** (#1784): `purge_player_data` now preserves `TrialCounter` until the final

@@ -167,7 +167,7 @@ Returns the assigned `player_id`.
 | **Errors** | `AlreadyRegistered` · `InvalidInput` (field too long or bad hash count) · `NotInitialized` · `ContractPaused` · `Overflow` |
 
 Constraints:
-- `position` and `nationality` max 64 bytes each; `region` max 100 bytes
+- `position`, `region` and `nationality` max 64 bytes each before canonicalisation; `region` and `nationality` must use an assigned ISO 3166-1 alpha-2 country code (`region` may add an ISO 3166-2 subdivision, e.g. `NG-LA`)
 - `ipfs_hashes` must contain 1–10 entries
 - Player vitals (`position`, `region`, `nationality`, `age`) are write-once at registration time and immutable post-registration. Length limits are strictly enforced during `register_player` and cannot be bypassed via post-registration mutation.
 
@@ -5385,7 +5385,7 @@ pub struct PlayerVitals {
     pub age: u32,
     pub position: String,  // max 64 bytes
     pub region: String,    // max 64 bytes
-    pub nationality: String, // max 64 bytes
+    pub nationality: String, // assigned ISO 3166-1 alpha-2 code (e.g. "NG"), max 64 bytes before trimming
 }
 ```
 
