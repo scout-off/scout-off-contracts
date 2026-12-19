@@ -25,6 +25,27 @@ describe("HTTP hardening", () => {
     expect(res.headers["access-control-allow-credentials"]).toBeUndefined();
   });
 
+  it("does not reflect requested headers on preflight", async () => {
+    const res = await request(app)
+      .options("/auth")
+      .set("Origin", "https://app.example.com")
+      .set("Access-Control-Request-Method", "POST")
+      .set("Access-Control-Request-Headers", "X-Evil");
+    expect(res.status).toBe(204);
+    expect(res.headers["access-control-allow-headers"]).toBe(
+      "Content-Type, Authorization, X-Request-Id"
+    );
+    expect(res.headers["access-control-allow-headers"]).not.toContain("X-Evil");
+  });
+
+  it("exposes useful headers on CORS GET responses", async () => {
+    const res = await request(app).get("/auth").set("Origin", "https://app.example.com");
+    expect(res.headers["access-control-expose-headers"]).toBe(
+      "X-Request-Id, Retry-After, RateLimit, RateLimit-Policy"
+    );
+    expect(res.headers["vary"]).toContain("Origin");
+  });
+
   it("rejects preflight for a disallowed origin", async () => {
     const res = await request(app)
       .options("/auth")
