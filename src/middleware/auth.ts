@@ -1,13 +1,45 @@
-import jwt from "jsonwebtoken";
+import { jwtVerify } from "jose";
+import { Request, Response, NextFunction } from "express";
 import { prisma } from "../db";
-import type { Request } from "express";
+import { config } from "../config";
+
+// Extend the Express Request type so downstream handlers can access req.user
+// without casting.
+declare global {
+  namespace Express {
+    interface Request {
+      user?: {
+        sub: string;
+        role: string;
+        jti: string;
+        /** Session id (#1978) when the token was minted by a session. */
+        sid?: string;
+        /** OAuth-style scope, e.g. `onboarding` for unknown-role wallets. */
+        scope?: string;
+      };
+    }
+  }
+}
+
+// Sentinel role assigned to wallets that have not registered as any known role.
+// Tokens carrying this role are only accepted by routes that explicitly opt in
+// via `requireAuth({ allowUnknown: true })`.
+export const UNKNOWN_ROLE = "unknown";
+
+export interface RequireAuthOptions {
+  /**
+   * When true, tokens whose role is `UNKNOWN_ROLE` are accepted. Defaults to
+   * false so protected routes reject unregistered wallets unless they opt in.
+   */
+  allowUnknown?: boolean;
+}
 
 export async function isTokenRevoked(jti: string): Promise<boolean> {
   if (!jti) {
     return false;
   }
 
-  const existingRevocation = await prisma.revokedToken.findFirst({
+  const existingRevocation = await prisma.revokedToken.findUnique({
     where: { jti },
   });
 
@@ -16,54 +48,200 @@ export async function isTokenRevoked(jti: string): Promise<boolean> {
 
 export async function requireAuth(req: Request, res: any, next: () => void) {
   const authHeader = req.headers["authorization"];
+// Session revocation lookups (#1978) are cached briefly so requireAuth does
+// not hit the database on every request; revoking a session clears its entry.
+const SESSION_CACHE_TTL_MS = 30_000;
+const sessionRevocationCache = new Map<string, { revoked: boolean; expiresAt: number }>();
 
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ error: "Unauthorized - no token provided" });
+export function clearSessionRevocationCache(sessionIds?: string[]): void {
+  if (!sessionIds) {
+    sessionRevocationCache.clear();
+    return;
+  }
+  for (const sid of sessionIds) {
+    sessionRevocationCache.delete(sid);
+  }
+}
+
+/** True when the session is unknown or has been revoked (fails closed). */
+export async function isSessionRevoked(sid: string): Promise<boolean> {
+  const cached = sessionRevocationCache.get(sid);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.revoked;
+  }
+  const session = await prisma.session.findUnique({
+    where: { id: sid },
+    select: { revokedAt: true },
+  });
+  const revoked = !session || session.revokedAt !== null;
+  sessionRevocationCache.set(sid, {
+    revoked,
+    expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
+  });
+  return revoked;
+}
+
+// RFC 6750: the auth scheme is case-insensitive; tolerate extra whitespace
+// before the token. The token must be a compact JWT (three segments).
+const BEARER_JWT_PATTERN =
+  /^Bearer\s+([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*)$/i;
+
+/**
+ * Verify a JWT using the active signing configuration.
+ *
+ * - Asymmetric (EdDSA): look up the public key by `kid`; reject tokens with
+ *   an unknown or missing `kid`.
+ * - Migration mode (HS256 fallback): accepted only when
+ *   `config.allowHs256Migration` is true.
+ * - `alg: none` and cross-algorithm confusion are prevented by pinning
+ *   the allowed algorithms list.
+ */
+export async function verifyToken(token: string): Promise<{
+  sub: string;
+  role: string;
+  jti?: string;
+  sid?: string;
+  scope?: string;
+}> {
+  const { signingKeys, allowHs256Migration, jwtSecret } = config;
+
+  if (signingKeys) {
+    // Decode header to pick the right public key by kid (before full verify).
+    const parts = token.split(".");
+    if (parts.length !== 3) throw new Error("malformed token");
+    const header = JSON.parse(Buffer.from(parts[0], "base64url").toString());
+    const kid = typeof header.kid === "string" ? header.kid : undefined;
+    if (!kid) throw new Error("missing kid");
+    const pubKey = signingKeys.publicKeys.get(kid);
+    if (!pubKey) throw new Error(`unknown kid: ${kid}`);
+    const { payload } = await jwtVerify(token, pubKey, {
+      algorithms: ["EdDSA"],
+      issuer: config.jwtIssuer || undefined,
+      audience: config.jwtAudience || undefined,
+    });
+    return {
+      sub: payload.sub as string,
+      role: payload.role as string,
+      jti: payload.jti as string | undefined,
+      sid: typeof payload.sid === "string" ? payload.sid : undefined,
+      scope: typeof payload.scope === "string" ? payload.scope : undefined,
+    };
   }
 
-  const token = authHeader.split(" ")[1];
+  if (allowHs256Migration) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const jwt = require("jsonwebtoken") as typeof import("jsonwebtoken");
+    const payload = jwt.verify(token, jwtSecret, {
+      algorithms: ["HS256"],
+      issuer: config.jwtIssuer || undefined,
+      audience: config.jwtAudience || undefined,
+    }) as { sub: string; role: string; jti?: string; sid?: string; scope?: string };
+    return payload;
+  }
+
+  throw new Error("No verification key available");
+}
+
+export async function requireAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  options: RequireAuthOptions = {}
+): Promise<void> {
+  const { allowUnknown = false } = options;
+  const authHeader = req.headers["authorization"]?.trim();
+
+  if (!authHeader || !/^Bearer(\s|$)/i.test(authHeader)) {
+    res.status(401).json({ error: "Unauthorized - no token provided" });
+    return;
+  }
+
+  const match = BEARER_JWT_PATTERN.exec(authHeader);
+
+  if (!match) {
+    res
+      .set("WWW-Authenticate", 'Bearer error="invalid_request"')
+      .status(401)
+      .json({ error: "Unauthorized - malformed authorization header" });
+    return;
+  }
+
+  const token = match[1];
 
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET!) as {
-      sub: string;
-      role: string;
-      jti?: string;
-    };
+    const payload = await verifyToken(token);
 
     if (!payload.jti) {
       return res
         .status(401)
         .json({ error: "Unauthorized - token has no jti claim" });
+      res.status(401).json({ error: "Unauthorized - token has no jti claim" });
+      return;
     }
 
-    const isRevoked = await isTokenRevoked(payload.jti);
+    const revoked = await isTokenRevoked(payload.jti);
 
     if (isRevoked) {
       return res
         .status(401)
         .json({ error: "Unauthorized - token has been revoked" });
+    if (revoked) {
+      res
+        .status(401)
+        .json({ error: "Unauthorized - token has been revoked" });
+      return;
+    }
+
+    if (payload.sid !== undefined && (await isSessionRevoked(payload.sid))) {
+      res
+        .status(401)
+        .json({ error: "Unauthorized - session has been revoked" });
+      return;
+    }
+
+    if (payload.role === UNKNOWN_ROLE && !allowUnknown) {
+      res.status(403).json({ error: "Forbidden - wallet not registered" });
+      return;
     }
 
     req.user = {
       sub: payload.sub,
       role: payload.role,
       jti: payload.jti,
+      ...(payload.sid !== undefined ? { sid: payload.sid } : {}),
+      ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
     };
 
     next();
-  } catch (error) {
-    return res.status(401).json({ error: "Unauthorized - invalid token" });
+  } catch {
+    res.status(401).json({ error: "Unauthorized - invalid token" });
   }
 }
 
 export function requireRole(allowedRoles: string[]) {
   return function (req: Request, res: any, next: () => void) {
+/**
+ * requireAuth variant for routes that opt in to unregistered (`unknown`)
+ * wallets, e.g. so onboarding clients can inspect their own token.
+ */
+export function requireAuthAllowUnknown(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  return requireAuth(req, res, next, { allowUnknown: true });
+}
+
+export function requireRole(allowedRoles: string[]) {
+  return function (req: Request, res: Response, next: NextFunction): void {
     if (!req.user || !req.user.role) {
-      return res.status(401).json({ error: "Unauthorized - no user role" });
+      res.status(401).json({ error: "Unauthorized - no user role" });
+      return;
     }
 
     if (!allowedRoles.includes(req.user.role)) {
-      return res.status(403).json({ error: "Forbidden - insufficient role" });
+      res.status(403).json({ error: "Forbidden - insufficient role" });
+      return;
     }
 
     next();

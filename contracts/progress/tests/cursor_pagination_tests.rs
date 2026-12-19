@@ -39,13 +39,11 @@ fn setup() -> Harness {
     env.mock_all_auths();
     let admin = Address::generate(&env);
 
-    let reg_id = env.register(RegistrationContract, ());
+    let reg_id = env.register(RegistrationContract, (admin.clone(),));
     let registration = RegistrationContractClient::new(&env, &reg_id);
-    registration.initialize(&admin);
 
-    let id = env.register(ProgressContract, ());
+    let id = env.register(ProgressContract, (admin.clone(),));
     let client = ProgressContractClient::new(&env, &id);
-    client.initialize(&admin);
 
     client.set_registration_contract(&reg_id);
     registration.set_progress_contract(&id);
@@ -80,7 +78,7 @@ fn advance_n(h: &Harness, caller: &Address, player_id: u64, n: u32) {
 /// is independent of milestone validation, so the primary path — which skips
 /// that check by design — keeps this harness focused.
 fn setup_whitelisted_caller(h: &Harness) -> Address {
-    let caller = Address::generate(&h.env);
+    let caller = scoutchain_shared_types::testutils::peer_stub(&h.env, "verification");
     h.client.set_verification_contract(&caller);
     caller
 }

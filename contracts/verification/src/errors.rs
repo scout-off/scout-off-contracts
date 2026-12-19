@@ -206,6 +206,36 @@ pub enum VerificationError {
     /// `open_migration_window` was called after the window was permanently
     /// closed by `close_migration_window`.
     MigrationWindowSealed = 58,
+
+    // ── Diversity / region gate bounds (issue #1632) ──
+    /// `set_min_region_quorum` was given a value above `MAX_VALIDATORS`.
+    InvalidRegionQuorum = 59,
+    /// `set_diversity_config` was given `required_distinct_affiliations`
+    /// outside `[1, MAX_VALIDATORS]` or `starting_milestone_index == 0`.
+    InvalidDiversityConfig = 60,
+    // ── Cooldown config (issue #1633) ──
+    /// Cooldown value exceeds the maximum allowed (7 days).
+    InvalidCooldown = 61,
+    // ── Registration wiring (issue #1622) ──
+    /// The registration contract is not wired (`set_registration_contract`);
+    /// milestone commits fail closed rather than skipping the player check.
+    RegistrationNotConfigured = 62,
+    /// Wiring target failed the `contract_kind`/`version` handshake (#1610).
+    InvalidPeerContract = 63,
+    // ── Bulk revocation (issue #1605) ──
+    /// `batch_revoke_validators` was called with more than `MAX_BATCH_REVOKE` wallets.
+    BatchTooLarge = 64,
+    /// `purge_player_data` was called with a cursor other than the next
+    /// expected cursor for this player.
+    InvalidPurgeCursor = 65,
+
+    // ── Player erasure tombstone ──
+    /// The player has been erased via `registration.deregister_player`; all
+    /// player-scoped writes are permanently blocked for this player_id.
+    PlayerErased = 66,
+    /// `purge_player_data` was called but the registration contract is not
+    /// wired or did not confirm a pending erasure for the player (#1807).
+    ErasureNotAuthorized = 67,
 }
 
 impl AdminError for VerificationError {
@@ -221,20 +251,26 @@ mod tests {
 
     const VALID_CID_V0: &str = "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB";
 
-    fn setup() -> (Env, crate::VerificationContractClient<'static>) {
+    fn setup_env() -> Env {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(crate::VerificationContract, ());
-        let client = crate::VerificationContractClient::new(&env, &id);
-        (env, client)
+        env
+    }
+
+    fn deploy(env: &Env, admin: &Address) -> crate::VerificationContractClient<'static> {
+        let id = env.register(crate::VerificationContract, (admin.clone(),));
+        crate::VerificationContractClient::new(env, &id)
     }
 
     #[test]
     fn test_approve_milestone_description_at_boundary_succeeds() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let validator = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         client.register_validator(
             &validator,
             &String::from_str(&env, "UEFA B License"),
@@ -252,10 +288,10 @@ mod tests {
 
     #[test]
     fn test_approve_milestone_description_over_limit_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let validator = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         client.register_validator(
             &validator,
             &String::from_str(&env, "UEFA B License"),

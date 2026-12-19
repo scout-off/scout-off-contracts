@@ -20,16 +20,19 @@ jest.mock("@stellar/stellar-sdk", () => ({
 
 // Mock the Prisma client methods used for role derivation.
 jest.mock("../../src/db", () => ({
+/**
+ * Role derivation for SEP-10 sessions (`deriveRole`).
+ *
+ * The HTTP challenge/verify/refresh flow is covered by `sep10Session.test.ts`
+ * and `authEndpoint.test.ts`; this suite pins the role priority order
+ * admin > validator > scout > player > unknown.
+ */
+jest.mock("../src/db", () => ({
   prisma: {
-    revokedToken: {
-      findFirst: jest.fn(),
-      create: jest.fn(),
-      deleteMany: jest.fn(),
-    },
-    player: { findUnique: jest.fn() },
-    scout: { findUnique: jest.fn() },
-    validator: { findUnique: jest.fn() },
     admin: { findUnique: jest.fn() },
+    validator: { findUnique: jest.fn() },
+    scout: { findUnique: jest.fn() },
+    player: { findUnique: jest.fn() },
   },
 }));
 
@@ -217,78 +220,38 @@ describe("POST /auth", () => {
         expect(res.body.error).toContain("expired");
       });
   });
+import { prisma } from "../src/db";
+import { config } from "../src/config";
+import { deriveRole } from "../src/services/sep10";
 
-  it("returns 401 for a wrong network passphrase", async () => {
-    const { WebAuth } = jest.requireMock("@stellar/stellar-sdk");
-    WebAuth.readChallengeTx.mockImplementation(() => {
-      throw new Error("Wrong network passphrase");
-    });
+const db = prisma as unknown as Record<string, { findUnique: jest.Mock }>;
 
-    await request(app)
-      .post("/auth")
-      .send({
-        transaction: "CHALLENGE_XDR",
-        account: "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12",
-      })
-      .expect(401)
-      .expect((res: any) => {
-        expect(res.body.error).toContain("network");
-      });
-  });
-
-  it("returns 401 for a replayed challenge", async () => {
-    const { WebAuth } = jest.requireMock("@stellar/stellar-sdk");
-    WebAuth.readChallengeTx.mockImplementation(() => {
-      throw new Error("Challenge has already been used");
-    });
-
-    await request(app)
-      .post("/auth")
-      .send({
-        transaction: "CHALLENGE_XDR",
-        account: "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12",
-      })
-      .expect(401)
-      .expect((res: any) => {
-        expect(res.body.error).toContain("already been used");
-      });
-  });
+beforeEach(() => {
+  jest.resetAllMocks();
+  for (const table of ["admin", "validator", "scout", "player"]) {
+    db[table].findUnique.mockResolvedValue(null);
+  }
 });
 
-describe("Role derivation", () => {
+describe("deriveRole", () => {
   it("returns player for a registered player", async () => {
-    mockedPrisma.player.findUnique.mockResolvedValue({ wallet: "GPLAYER123" });
-
-    const role = await deriveRole("GPLAYER123");
-    expect(role).toBe("player");
+    db.player.findUnique.mockResolvedValue({ wallet: "GPLAYER123" });
+    expect(await deriveRole("GPLAYER123")).toBe("player");
   });
 
   it("returns scout for a registered scout", async () => {
-    mockedPrisma.scout.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
-
-    const role = await deriveRole("GSCOUT123");
-    expect(role).toBe("scout");
+    db.scout.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
+    expect(await deriveRole("GSCOUT123")).toBe("scout");
   });
 
   it("returns validator for an active validator", async () => {
-    mockedPrisma.validator.findUnique.mockResolvedValue({
-      wallet: "GVALID123",
-      active: true,
-    });
-
-    const role = await deriveRole("GVALID123");
-    expect(role).toBe("validator");
+    db.validator.findUnique.mockResolvedValue({ wallet: "GVALID123", active: true });
+    expect(await deriveRole("GVALID123")).toBe("validator");
   });
 
-  it("returns unknown for an inactive validator (falls through to player/scout/unknown)", async () => {
-    mockedPrisma.validator.findUnique.mockResolvedValue({
-      wallet: "GVALID123",
-      active: false,
-    });
-    mockedPrisma.player.findUnique.mockResolvedValue(null);
-
-    const role = await deriveRole("GVALID123");
-    expect(role).toBe("unknown");
+  it("falls through to unknown for an inactive validator", async () => {
+    db.validator.findUnique.mockResolvedValue({ wallet: "GVALID123", active: false });
+    expect(await deriveRole("GVALID123")).toBe("unknown");
   });
 
   it("returns admin for a registered admin", async () => {
@@ -312,47 +275,41 @@ describe("Role derivation", () => {
       process.env.ADMIN_ADDRESS = originalAdmin;
     } else {
       delete process.env.ADMIN_ADDRESS;
+    db.admin.findUnique.mockResolvedValue({ address: "GADMIN123" });
+    expect(await deriveRole("GADMIN123")).toBe("admin");
+  });
+
+  it("returns admin for the configured ADMIN_ADDRESS", async () => {
+    const original = config.adminAddress;
+    config.adminAddress = "GENVADMIN";
+    try {
+      expect(await deriveRole("GENVADMIN")).toBe("admin");
+      expect(db.admin.findUnique).not.toHaveBeenCalled();
+    } finally {
+      config.adminAddress = original;
     }
   });
 
   it("returns unknown for an unrecognised account", async () => {
-    mockedPrisma.admin.findUnique.mockResolvedValue(null);
-    mockedPrisma.validator.findUnique.mockResolvedValue(null);
-    mockedPrisma.scout.findUnique.mockResolvedValue(null);
-    mockedPrisma.player.findUnique.mockResolvedValue(null);
-
-    const role = await deriveRole("GUNKNOWN123");
-    expect(role).toBe("unknown");
+    expect(await deriveRole("GUNKNOWN123")).toBe("unknown");
   });
 
   it("prefers admin over other roles", async () => {
-    mockedPrisma.admin.findUnique.mockResolvedValue({ address: "GADMIN123" });
-    mockedPrisma.validator.findUnique.mockResolvedValue({
-      wallet: "GADMIN123",
-      active: true,
-    });
-
-    const role = await deriveRole("GADMIN123");
-    expect(role).toBe("admin");
+    db.admin.findUnique.mockResolvedValue({ address: "GADMIN123" });
+    db.validator.findUnique.mockResolvedValue({ wallet: "GADMIN123", active: true });
+    expect(await deriveRole("GADMIN123")).toBe("admin");
   });
 
   it("prefers validator over scout and player", async () => {
-    mockedPrisma.validator.findUnique.mockResolvedValue({
-      wallet: "GVALID123",
-      active: true,
-    });
-    mockedPrisma.scout.findUnique.mockResolvedValue({ wallet: "GVALID123" });
-    mockedPrisma.player.findUnique.mockResolvedValue({ wallet: "GVALID123" });
-
-    const role = await deriveRole("GVALID123");
-    expect(role).toBe("validator");
+    db.validator.findUnique.mockResolvedValue({ wallet: "GVALID123", active: true });
+    db.scout.findUnique.mockResolvedValue({ wallet: "GVALID123" });
+    db.player.findUnique.mockResolvedValue({ wallet: "GVALID123" });
+    expect(await deriveRole("GVALID123")).toBe("validator");
   });
 
   it("prefers scout over player", async () => {
-    mockedPrisma.scout.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
-    mockedPrisma.player.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
-
-    const role = await deriveRole("GSCOUT123");
-    expect(role).toBe("scout");
+    db.scout.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
+    db.player.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
+    expect(await deriveRole("GSCOUT123")).toBe("scout");
   });
 });

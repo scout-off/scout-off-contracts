@@ -8,7 +8,7 @@ use scoutchain_verification::{
     Milestone, MilestoneDispute, VerificationContract, VerificationContractClient,
     VerificationError,
 };
-use soroban_sdk::{testutils::Address as _, Address, Env, String, Symbol};
+use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
 const VALID_CID_1: &str = "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB";
 const VALID_CID_2: &str = "QmT5NvUtoM5nWFfrQdVrFtvgfKFmG7Bze9R7WB7Wz2rFQR";
@@ -17,10 +17,9 @@ const VALID_CID_3: &str = "QmNLei78zWmzUdbeRB3CiUfAizWUrbeeZh5K1rhAQKCh51";
 fn setup() -> (Env, VerificationContractClient<'static>, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(VerificationContract, ());
-    let client = VerificationContractClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.initialize(&admin);
+    let id = env.register(VerificationContract, (admin.clone(),));
+    let client = VerificationContractClient::new(&env, &id);
     (env, client, admin)
 }
 
@@ -475,4 +474,23 @@ fn test_migration_window_events_emitted() {
         1,
         "migration_window_closed event must be emitted"
     );
+}
+
+#[test]
+fn close_without_open_fails_and_does_not_seal() {
+    let (_env, client, _admin) = setup();
+    let res = client.try_close_migration_window();
+    assert_eq!(res, Err(Ok(VerificationError::MigrationNotActive)));
+    // Not sealed: the window can still be opened afterwards.
+    client.open_migration_window();
+    assert!(client.migration_window_is_open());
+}
+
+#[test]
+fn close_twice_fails_the_second_time() {
+    let (_env, client, _admin) = setup();
+    client.open_migration_window();
+    client.close_migration_window();
+    let res = client.try_close_migration_window();
+    assert_eq!(res, Err(Ok(VerificationError::MigrationNotActive)));
 }

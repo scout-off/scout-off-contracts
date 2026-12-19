@@ -44,17 +44,14 @@ fn setup_full_stack() -> (
 
     let admin = Address::generate(&env);
 
-    let reg_id = env.register(RegistrationContract, ());
+    let reg_id = env.register(RegistrationContract, (admin.clone(),));
     let registration = RegistrationContractClient::new(&env, &reg_id);
-    registration.initialize(&admin);
 
-    let prog_id = env.register(ProgressContract, ());
+    let prog_id = env.register(ProgressContract, (admin.clone(),));
     let progress = ProgressContractClient::new(&env, &prog_id);
-    progress.initialize(&admin);
 
-    let ver_id = env.register(VerificationContract, ());
+    let ver_id = env.register(VerificationContract, (admin.clone(),));
     let verification = VerificationContractClient::new(&env, &ver_id);
-    verification.initialize(&admin);
 
     // Wire progress -> verification (primary caller)
     progress.set_verification_contract(&ver_id);
@@ -72,11 +69,10 @@ fn test_advance_level_rejected_when_registration_unwired() {
     env.mock_all_auths();
     let admin = Address::generate(&env);
 
-    let prog_id = env.register(ProgressContract, ());
+    let prog_id = env.register(ProgressContract, (admin.clone(),));
     let progress = ProgressContractClient::new(&env, &prog_id);
-    progress.initialize(&admin);
 
-    let ver_id = Address::generate(&env);
+    let ver_id = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
     progress.set_verification_contract(&ver_id);
 
     // Registration contract is NOT wired
@@ -100,9 +96,8 @@ fn test_reset_player_level_rejected_when_registration_unwired() {
     env.mock_all_auths();
     let admin = Address::generate(&env);
 
-    let prog_id = env.register(ProgressContract, ());
+    let prog_id = env.register(ProgressContract, (admin.clone(),));
     let progress = ProgressContractClient::new(&env, &prog_id);
-    progress.initialize(&admin);
 
     let player_id: u64 = 1;
 
@@ -120,7 +115,7 @@ fn test_reset_player_level_rejected_when_registration_unwired() {
 
 #[test]
 fn test_advance_level_rejected_for_unknown_player_when_wired() {
-    let (registration, progress, verification, _admin, ver_id) = setup_full_stack();
+    let (_registration, progress, _verification, _admin, ver_id) = setup_full_stack();
 
     // Player 999 does NOT exist in registration
     let unknown_player_id: u64 = 999;
@@ -142,7 +137,7 @@ fn test_advance_level_rejected_for_unknown_player_when_wired() {
 
 #[test]
 fn test_reset_player_level_rejected_for_unknown_player_when_wired() {
-    let (registration, progress, _verification, _admin, ver_id) = setup_full_stack();
+    let (_registration, progress, _verification, _admin, _ver_id) = setup_full_stack();
 
     // Player 999 does NOT exist in registration
     let unknown_player_id: u64 = 999;
@@ -190,6 +185,34 @@ fn test_advance_level_succeeds_for_registered_player_when_wired() {
         ProgressLevel::VerifiedIdentity
     );
     assert_eq!(progress.get_history_count(&player_id), 1);
+}
+
+#[test]
+fn test_set_registration_contract_rejects_wrong_contract_kind() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+
+    let prog_id = env.register(ProgressContract, (admin.clone(),));
+    let progress = ProgressContractClient::new(&env, &prog_id);
+
+    // Register a verification contract and try to wire it as the registration link.
+    let ver_id = env.register(VerificationContract, (admin.clone(),));
+    let result = progress.try_set_registration_contract(&ver_id);
+
+    assert!(
+        matches!(result, Err(Ok(ProgressError::InvalidPeerContract))),
+        "set_registration_contract must reject a verification contract: {result:?}"
+    );
+
+    // A correctly wired registration contract must still succeed, pinning the
+    // kind check rather than a generic failure.
+    let reg_id = env.register(RegistrationContract, (admin.clone(),));
+    let ok = progress.try_set_registration_contract(&reg_id);
+    assert!(
+        ok.is_ok(),
+        "set_registration_contract must accept a registration contract: {ok:?}"
+    );
 }
 
 #[test]

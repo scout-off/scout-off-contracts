@@ -81,9 +81,11 @@ fn setup() -> Harness {
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
 
-    let id = env.register(ScoutAccessContract, ());
+    let id = env.register(
+        ScoutAccessContract,
+        (admin.clone(), xlm.clone(), default_fees()),
+    );
     let scout_access = ScoutAccessContractClient::new(&env, &id);
-    scout_access.initialize(&admin, &xlm, &default_fees());
     common::wire_registration(&env, Some(&scout_access), None);
 
     Harness {
@@ -103,7 +105,7 @@ fn seed(h: &Harness) -> Seeded {
     h.scout_access.subscribe(&scout, &SubscriptionTier::Elite);
     h.scout_access.pay_to_contact(&scout, &player_id);
 
-    let progress_link = Address::generate(&h.env);
+    let progress_link = scoutchain_shared_types::testutils::peer_stub(&h.env, "progress");
     h.scout_access.set_progress_contract(&progress_link);
 
     Seeded { scout, player_id }
@@ -135,7 +137,7 @@ fn test_scout_access_upgrade_preserves_state() {
     rehearse_upgrade(&h);
 
     // Re-wire the progress-contract link (plain overwrite for scout_access).
-    let new_progress_link = Address::generate(&h.env);
+    let new_progress_link = scoutchain_shared_types::testutils::peer_stub(&h.env, "progress");
     h.scout_access.set_progress_contract(&new_progress_link);
 
     // --- Assert: persistent storage survived (subscription + contact records) ---

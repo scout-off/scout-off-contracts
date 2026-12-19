@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, BytesN};
+use soroban_sdk::{contracttype, Address, BytesN, Vec};
 
 pub use scoutchain_shared_types::{ProgressLevel, WiringLink};
 
@@ -10,11 +10,11 @@ pub const CODE_SCHEMA_VERSION: u32 = 1;
 /// One step of a Merkle inclusion proof for [`ProgressEntry`] history
 /// commitments (see [`DataKey::HistoryRoot`]).
 ///
-/// `sibling` is the hash this step combines with the accumulated hash so
-/// far; `sibling_is_right` records which side of the combination it sits
-/// on (`H(current, sibling)` vs `H(sibling, current)`), since the RFC
-/// 6962-style tree used here is not always evenly balanced and the
-/// combination order is therefore not inferable from position alone.
+/// `sibling` is the hash this step combines with the accumulated hash so far;
+/// `sibling_is_right` records which side of the combination it sits on
+/// (`H(current, sibling)` vs `H(sibling, current)`), since the RFC 6962-style
+/// tree used here is not always evenly balanced and the combination order is
+/// therefore not inferable from position alone.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryProofStep {
@@ -40,6 +40,35 @@ pub struct ProgressEntry {
     pub milestone_ref: u32,
     /// Ledger sequence number at the time of the level change
     pub ledger_sequence: u32,
+}
+
+/// Named result of a cursor-based history page read (issue #1670).
+///
+/// Replaces the anonymous `(Vec<ProgressEntry>, u32, u32)` tuple previously
+/// returned by `get_history_page_with_cursor`, which generated an untyped
+/// positional array in the TypeScript bindings and made it easy to swap
+/// `next_index` and `snapshot_count` by mistake.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryCursorPage {
+    /// The history entries in this page, in chronological order.
+    pub entries: soroban_sdk::Vec<ProgressEntry>,
+    /// Index to pass as `cursor` on the next call. Equal to the number of
+    /// entries returned when the page is exhausted.
+    pub next_index: u32,
+    /// Total number of history entries recorded for the player at the time
+    /// of the read (the snapshot the page was taken against).
+    pub snapshot_count: u32,
+}
+
+/// Result of `get_history_since_v2`: entries newest-first plus a flag telling
+/// the caller whether more matching entries may exist beyond `limit` or the
+/// page-scan cap.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistorySince {
+    pub entries: Vec<ProgressEntry>,
+    pub truncated: bool,
 }
 
 /// One peak of a player's incremental Merkle frontier (issue #1368).
@@ -140,11 +169,14 @@ pub enum DataKey {
     /// `HISTORY_PAGE_SIZE` chronological entries, keeping each persistent-read key
     /// bounded even if a player accumulates many resets or re-entries.
     HistoryPage(u64, u32),
-    /// The `Address` of the companion verification contract. Reserved for
-    /// future cross-contract authorisation checks; not yet written at runtime.
+    /// The `Address` of the companion verification contract. Written by
+    /// `set_verification_contract` and read by `advance_level`, which uses it
+    /// to gate level advances to the authorised verification caller.
     VerificationContract,
-    /// The `Address` of the registration contract. Only this address is
-    /// permitted to call `initialize_player`. Set by `set_registration_contract`.
+    /// The `Address` of the registration contract. Written by
+    /// `set_registration_contract`; used to sync levels via `set_player_level`
+    /// and to fail closed in `advance_level` / `reset_player_level` when the
+    /// registration peer is not configured.
     RegistrationContract,
     /// The `Address` of the scout_access contract. Whitelisted as a secondary
     /// authorised caller of `advance_level` (for trial-offer Level-3 advances).
@@ -156,6 +188,10 @@ pub enum DataKey {
     /// How far a resumable migration has progressed. Stores the highest
     /// `player_id` the cursor has already visited, so a second `migrate` call
     /// resumes instead of re-scanning from zero. Absent means "not started".
+    ///
+    /// Removed by `progress.purge_player_data` on the final page of a complete
+    /// purge (alongside [`DataKey::HistoryCounter`]), so no per-player
+    /// migration state survives erasure.
     MigrationCursor(u64),
     /// Total items rewritten by a migration across all calls. Diagnostic only:
     /// it lets an operator confirm progress across several `migrate` calls
@@ -180,6 +216,11 @@ pub enum DataKey {
     ///
     /// Absent for players whose history predates this key; the first append
     /// after an upgrade rebuilds it lazily from the existing history.
+    ///
+    /// Removed by `progress.purge_player_data` on the final page of a complete
+    /// purge (alongside [`DataKey::HistoryCounter`]), so no per-player
+    /// commitment state survives erasure. Because the key may be absent, the
+    /// purge tolerates its absence rather than requiring it.
     HistoryFrontier(u64),
 
     /// Boolean flag (`true`) written by `open_migration_window`; absent or
@@ -204,4 +245,14 @@ pub enum DataKey {
     /// Re-wiring epoch for [`DataKey::ScoutAccessContract`], bumped by
     /// every `set_scout_access_contract` call.
     ScoutAccessContractEpoch,
+    /// The next accepted cursor for a player's paged erasure. Absent before
+    /// erasure starts and after it completes.
+    PurgeCursor(u64),
+
+    /// Tombstone flag set by `registration.deregister_player` via
+    /// `mark_player_erased`. Once set, all player-scoped writes are permanently
+    /// blocked for this player_id. This is the push-model erasure guard —
+    /// registration pushes the tombstone to each contract rather than each
+    /// contract pulling from registration on every write (issue #1622).
+    Erased(u64),
 }

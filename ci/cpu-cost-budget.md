@@ -51,12 +51,14 @@ measured-cost trends can be tracked across commits.
 | progress       | `get_progress_history_page`      | 10,000,000                |
 | progress       | `advance_level_long_history` (≥ 64 entries) | 50,000,000   |
 | progress       | `verify_history_proof`           | 8,000,000                 |
+| progress       | `admin_seed_history` (500th entry) | 15,000,000              |
 | scout_access   | `subscribe`                      | 20,000,000                |
 | scout_access   | `pay_to_contact`                 | 20,000,000                |
 | scout_access   | `batch_contact_players` (5 ids)  | 25,000,000                |
 | scout_access   | `confirm_trial_offer`            | 22,000,000                |
 | scout_access   | `expire_trial_offers` (limit=20) | 25,000,000                |
 | scout_access   | `get_expiring_subscriptions` (20 scouts, buckets ~50k days from epoch, limit 50) | 1,500,000 |
+| scout_access   | `withdraw_fees` (to a funded treasury) |   500,000                 |
 
 All budgets above were calibrated from real `cargo test --test cost_budget
 -- --nocapture` measurements (see `cpu-cost-budget-report.txt`) with 20%

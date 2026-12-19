@@ -9,13 +9,16 @@ mod events;
 mod types;
 
 use types::{
-    ContractHealth, DataKey, FilterResult, PlayerProfile, PlayerStatus, PlayerSummary,
-    ProgressLevel, RegistrationWiringState, ScoutProfile, ScoutVerificationRecord,
-    StoredPlayerProfile,
+    ContractHealth, DataKey, PlayerSummary, ProgressLevel, RegistrationWiringState, ScoutProfile,
+    ScoutVerificationRecord, StoredPlayerProfile,
 };
+// Re-exported so external integration tests (e.g. tests/integration_progress_sync.rs)
+// can construct register_player's `vitals` argument and read filter_players /
+// get_player results — mirrors scout_access's `pub use types::{FeeConfig, ...}`.
+pub use types::{FilterResult, PlayerProfile};
 
 pub use errors::ScoutChainError;
-pub use types::{MigrationAuthorization, MigrationRole, ScoutStatus};
+pub use types::{MigrationAuthorization, MigrationRole, PlayerStatus, ScoutStatus};
 // `PlayerVitals` is an *input* type of the public `register_player` function, so
 // it must be nameable by external callers (integration tests, generated
 // clients). Re-export it at the crate root; this also brings it into local
@@ -24,6 +27,7 @@ pub use types::PlayerVitals;
 
 use scoutchain_shared_types::{
     read_wiring_link, require_admin, safe_math::safe_add_u64, write_wiring_link,
+    MAX_REG_COOLDOWN_SECS,
 };
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
 
@@ -37,6 +41,29 @@ mod progress_contract {
     #[allow(dead_code)]
     pub trait ProgressContractClient {
         fn get_level(env: Env, player_id: u64) -> ProgressLevel;
+        fn mark_player_erased(env: Env, player_id: u64);
+    }
+}
+
+// Generated client stub for the verification contract — used to mark players as erased.
+mod verification_contract {
+    use soroban_sdk::{contractclient, Env};
+
+    #[contractclient(name = "Client")]
+    #[allow(dead_code)]
+    pub trait VerificationContractClient {
+        fn mark_player_erased(env: Env, player_id: u64);
+    }
+}
+
+// Generated client stub for the scout_access contract — used to mark players as erased.
+mod scout_access_contract {
+    use soroban_sdk::{contractclient, Env};
+
+    #[contractclient(name = "Client")]
+    #[allow(dead_code)]
+    pub trait ScoutAccessContractClient {
+        fn mark_player_erased(env: Env, player_id: u64);
     }
 }
 
@@ -53,6 +80,8 @@ const MAX_BATCH_SIZE: u32 = 20;
 /// rejected as implausible to prevent corrupt entries in discovery filters.
 const MAX_PLAYER_AGE: u32 = 100;
 const MAX_PLAYERS: u64 = 10_000;
+/// Maximum number of live (registered, not deregistered) scouts (issue #1641).
+pub const MAX_SCOUTS: u64 = 10_000;
 
 /// Minimum scoutable age for player registration.
 /// Players younger than this age cannot be registered on the platform.
@@ -83,10 +112,29 @@ const ADMIN_BUMP_LEDGERS: u32 = 518_400;
 /// Maximum value is 7 days (604_800 seconds).
 const DEFAULT_REG_COOLDOWN_SECS: u64 = 86_400;
 
-/// Maximum allowed registration cooldown: 7 days in seconds.
-const MAX_REG_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
-
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Maximum number of entries kept in a scout's verification history.
+const MAX_SCOUT_VERIFICATION_HISTORY: u32 = 10;
+
+/// Append a verification snapshot to the scout's bounded history, dropping the
+/// oldest entry once the cap is reached.
+fn append_scout_verification_history(env: &Env, scout_id: u64, record: &ScoutVerificationRecord) {
+    let key = DataKey::ScoutVerificationHistory(scout_id);
+    let mut history: Vec<ScoutVerificationRecord> = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| Vec::new(env));
+    if history.len() >= MAX_SCOUT_VERIFICATION_HISTORY {
+        history.remove(0);
+    }
+    history.push_back(record.clone());
+    env.storage().persistent().set(&key, &history);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+}
 
 /// Copy `input` into `buf`, trim ASCII whitespace from both ends and uppercase
 /// ASCII letters in place. Returns the `(start, end)` bounds of the trimmed
@@ -219,13 +267,40 @@ impl RegistrationContract {
     // Admin
     // -------------------------------------------------------------------------
 
-    /// One-time contract initialisation. Must be called before any other function.
+    // -------------------------------------------------------------------------
+    // Constructor (atomic deployment + initialization — issue #1369)
+    // -------------------------------------------------------------------------
+
+    /// Soroban constructor: called atomically during `stellar contract deploy`.
+    /// Because deployment and initialization are a single transaction, there is
+    /// no window in which a third party could front-run this call and claim
+    /// the admin role (compare with the old two-step deploy→initialize flow).
+    ///
+    /// Protocol 22+ required (Soroban constructor support). Existing deployments
+    /// that used the old `initialize` entrypoint are unaffected — constructors
+    /// only run on new deploys. See `docs/DEPLOYMENT.md` and `docs/VERSIONING.md`.
+    pub fn __constructor(env: Env, admin: Address) {
+        Self::init_state(&env, &admin);
+    }
+
+    /// One-time contract initialisation. Kept for backward compatibility with
+    /// already-deployed contracts that were set up via the old two-step flow.
+    /// On a freshly deployed contract (which already ran `__constructor`) this
+    /// function returns `AlreadyInitialized` immediately and is otherwise a
+    /// no-op. New deployments should use the constructor and never call this.
     pub fn initialize(env: Env, admin: Address) -> Result<(), ScoutChainError> {
         if env.storage().instance().has(&DataKey::Initialized) {
             return Err(ScoutChainError::AlreadyInitialized);
         }
         admin.require_auth();
-        env.storage().persistent().set(&DataKey::Admin, &admin);
+        Self::init_state(&env, &admin);
+        Ok(())
+    }
+
+    /// Shared initialisation logic used by both `__constructor` and the legacy
+    /// `initialize` entrypoint.
+    fn init_state(env: &Env, admin: &Address) {
+        env.storage().persistent().set(&DataKey::Admin, admin);
         env.storage().persistent().extend_ttl(
             &DataKey::Admin,
             ADMIN_BUMP_LEDGERS,
@@ -241,7 +316,6 @@ impl RegistrationContract {
         env.storage()
             .instance()
             .set(&DataKey::LiveScoutCount, &0u64);
-        Ok(())
     }
 
     /// Propose a replacement administrator. The current admin remains active
@@ -292,6 +366,14 @@ impl RegistrationContract {
 
     pub fn pause_contract(env: Env) -> Result<(), ScoutChainError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &true);
         events::contract_paused(&env, &admin);
         Ok(())
@@ -299,6 +381,14 @@ impl RegistrationContract {
 
     pub fn unpause_contract(env: Env) -> Result<(), ScoutChainError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &false);
         events::contract_unpaused(&env, &admin);
         Ok(())
@@ -315,10 +405,12 @@ impl RegistrationContract {
         let old = env
             .storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .get(&DataKey::RegCooldownSecs(0))
             .unwrap_or(DEFAULT_REG_COOLDOWN_SECS);
         env.storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .set(&DataKey::RegCooldownSecs(0), &cooldown_secs);
         events::reg_cooldown_updated(&env, &admin, old, cooldown_secs);
         Ok(())
@@ -329,6 +421,7 @@ impl RegistrationContract {
     pub fn get_reg_cooldown(env: Env) -> u64 {
         env.storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .get(&DataKey::RegCooldownSecs(0))
             .unwrap_or(DEFAULT_REG_COOLDOWN_SECS)
     }
@@ -351,6 +444,9 @@ impl RegistrationContract {
     /// this is the majority policy across all four contracts).
     pub fn set_progress_contract(env: Env, addr: Address) -> Result<(), ScoutChainError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "progress", 0) {
+            return Err(ScoutChainError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::ProgressContract,
@@ -358,6 +454,34 @@ impl RegistrationContract {
             &addr,
         );
         events::wiring_updated(&env, &admin, "progress_contract", &addr, epoch);
+        Ok(())
+    }
+
+    /// Store the verification contract that `deregister_player` pushes
+    /// erasure tombstones to (admin only, issue #1622). Freely re-settable.
+    pub fn set_verification_contract(env: Env, addr: Address) -> Result<(), ScoutChainError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "verification", 0) {
+            return Err(ScoutChainError::InvalidPeerContract);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::VerificationContract, &addr);
+        events::wiring_updated(&env, &admin, "verification_contract", &addr, 0);
+        Ok(())
+    }
+
+    /// Store the scout_access contract that `deregister_player` pushes
+    /// erasure tombstones to (admin only, issue #1622). Freely re-settable.
+    pub fn set_scout_access_contract(env: Env, addr: Address) -> Result<(), ScoutChainError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "scout_access", 0) {
+            return Err(ScoutChainError::InvalidPeerContract);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ScoutAccessContract, &addr);
+        events::wiring_updated(&env, &admin, "scout_access_contract", &addr, 0);
         Ok(())
     }
 
@@ -609,6 +733,43 @@ impl RegistrationContract {
     }
 
     /// Deregister a player profile (admin only, GDPR right-to-erasure).
+    /// Start erasure for a player (admin only): deactivates the player and
+    /// records `ErasurePending(player_id)`, which authorises the
+    /// `purge_player_data` entrypoints on progress / verification /
+    /// scout_access. `deregister_player` completes the erasure. Idempotent.
+    pub fn begin_erasure(env: Env, player_id: u64) -> Result<(), ScoutChainError> {
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::load_stored_player(&env, player_id)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::PlayerDeactivated(player_id), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ErasurePending(player_id), &true);
+        env.storage().persistent().extend_ttl(
+            &DataKey::ErasurePending(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+        Ok(())
+    }
+
+    /// Whether `begin_erasure` has been called for the player and erasure has
+    /// not yet been completed by `deregister_player`.
+    pub fn is_erasure_pending(env: Env, player_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::ErasurePending(player_id))
+            .unwrap_or(false)
+    }
+
+    /// Check used by the purging contracts: `true` when erasure is pending or
+    /// the player no longer exists (so purges can be re-run after deregister).
+    pub fn is_erasure_authorized(env: Env, player_id: u64) -> bool {
+        Self::is_erasure_pending(env.clone(), player_id)
+            || !env.storage().persistent().has(&DataKey::Player(player_id))
+    }
+
     pub fn deregister_player(env: Env, player_id: u64) -> Result<(), ScoutChainError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         let profile = Self::load_stored_player(&env, player_id)?;
@@ -627,10 +788,18 @@ impl RegistrationContract {
             .remove(&DataKey::Player(player_id));
         env.storage()
             .persistent()
-            .remove(&DataKey::PlayerByWallet(profile.wallet));
+            .remove(&DataKey::PlayerByWallet(profile.wallet.clone()));
         env.storage()
             .persistent()
             .remove(&DataKey::PlayerLevel(player_id));
+        // Remove deactivation flag if present.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PlayerDeactivated(player_id));
+        // Erasure is complete: clear the interlock marker.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ErasurePending(player_id));
 
         // Remove from player index
         let mut player_ids: Vec<u64> = env
@@ -645,8 +814,9 @@ impl RegistrationContract {
                 .set(&DataKey::PlayerIndex, &player_ids);
         }
 
-        // Remove from composite index
+        // Remove from composite (level, region) index.
         Self::composite_index_remove(&env, &level, &profile.vitals.region, player_id);
+        // Remove from per-level sub-index.
         Self::level_index_remove(&env, &level, player_id);
 
         // Decrement live player count (saturating to avoid underflow)
@@ -669,7 +839,70 @@ impl RegistrationContract {
         // re-registration from the same wallet is still subject to the
         // per-wallet cooldown.
 
+        // Push erasure tombstones to wired contracts (issue #1622).
+        // This ensures that even if the registration contract is later unwired,
+        // the other contracts still have local tombstones that block writes.
+        if let Some(progress_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::ProgressContract)
+        {
+            progress_contract::Client::new(&env, &progress_addr).mark_player_erased(&player_id);
+        }
+        if let Some(verification_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::VerificationContract)
+        {
+            verification_contract::Client::new(&env, &verification_addr)
+                .mark_player_erased(&player_id);
+        }
+        if let Some(scout_access_addr) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::ScoutAccessContract)
+        {
+            scout_access_contract::Client::new(&env, &scout_access_addr)
+                .mark_player_erased(&player_id);
+        }
+
         events::player_deregistered(&env, player_id, &level, &region, &admin);
+        Ok(())
+    }
+
+    /// Deregister a scout profile (admin only, GDPR right-to-erasure; #1641).
+    ///
+    /// Removes `Scout(id)`, `ScoutByWallet(wallet)` and `ScoutDeactivated(id)`
+    /// and decrements `LiveScoutCount`. `ScoutRegLastSent` is preserved so a
+    /// rapid re-registration from the same wallet is still rate-limited.
+    /// scout_access treats a missing scout profile as not allowed, so a
+    /// deregistered wallet cannot keep acting there (fails closed).
+    pub fn deregister_scout(env: Env, scout_id: u64) -> Result<(), ScoutChainError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        let profile: ScoutProfile = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Scout(scout_id))
+            .ok_or(ScoutChainError::ScoutNotFound)?;
+
+        env.storage().persistent().remove(&DataKey::Scout(scout_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ScoutByWallet(profile.wallet.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ScoutDeactivated(scout_id));
+
+        let live: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LiveScoutCount)
+            .unwrap_or(0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::LiveScoutCount, &live.saturating_sub(1));
+
+        events::scout_deregistered(&env, scout_id, &profile.wallet, &admin);
         Ok(())
     }
 
@@ -741,9 +974,25 @@ impl RegistrationContract {
         if !exists {
             return Err(ScoutChainError::ScoutNotFound);
         }
+        // Idempotency (#1658): an already-deactivated scout gets no
+        // duplicate event, mirroring deactivate_player.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::ScoutDeactivated(scout_id))
+        {
+            return Ok(());
+        }
         env.storage()
             .persistent()
             .set(&DataKey::ScoutDeactivated(scout_id), &true);
+        // Extend TTL so the flag is not archived, which would silently
+        // reactivate the scout.
+        env.storage().persistent().extend_ttl(
+            &DataKey::ScoutDeactivated(scout_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         events::scout_deactivated(&env, scout_id, &admin);
         Ok(())
     }
@@ -758,6 +1007,14 @@ impl RegistrationContract {
         let exists = env.storage().persistent().has(&DataKey::Scout(scout_id));
         if !exists {
             return Err(ScoutChainError::ScoutNotFound);
+        }
+        // Idempotency (#1658): reactivating an active scout is a silent no-op.
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::ScoutDeactivated(scout_id))
+        {
+            return Ok(());
         }
         env.storage()
             .persistent()
@@ -780,9 +1037,8 @@ impl RegistrationContract {
         Self::require_initialized(&env)?;
         wallet.require_auth();
 
-        let canon_region = canonicalize_region(&env, &region)?;
-
-        // Per-caller cooldown: same pattern as register_player.
+        // Same check order as register_player (#1660): cooldown, then
+        // duplicate, then input validation.
         Self::enforce_reg_cooldown(&env, &DataKey::ScoutRegLastSent(wallet.clone()))?;
 
         if env
@@ -792,6 +1048,9 @@ impl RegistrationContract {
         {
             return Err(ScoutChainError::AlreadyRegistered);
         }
+
+        let canon_region = canonicalize_region(&env, &region)?;
+        Self::require_scout_capacity(&env)?;
 
         let scout_id = Self::next_scout_id(&env)?;
         let now = env.ledger().timestamp();
@@ -806,6 +1065,8 @@ impl RegistrationContract {
                 verified_at: None,
                 evidence_ref: None,
                 method: None,
+                revoked_at: None,
+                revoked_reason: None,
             },
             // Reuse `now` instead of calling env.ledger().timestamp() a second time.
             registered_at: now,
@@ -864,6 +1125,14 @@ impl RegistrationContract {
         Self::require_initialized(&env)?;
 
         if env.storage().persistent().has(&DataKey::Player(player_id)) {
+            return Err(ScoutChainError::AlreadyRegistered);
+        }
+        // The wallet must not already own a (necessarily different) player ID.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PlayerByWallet(wallet.clone()))
+        {
             return Err(ScoutChainError::AlreadyRegistered);
         }
 
@@ -951,6 +1220,16 @@ impl RegistrationContract {
         if env.storage().persistent().has(&DataKey::Scout(scout_id)) {
             return Err(ScoutChainError::AlreadyRegistered);
         }
+        Self::require_scout_capacity(&env)?;
+
+        // The wallet must not already own a (necessarily different) scout ID.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::ScoutByWallet(wallet.clone()))
+        {
+            return Err(ScoutChainError::AlreadyRegistered);
+        }
 
         let canon_region = canonicalize_region(&env, &region)?;
 
@@ -973,6 +1252,8 @@ impl RegistrationContract {
                 } else {
                     None
                 },
+                revoked_at: None,
+                revoked_reason: None,
             },
             registered_at,
         };
@@ -1300,7 +1581,7 @@ impl RegistrationContract {
     /// fully evicted (key absent) and is no longer recoverable.
     pub fn restore_player_record(env: Env, player_id: u64) -> Result<(), ScoutChainError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
-        let _profile: PlayerProfile = env
+        let _profile: StoredPlayerProfile = env
             .storage()
             .persistent()
             .get(&DataKey::Player(player_id))
@@ -1350,8 +1631,14 @@ impl RegistrationContract {
         }
 
         let mut summaries = Vec::new(&env);
+        // Duplicate IDs are fetched once, in first-occurrence order (#1661).
+        let mut seen: Vec<u64> = Vec::new(&env);
         for i in 0..ids.len() {
             if let Some(id) = ids.get(i) {
+                if seen.contains(id) {
+                    continue;
+                }
+                seen.push_back(id);
                 if let Ok(profile) = Self::load_player(&env, id) {
                     summaries.push_back(Self::to_player_summary(&profile));
                 }
@@ -1472,8 +1759,14 @@ impl RegistrationContract {
         }
 
         let mut profiles = Vec::new(&env);
+        // Duplicate IDs are fetched once, in first-occurrence order (#1661).
+        let mut seen: Vec<u64> = Vec::new(&env);
         for i in 0..ids.len() {
             if let Some(id) = ids.get(i) {
+                if seen.contains(id) {
+                    continue;
+                }
+                seen.push_back(id);
                 if let Some(profile) = env
                     .storage()
                     .persistent()
@@ -1510,10 +1803,12 @@ impl RegistrationContract {
 
         profile.verification = ScoutVerificationRecord {
             verified: true,
-            verified_by: Some(admin),
+            verified_by: Some(admin.clone()),
             verified_at: Some(env.ledger().timestamp()),
             evidence_ref: None,
             method: Some(String::from_str(&env, "admin_manual")),
+            revoked_at: None,
+            revoked_reason: None,
         };
         profile.verified = true;
         env.storage()
@@ -1524,8 +1819,76 @@ impl RegistrationContract {
             PERSISTENT_TTL_MIN,
             PERSISTENT_TTL_MAX,
         );
-        events::scout_verified(&env, scout_id, &profile.wallet);
+        append_scout_verification_history(&env, scout_id, &profile.verification);
+        events::scout_verified(&env, scout_id, &profile.wallet, &admin);
         Ok(())
+    }
+
+    /// Revoke a scout's verification (admin only).
+    ///
+    /// Only drops Pro/Elite privileges enforced by `scout_access`; it does not
+    /// deactivate the account. The original `verified_by`/`verified_at` evidence
+    /// is preserved and `revoked_at`/`revoked_reason` record the revocation.
+    /// Unverifying an already-unverified scout returns `InvalidInput`.
+    pub fn unverify_scout(env: Env, scout_id: u64, reason: String) -> Result<(), ScoutChainError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        let mut profile: ScoutProfile = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Scout(scout_id))
+            .ok_or(ScoutChainError::ScoutNotFound)?;
+        if !profile.verified {
+            return Err(ScoutChainError::InvalidInput);
+        }
+        profile.verified = false;
+        profile.verification.verified = false;
+        profile.verification.revoked_at = Some(env.ledger().timestamp());
+        profile.verification.revoked_reason = Some(reason);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Scout(scout_id), &profile);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Scout(scout_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+        append_scout_verification_history(&env, scout_id, &profile.verification);
+        events::scout_unverified(&env, scout_id, &profile.wallet, &admin);
+        Ok(())
+    }
+
+    /// Bounded, append-only history (last `MAX_SCOUT_VERIFICATION_HISTORY`
+    /// entries, oldest first) of verification records: one snapshot is
+    /// appended on every `verify_scout` and `unverify_scout`.
+    pub fn get_scout_verification_history(
+        env: Env,
+        scout_id: u64,
+    ) -> Result<Vec<ScoutVerificationRecord>, ScoutChainError> {
+        if !env.storage().persistent().has(&DataKey::Scout(scout_id)) {
+            return Err(ScoutChainError::ScoutNotFound);
+        }
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::ScoutVerificationHistory(scout_id))
+            .unwrap_or_else(|| Vec::new(&env)))
+    }
+
+    /// Lightweight check used by `scout_access`: whether the scout owning
+    /// `wallet` is currently verified. Returns `false` for unknown wallets.
+    pub fn is_scout_verified(env: Env, wallet: Address) -> bool {
+        let Some(scout_id) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u64>(&DataKey::ScoutByWallet(wallet))
+        else {
+            return false;
+        };
+        env.storage()
+            .persistent()
+            .get::<DataKey, ScoutProfile>(&DataKey::Scout(scout_id))
+            .map(|p| p.verified)
+            .unwrap_or(false)
     }
 
     /// Return the number of currently registered players.
@@ -1637,14 +2000,13 @@ impl RegistrationContract {
     ) -> Result<FilterResult, ScoutChainError> {
         Self::require_initialized(&env)?;
 
-        if limit == 0 {
-            return Err(ScoutChainError::InvalidInput);
-        }
         // Normalize filter inputs to match canonical stored values
         let canon_region = normalize_filter_region(&env, &region)?;
         let canon_position = normalize_filter_position(&env, &position)?;
 
-        let max_results = limit.min(50);
+        // `limit == 0` is clamped to 1 (pagination convention, #1720), so the
+        // cursor always advances.
+        let max_results = limit.clamp(1, 50);
         let region_filter = !canon_region.is_empty();
         let position_filter = !canon_position.is_empty();
 
@@ -1751,6 +2113,11 @@ impl RegistrationContract {
         String::from_str(&env, CONTRACT_VERSION)
     }
 
+    /// Stable contract identifier used by the on-chain wiring handshake (#1610).
+    pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+        soroban_sdk::Symbol::new(&env, "registration")
+    }
+
     // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
@@ -1789,6 +2156,7 @@ impl RegistrationContract {
         let cooldown_secs: u64 = env
             .storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .get(&DataKey::RegCooldownSecs(0))
             .unwrap_or(DEFAULT_REG_COOLDOWN_SECS);
 
@@ -1915,6 +2283,19 @@ impl RegistrationContract {
         Ok(())
     }
 
+    /// Reject a new scout once the O(1) live counter reaches `MAX_SCOUTS`.
+    fn require_scout_capacity(env: &Env) -> Result<(), ScoutChainError> {
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::LiveScoutCount)
+            .unwrap_or(0u64);
+        if count >= MAX_SCOUTS {
+            return Err(ScoutChainError::ScoutCapReached);
+        }
+        Ok(())
+    }
+
     /// Increment the O(1) live scout counter (checked to prevent overflow).
     fn increment_live_scout_count(env: &Env) -> Result<(), ScoutChainError> {
         let count: u64 = env
@@ -1989,6 +2370,119 @@ impl RegistrationContract {
 // =============================================================================
 #[cfg(test)]
 mod tests {
+
+    // #1691: admin scout-profile TTL restoration; getters auto-refresh TTL, so
+    // inspect TTL directly before exercising the public record getter.
+    #[test]
+    fn test_restore_scout_record_success_emits_event_and_preserves_profile() {
+        use soroban_sdk::testutils::{storage::Persistent as _, Ledger};
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        env.ledger().with_mut(|l| {
+            l.sequence_number = 100;
+            l.max_entry_ttl = PERSISTENT_TTL_MAX + 1;
+        });
+        let wallet = Address::generate(&env);
+        let scout_id = client.register_scout(&wallet, &String::from_str(&env, "FR"));
+        env.ledger().with_mut(|l| l.sequence_number = 4_100);
+        let key = DataKey::Scout(scout_id);
+        let before = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&key));
+        client.restore_scout_record(&scout_id);
+        assert_eq!(
+            env.events().all(),
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ScoutRecordRestored { admin, scout_id };
+                (
+                    client.address.clone(),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
+                )
+            },]
+        );
+        let after = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&key));
+        assert!(after > before);
+        env.ledger().with_mut(|l| l.sequence_number = 4_250);
+        let restored = client.get_scout(&scout_id);
+        assert_eq!(restored.wallet, wallet);
+        assert_eq!(restored.region, String::from_str(&env, "FR"));
+    }
+
+    #[test]
+    fn test_restore_scout_record_missing_returns_evicted() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        assert_eq!(
+            client.try_restore_scout_record(&999u64),
+            Err(Ok(ScoutChainError::ScoutRecordEvicted))
+        );
+    }
+
+    #[test]
+    fn test_restore_scout_record_rejects_non_admin() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let id = client.register_scout(&Address::generate(&env), &String::from_str(&env, "FR"));
+        env.mock_auths(&[]);
+        assert!(client.try_restore_scout_record(&id).is_err());
+    }
+
+    // #1881: admin player-profile TTL restoration. `restore_player_record`
+    // only extends `Player(id)`; it does not touch any index entries.
+    #[test]
+    fn test_restore_player_record_success_emits_event_and_preserves_profile() {
+        use soroban_sdk::testutils::{storage::Persistent as _, Ledger};
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        env.ledger().with_mut(|l| {
+            l.sequence_number = 100;
+            l.max_entry_ttl = PERSISTENT_TTL_MAX + 1;
+        });
+        let wallet = Address::generate(&env);
+        let hashes = vec![&env, String::from_str(&env, "QmRestorePlayer")];
+        let player_id = client.register_player(&wallet, &dummy_vitals(&env), &hashes);
+        env.ledger().with_mut(|l| l.sequence_number = 4_100);
+        let key = DataKey::Player(player_id);
+        let before = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&key));
+        client.restore_player_record(&player_id);
+        assert_eq!(
+            env.events().all(),
+            soroban_sdk::vec![&env, {
+                let e = crate::events::PlayerRecordRestored { admin, player_id };
+                (
+                    client.address.clone(),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
+                )
+            },]
+        );
+        let after = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&key));
+        assert!(after > before);
+        let restored = client.get_player(&player_id);
+        assert_eq!(restored.wallet, wallet);
+    }
+
+    #[test]
+    fn test_restore_player_record_missing_returns_evicted() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        assert_eq!(
+            client.try_restore_player_record(&999u64),
+            Err(Ok(ScoutChainError::PlayerRecordEvicted))
+        );
+    }
+
+    #[test]
+    fn test_restore_player_record_rejects_non_admin() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let hashes = vec![&env, String::from_str(&env, "QmRestoreAuth")];
+        let id = client.register_player(&Address::generate(&env), &dummy_vitals(&env), &hashes);
+        env.mock_auths(&[]);
+        assert!(client.try_restore_player_record(&id).is_err());
+    }
+
     use super::*;
     use scoutchain_shared_types::testutils::count_events;
     use soroban_sdk::{
@@ -1996,11 +2490,23 @@ mod tests {
         vec, Env, IntoVal, String, Symbol,
     };
 
-    fn setup() -> (Env, RegistrationContractClient<'static>) {
+    fn setup_env() -> Env {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(RegistrationContract, ());
-        let client = RegistrationContractClient::new(&env, &contract_id);
+        env
+    }
+
+    /// Deploy with `admin` passed to the constructor (initialization is atomic
+    /// with deployment, #1369).
+    fn deploy(env: &Env, admin: &Address) -> RegistrationContractClient<'static> {
+        let contract_id = env.register(RegistrationContract, (admin.clone(),));
+        RegistrationContractClient::new(env, &contract_id)
+    }
+
+    /// An already-initialized contract with a throwaway admin.
+    fn setup() -> (Env, RegistrationContractClient<'static>) {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
         (env, client)
     }
 
@@ -2065,35 +2571,34 @@ mod tests {
 
     #[test]
     fn test_initialize_and_health() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         assert!(client.health().initialized);
     }
 
     #[test]
     fn test_admin_transfer_propose_replace_and_accept() {
-        let (env, client) = setup();
+        let env = setup_env();
         let old_admin = Address::generate(&env);
         let stale_admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&old_admin);
+        let client = deploy(&env, &old_admin);
 
         client.propose_admin(&stale_admin);
         assert_eq!(
             env.events().all(),
-            vec![
-                &env,
+            vec![&env, {
+                let e = crate::events::AdminTransferProposed {
+                    old_admin: old_admin.clone(),
+                    new_admin: stale_admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, events::ADMIN_TRANSFER_PROPOSED),
-                        old_admin.clone(),
-                    )
-                        .into_val(&env),
-                    stale_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
 
         // The current admin remains fully functional while a proposal is pending.
@@ -2129,18 +2634,17 @@ mod tests {
         client.accept_admin();
         assert_eq!(
             env.events().all(),
-            vec![
-                &env,
+            vec![&env, {
+                let e = crate::events::AdminTransferred {
+                    old_admin: old_admin.clone(),
+                    new_admin: new_admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, events::ADMIN_TRANSFERRED),
-                        old_admin.clone(),
-                    )
-                        .into_val(&env),
-                    new_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
         env.as_contract(&client.address, || {
             assert_eq!(
@@ -2156,10 +2660,10 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_old_admin_loses_access_after_transfer() {
-        let (env, client) = setup();
+        let env = setup_env();
         let old_admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&old_admin);
+        let client = deploy(&env, &old_admin);
 
         client.propose_admin(&new_admin);
         env.mock_auths(&[MockAuth {
@@ -2191,11 +2695,11 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_third_party_cannot_accept_admin() {
-        let (env, client) = setup();
+        let env = setup_env();
         let old_admin = Address::generate(&env);
         let pending_admin = Address::generate(&env);
         let third_party = Address::generate(&env);
-        client.initialize(&old_admin);
+        let client = deploy(&env, &old_admin);
         client.propose_admin(&pending_admin);
 
         env.mock_auths(&[MockAuth {
@@ -2221,9 +2725,9 @@ mod tests {
 
     #[test]
     fn test_register_player() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2239,9 +2743,9 @@ mod tests {
 
     #[test]
     fn test_get_player_summary_exposes_no_wallet_or_ipfs_hashes_fields() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2270,9 +2774,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_duplicate_registration_fails() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2286,9 +2790,9 @@ mod tests {
     /// Scout regions are canonicalized like player regions (#1541).
     #[test]
     fn test_register_scout_region_is_canonicalized() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let scout_id = client.register_scout(&wallet, &String::from_str(&env, " ng-la "));
@@ -2305,9 +2809,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_register_player_position_too_long() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let long = String::from_str(&env, &"A".repeat(65));
@@ -2326,9 +2830,9 @@ mod tests {
     /// enforcement so a silent regression cannot go undetected.
     #[test]
     fn test_register_player_position_65_bytes_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         // 65 ASCII bytes — one over the MAX_STRING_LEN = 64 limit
@@ -2353,9 +2857,9 @@ mod tests {
     /// length is rejected.
     #[test]
     fn test_register_player_position_free_text_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -2378,9 +2882,9 @@ mod tests {
     /// age = 0 must return ScoutChainError::InvalidInput
     #[test]
     fn test_register_player_age_zero_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -2397,9 +2901,9 @@ mod tests {
     /// age below MIN_PLAYER_AGE must return ScoutChainError::InvalidInput
     #[test]
     fn test_register_player_age_below_min_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -2416,9 +2920,9 @@ mod tests {
     /// age = MIN_PLAYER_AGE must register successfully
     #[test]
     fn test_register_player_age_at_min_succeeds() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -2442,9 +2946,9 @@ mod tests {
     /// Vitals are trimmed and uppercased before validation and storage (#1541).
     #[test]
     fn test_register_player_vitals_are_canonicalized() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -2465,9 +2969,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_register_player_region_too_long() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         // 129 bytes — beyond MAX_REGION_LEN (100)
@@ -2489,9 +2993,9 @@ mod tests {
     /// A 101-byte region string must be rejected with InvalidInput.
     #[test]
     fn test_register_player_region_101_bytes_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region_101 = String::from_str(&env, &"A".repeat(101));
@@ -2510,9 +3014,9 @@ mod tests {
     /// Regions must be ISO 3166 codes (#1541); long free text is rejected.
     #[test]
     fn test_register_player_region_free_text_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -2531,9 +3035,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_register_player_nationality_too_long() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let long = String::from_str(&env, &"A".repeat(65));
@@ -2554,9 +3058,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_register_player_empty_hashes_fails() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2566,9 +3070,9 @@ mod tests {
 
     #[test]
     fn test_register_player_exactly_10_hashes_succeeds() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2596,9 +3100,9 @@ mod tests {
 
     #[test]
     fn test_register_player_11_hashes_fails_with_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2625,9 +3129,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_register_player_too_many_hashes_fails() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2652,9 +3156,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_update_profile_empty_hashes_fails() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2667,9 +3171,9 @@ mod tests {
 
     #[test]
     fn test_update_profile_rejects_11_hashes_and_accepts_10() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2726,9 +3230,9 @@ mod tests {
 
     #[test]
     fn test_update_profile_valid_hashes_persisted() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2753,9 +3257,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_register_scout_region_too_long() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, &"a".repeat(101));
@@ -2764,9 +3268,9 @@ mod tests {
 
     #[test]
     fn test_register_scout_region_free_text_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, &"A".repeat(100));
@@ -2781,11 +3285,9 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let contract_id = env.register(RegistrationContract, ());
-        let client = RegistrationContractClient::new(&env, &contract_id);
-
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let contract_id = env.register(RegistrationContract, (admin.clone(),));
+        let client = RegistrationContractClient::new(&env, &contract_id);
 
         // Register a player so we confirm persistent data also survives
         let wallet = Address::generate(&env);
@@ -2807,24 +3309,15 @@ mod tests {
         assert_eq!(client.get_player(&player_id).player_id, player_id);
     }
 
-    #[test]
-    #[should_panic]
-    fn test_register_scout_uninitialized_returns_not_initialized() {
-        let (env, client) = setup();
-        let wallet = Address::generate(&env);
-        let region = String::from_str(&env, "FR");
-        client.register_scout(&wallet, &region);
-    }
-
     // -------------------------------------------------------------------------
     // Issue #34: Dual-role wallet policy (player + scout same wallet)
     // -------------------------------------------------------------------------
 
     #[test]
     fn test_same_wallet_can_register_as_player_and_scout() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -2855,9 +3348,9 @@ mod tests {
 
     #[test]
     fn test_get_player_count_after_registrations() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let vitals = dummy_vitals(&env);
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
@@ -2872,9 +3365,9 @@ mod tests {
 
     #[test]
     fn test_get_scout_count_after_registrations() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let region = String::from_str(&env, "FR");
 
@@ -2892,9 +3385,9 @@ mod tests {
 
     #[test]
     fn test_filter_players_by_region_and_position() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
 
@@ -2944,9 +3437,9 @@ mod tests {
 
     #[test]
     fn test_filter_players_pagination() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
 
@@ -3015,9 +3508,9 @@ mod tests {
     /// players from that region and exclude all others.
     #[test]
     fn test_filter_players_region_only_returns_correct_players() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
 
@@ -3076,9 +3569,9 @@ mod tests {
     /// filter_players with a region that has no registered players returns empty.
     #[test]
     fn test_filter_players_region_only_empty_region_returns_empty() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
 
@@ -3112,9 +3605,9 @@ mod tests {
     /// Deactivated players must NOT appear in filter_players results.
     #[test]
     fn test_deactivated_player_excluded_from_filter() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
 
@@ -3165,9 +3658,9 @@ mod tests {
     /// get_player still returns the profile for a deactivated player (data preserved).
     #[test]
     fn test_deactivated_player_profile_preserved_via_get_player() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -3186,9 +3679,9 @@ mod tests {
     /// After reactivation, the player appears in filter_players results again.
     #[test]
     fn test_reactivate_player_restores_filter_visibility() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -3243,9 +3736,9 @@ mod tests {
     /// so this gap cannot occur.
     #[test]
     fn test_filter_players_pagination_cursor_no_gaps() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
 
@@ -3340,9 +3833,9 @@ mod tests {
 
     #[test]
     fn test_admin_seed_player_persists_profile_and_status() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -3370,10 +3863,49 @@ mod tests {
     }
 
     #[test]
-    fn test_admin_seed_scout_persists_profile() {
-        let (env, client) = setup();
+    fn test_admin_seed_player_rejects_wallet_already_mapped() {
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
+
+        let wallet = Address::generate(&env);
+        let vitals = PlayerVitals {
+            age: 20,
+            position: String::from_str(&env, "ST"),
+            region: String::from_str(&env, "NG"),
+            nationality: String::from_str(&env, "GH"),
+        };
+        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let level = ProgressLevel::PerformanceMilestones;
+        client.admin_seed_player(&wallet, &vitals, &hashes, &level, &7u64, &100u64, &200u64);
+
+        let res = client
+            .try_admin_seed_player(&wallet, &vitals, &hashes, &level, &8u64, &100u64, &200u64);
+        assert_eq!(res, Err(Ok(ScoutChainError::AlreadyRegistered)));
+        assert_eq!(client.get_player_id_by_wallet(&wallet), 7u64);
+        assert!(client.try_get_player(&8u64).is_err());
+    }
+
+    #[test]
+    fn test_admin_seed_scout_rejects_wallet_already_mapped() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+
+        let wallet = Address::generate(&env);
+        let region = String::from_str(&env, "FR");
+        client.admin_seed_scout(&wallet, &region, &11u64, &123u64, &true);
+
+        let res = client.try_admin_seed_scout(&wallet, &region, &12u64, &123u64, &true);
+        assert_eq!(res, Err(Ok(ScoutChainError::AlreadyRegistered)));
+        assert!(client.try_get_scout(&12u64).is_err());
+    }
+
+    #[test]
+    fn test_admin_seed_scout_persists_profile() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let scout_id = client.admin_seed_scout(
@@ -3397,10 +3929,10 @@ mod tests {
     #[test]
     fn test_deactivate_player_emits_event() {
         use soroban_sdk::testutils::Events;
-        use soroban_sdk::IntoVal;
-        let (env, client) = setup();
+
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
@@ -3414,28 +3946,27 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::PlayerDeactivated {
+                    admin: admin.clone(),
+                    player_id,
+                };
                 (
                     client.address.clone(),
-                    (
-                        soroban_sdk::Symbol::new(&env, "player_deactivated"),
-                        admin.clone(),
-                    )
-                        .into_val(&env),
-                    player_id.into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     fn test_reactivate_player_emits_event() {
         use soroban_sdk::testutils::Events;
-        use soroban_sdk::IntoVal;
-        let (env, client) = setup();
+
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
@@ -3451,28 +3982,27 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::PlayerReactivated {
+                    admin: admin.clone(),
+                    player_id,
+                };
                 (
                     client.address.clone(),
-                    (
-                        soroban_sdk::Symbol::new(&env, "player_reactivated"),
-                        admin.clone(),
-                    )
-                        .into_val(&env),
-                    player_id.into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     fn test_set_player_level_emits_event_with_level() {
         use soroban_sdk::testutils::Events;
-        use soroban_sdk::IntoVal;
-        let (env, client) = setup();
+
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Register a player
         let wallet = Address::generate(&env);
@@ -3483,7 +4013,7 @@ mod tests {
         let player_id = client.register_player(&wallet, &dummy_vitals(&env), &hashes);
 
         // Wire a progress contract
-        let progress_contract = Address::generate(&env);
+        let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_contract);
 
         // Clear events so far
@@ -3496,18 +4026,18 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::PlayerLevelSynced {
+                    caller: progress_contract.clone(),
+                    player_id,
+                    level: ProgressLevel::VerifiedIdentity,
+                };
                 (
                     client.address.clone(),
-                    (
-                        soroban_sdk::Symbol::new(&env, "player_level_synced"),
-                        progress_contract.clone(),
-                    )
-                        .into_val(&env),
-                    (player_id, ProgressLevel::VerifiedIdentity).into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -3517,9 +4047,9 @@ mod tests {
 
     #[test]
     fn test_newly_registered_scout_not_verified() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, "FR");
@@ -3531,9 +4061,9 @@ mod tests {
 
     #[test]
     fn test_admin_can_verify_scout() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, "FR");
@@ -3552,9 +4082,9 @@ mod tests {
     #[test]
     fn test_verify_scout_emits_event_with_wallet() {
         use soroban_sdk::testutils::Events;
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, "FR");
@@ -3562,30 +4092,29 @@ mod tests {
 
         client.verify_scout(&scout_id);
 
-        use soroban_sdk::IntoVal;
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ScoutVerified {
+                    wallet: wallet.clone(),
+                    scout_id,
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        soroban_sdk::Symbol::new(&env, crate::events::SCOUT_VERIFIED),
-                        wallet.clone()
-                    )
-                        .into_val(&env),
-                    scout_id.into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     fn test_verify_scout_non_admin_unauthorized() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, "FR");
@@ -3603,16 +4132,16 @@ mod tests {
     /// only succeeds for an authorization entry matching the stored address.
     #[test]
     fn test_set_player_level_rejects_non_progress_contract_caller() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
         let hashes = vec![&env, String::from_str(&env, "QmTest")];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
-        let progress_contract = Address::generate(&env);
+        let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_contract);
 
         // A random address — not the registered progress contract — signs
@@ -3638,22 +4167,22 @@ mod tests {
 
     #[test]
     fn test_get_progress_contract_before_and_after_configuration() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         assert_eq!(client.get_progress_contract(), None);
 
-        let progress_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_addr);
         assert_eq!(client.get_progress_contract(), Some(progress_addr));
     }
 
     #[test]
     fn test_get_wiring_state_initially_unconfigured() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let state = client.get_wiring_state();
         assert_eq!(state.progress_contract.address, None);
@@ -3663,11 +4192,11 @@ mod tests {
 
     #[test]
     fn test_get_wiring_state_reflects_link_and_bumps_epoch() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let progress_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_addr);
 
         let state = client.get_wiring_state();
@@ -3677,7 +4206,7 @@ mod tests {
 
         // Freely re-settable — no first-call-only guard — and a second call
         // must bump the epoch again, not reset it.
-        let new_progress_addr = Address::generate(&env);
+        let new_progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&new_progress_addr);
         let state2 = client.get_wiring_state();
         assert_eq!(state2.progress_contract.address, Some(new_progress_addr));
@@ -3689,28 +4218,28 @@ mod tests {
 
     #[test]
     fn test_set_progress_contract_emits_wiring_updated_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let progress_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_addr);
 
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::WiringUpdated {
+                    admin: admin.clone(),
+                    link: Symbol::new(&env, "progress_contract"),
+                    new_address: progress_addr,
+                    new_epoch: 1u32,
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::WIRING_UPDATED),
-                        admin.clone(),
-                        Symbol::new(&env, "progress_contract"),
-                    )
-                        .into_val(&env),
-                    (progress_addr, 1u32).into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -3720,9 +4249,9 @@ mod tests {
 
     #[test]
     fn test_register_player_while_paused_returns_contract_paused() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         client.pause_contract();
 
         let wallet = Address::generate(&env);
@@ -3735,9 +4264,9 @@ mod tests {
 
     #[test]
     fn test_register_scout_while_paused_returns_contract_paused() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         client.pause_contract();
 
         let wallet = Address::generate(&env);
@@ -3749,9 +4278,9 @@ mod tests {
 
     #[test]
     fn test_update_profile_while_paused_returns_contract_paused() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Register the player before pausing so the player exists.
         let wallet = Address::generate(&env);
@@ -3768,9 +4297,9 @@ mod tests {
 
     #[test]
     fn test_admin_functions_succeed_while_paused() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Register a player and a scout before pausing.
         let player_wallet = Address::generate(&env);
@@ -3793,10 +4322,9 @@ mod tests {
     /// bucket, and the deactivation flag must be clean — no stale references.
     #[test]
     fn test_deregister_player_cleans_all_indexes() {
-        use soroban_sdk::testutils::storage::Persistent as _;
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -3932,9 +4460,9 @@ mod tests {
     /// Deregistering a previously deactivated player also clears the flag.
     #[test]
     fn test_deregister_clears_deactivation_flag() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -3973,9 +4501,9 @@ mod tests {
 
     #[test]
     fn test_register_player_succeeds_after_unpause() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         client.pause_contract();
 
@@ -4001,9 +4529,9 @@ mod tests {
 
     #[test]
     fn test_full_player_registration_and_update_flow() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -4067,22 +4595,20 @@ mod tests {
         let admin = Address::generate(&env);
 
         // 1. Deploy registration contract
-        let reg_id = env.register(RegistrationContract, ());
+        let reg_id = env.register(RegistrationContract, (admin.clone(),));
         let reg_client = RegistrationContractClient::new(&env, &reg_id);
-        reg_client.initialize(&admin);
 
         // 2. Deploy progress contract
-        let prog_id = env.register(ProgressContract, ());
+        let prog_id = env.register(ProgressContract, (admin.clone(),));
         let prog_client = ProgressContractClient::new(&env, &prog_id);
-        prog_client.initialize(&admin);
 
         // 3. Deploy verification contract
-        let ver_id = env.register(VerificationContract, ());
+        let ver_id = env.register(VerificationContract, (admin.clone(),));
         let ver_client = VerificationContractClient::new(&env, &ver_id);
-        ver_client.initialize(&admin);
 
         // 4. Wire verification -> progress
         ver_client.set_progress_contract(&prog_id);
+        ver_client.set_registration_contract(&reg_id);
 
         // 5. Wire progress -> verification
         prog_client.set_verification_contract(&ver_id);
@@ -4131,9 +4657,8 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
-        let reg_id = env.register(RegistrationContract, ());
+        let reg_id = env.register(RegistrationContract, (admin.clone(),));
         let client = RegistrationContractClient::new(&env, &reg_id);
-        client.initialize(&admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -4163,9 +4688,8 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
-        let reg_id = env.register(RegistrationContract, ());
+        let reg_id = env.register(RegistrationContract, (admin.clone(),));
         let client = RegistrationContractClient::new(&env, &reg_id);
-        client.initialize(&admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -4197,21 +4721,8 @@ mod tests {
     fn test_admin_seed_scout_rejects_non_admin() {
         let env = Env::default();
         let admin = Address::generate(&env);
-        let reg_id = env.register(RegistrationContract, ());
+        let reg_id = env.register(RegistrationContract, (admin.clone(),));
         let client = RegistrationContractClient::new(&env, &reg_id);
-
-        // Mock only the admin's initialize auth; do NOT mock seed auths, so
-        // `admin_seed_scout`'s require_admin check fails for any caller.
-        env.mock_auths(&[MockAuth {
-            address: &admin,
-            invoke: &MockAuthInvoke {
-                contract: &reg_id,
-                fn_name: "initialize",
-                args: vec![&env, admin.to_val()],
-                sub_invokes: &[],
-            },
-        }]);
-        client.initialize(&admin);
 
         let wallet = Address::generate(&env);
 
@@ -4240,9 +4751,9 @@ mod tests {
     fn test_get_player_ttl_expires_without_bump() {
         use soroban_sdk::testutils::Ledger;
 
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Start at a known ledger sequence so the advance is deterministic.
         env.ledger().with_mut(|l| {
@@ -4353,6 +4864,8 @@ mod tests {
                 verified_at: None,
                 evidence_ref: None,
                 method: None,
+                revoked_at: None,
+                revoked_reason: None,
             },
             registered_at: 2000u64,
         };
@@ -4367,9 +4880,9 @@ mod tests {
     fn test_get_scouts_extends_persistent_ttl() {
         use soroban_sdk::testutils::{storage::Persistent as _, Ledger};
 
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         env.ledger().with_mut(|ledger| {
             ledger.sequence_number = 100;
@@ -4407,9 +4920,9 @@ mod tests {
     /// An age of MAX_PLAYER_AGE (100) must be accepted.
     #[test]
     fn test_register_player_age_at_max_succeeds() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -4427,9 +4940,9 @@ mod tests {
     /// An age of MAX_PLAYER_AGE + 1 (101) must be rejected with InvalidInput.
     #[test]
     fn test_register_player_age_above_max_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -4447,9 +4960,9 @@ mod tests {
     /// An implausibly large age (999) must also be rejected with InvalidInput.
     #[test]
     fn test_register_player_implausible_age_returns_invalid_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = PlayerVitals {
@@ -4473,9 +4986,9 @@ mod tests {
     /// and confirming vitals fields are write-once and immutable post-registration.
     #[test]
     fn test_vitals_length_limits_and_immutability_audit() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // 1. Confirm register_player rejects oversized position (> 64 bytes)
         let wallet1 = Address::generate(&env);
@@ -4549,9 +5062,9 @@ mod tests {
 
     #[test]
     fn test_verify_scout_populates_structured_record() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, "FR");
@@ -4576,9 +5089,9 @@ mod tests {
 
     #[test]
     fn test_get_scout_verification_exposes_record() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let region = String::from_str(&env, "FR");
@@ -4599,10 +5112,9 @@ mod tests {
     fn test_pause_contract_emits_contract_paused_event() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(RegistrationContract, ());
-        let client = RegistrationContractClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let contract_id = env.register(RegistrationContract, (admin.clone(),));
+        let client = RegistrationContractClient::new(&env, &contract_id);
 
         client.pause_contract();
 
@@ -4623,10 +5135,9 @@ mod tests {
     fn test_unpause_contract_emits_contract_unpaused_event() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(RegistrationContract, ());
-        let client = RegistrationContractClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let contract_id = env.register(RegistrationContract, (admin.clone(),));
+        let client = RegistrationContractClient::new(&env, &contract_id);
 
         client.pause_contract();
         client.unpause_contract();
@@ -4678,9 +5189,9 @@ mod tests {
     /// place the player correctly in the new level's buckets.
     #[test]
     fn test_set_player_level_fallback_full_sweep() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -4703,7 +5214,7 @@ mod tests {
             })
         };
 
-        let progress_contract = Address::generate(&env);
+        let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_contract);
 
         client.set_player_level(&player_id, &ProgressLevel::VerifiedIdentity);
@@ -4755,9 +5266,9 @@ mod tests {
     /// call returns Ok(()) silently.
     #[test]
     fn test_deactivate_player_idempotent() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -4782,9 +5293,9 @@ mod tests {
     /// emit an event; the call returns Ok(()) silently.
     #[test]
     fn test_reactivate_player_idempotent() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
@@ -4820,9 +5331,9 @@ mod tests {
     fn test_register_scout_extends_scout_by_wallet_ttl() {
         use soroban_sdk::testutils::Ledger;
 
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         env.ledger().with_mut(|l| {
             l.sequence_number = 100;
@@ -4854,9 +5365,9 @@ mod tests {
     fn test_admin_seed_scout_extends_both_ttls() {
         use soroban_sdk::testutils::Ledger;
 
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         env.ledger().with_mut(|l| {
             l.sequence_number = 100;
@@ -4883,5 +5394,100 @@ mod tests {
 
         let fetched = client.get_scout_by_wallet(&wallet);
         assert_eq!(fetched.scout_id, scout_id);
+    }
+}
+
+#[cfg(test)]
+mod issue_1641_tests {
+    use super::*;
+    use scoutchain_shared_types::testutils::count_events;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup() -> (Env, Address, RegistrationContractClient<'static>) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(RegistrationContract, (Address::generate(&env),));
+        let client = RegistrationContractClient::new(&env, &contract_id);
+        (env, contract_id, client)
+    }
+
+    fn set_live_scouts(env: &Env, contract_id: &Address, n: u64) {
+        env.as_contract(contract_id, || {
+            env.storage().instance().set(&DataKey::LiveScoutCount, &n);
+        });
+    }
+
+    #[test]
+    fn deregister_scout_removes_keys_and_decrements_count() {
+        let (env, contract_id, client) = setup();
+        let wallet = Address::generate(&env);
+        let scout_id = client.register_scout(&wallet, &String::from_str(&env, "NG"));
+        client.deactivate_scout(&scout_id);
+        assert_eq!(client.get_scout_count(), 1);
+
+        client.deregister_scout(&scout_id);
+        assert_eq!(
+            count_events(&env, "scout_deregistered", Some(&contract_id)),
+            1
+        );
+        assert_eq!(client.get_scout_count(), 0);
+        assert!(matches!(
+            client.try_get_scout(&scout_id),
+            Err(Ok(ScoutChainError::ScoutNotFound))
+        ));
+        assert!(matches!(
+            client.try_get_scout_by_wallet(&wallet),
+            Err(Ok(ScoutChainError::ScoutNotFound))
+        ));
+        env.as_contract(&contract_id, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::ScoutDeactivated(scout_id)));
+            // Cooldown marker is intentionally kept.
+            assert!(env
+                .storage()
+                .persistent()
+                .has(&DataKey::ScoutRegLastSent(wallet.clone())));
+        });
+    }
+
+    #[test]
+    fn deregister_unknown_scout_fails() {
+        let (_env, _, client) = setup();
+        assert_eq!(
+            client.try_deregister_scout(&42u64),
+            Err(Ok(ScoutChainError::ScoutNotFound))
+        );
+    }
+
+    #[test]
+    fn register_scout_allowed_at_cap_minus_one() {
+        let (env, contract_id, client) = setup();
+        set_live_scouts(&env, &contract_id, MAX_SCOUTS - 1);
+        client.register_scout(&Address::generate(&env), &String::from_str(&env, "NG"));
+        assert_eq!(client.get_scout_count(), MAX_SCOUTS);
+    }
+
+    #[test]
+    fn register_scout_rejected_at_cap() {
+        let (env, contract_id, client) = setup();
+        set_live_scouts(&env, &contract_id, MAX_SCOUTS);
+        assert_eq!(
+            client.try_register_scout(&Address::generate(&env), &String::from_str(&env, "NG")),
+            Err(Ok(ScoutChainError::ScoutCapReached))
+        );
+    }
+
+    #[test]
+    fn admin_seed_scout_respects_cap() {
+        let (env, contract_id, client) = setup();
+        let region = String::from_str(&env, "NG");
+        set_live_scouts(&env, &contract_id, MAX_SCOUTS - 1);
+        client.admin_seed_scout(&Address::generate(&env), &region, &1u64, &0u64, &false);
+        assert_eq!(
+            client.try_admin_seed_scout(&Address::generate(&env), &region, &2u64, &0u64, &false),
+            Err(Ok(ScoutChainError::ScoutCapReached))
+        );
     }
 }

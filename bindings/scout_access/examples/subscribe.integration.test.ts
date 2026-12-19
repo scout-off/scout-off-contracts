@@ -32,7 +32,7 @@
  *   curl "https://friendbot.stellar.org?addr=<PUBLIC_KEY>"
  */
 import { describe, it, expect } from "vitest";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-base";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import {
   Client as ScoutAccessClient,
   networks,
@@ -89,6 +89,7 @@ describe.skipIf(!hasLiveConfig)("subscribeScout + payToContact (live contract)",
     const readClient = new ScoutAccessClient({
       ...networks[network],
       rpcUrl,
+      allowHttp: rpcUrl.startsWith("http://"),
     });
 
     const subAssembled = await readClient.get_subscription({
@@ -143,6 +144,7 @@ describe.skipIf(!hasLiveConfig)("subscribeScout + payToContact (live contract)",
     const readClient = new ScoutAccessClient({
       ...networks[network],
       rpcUrl,
+      allowHttp: rpcUrl.startsWith("http://"),
     });
 
     const hasContactedAssembled = await readClient.has_contacted({
@@ -157,6 +159,7 @@ describe.skipIf(!hasLiveConfig)("subscribeScout + payToContact (live contract)",
     const readClient = new ScoutAccessClient({
       ...networks[network],
       rpcUrl,
+      allowHttp: rpcUrl.startsWith("http://"),
     });
 
     const assembled = await readClient.get_subscription({ scout: keypair.publicKey() });
