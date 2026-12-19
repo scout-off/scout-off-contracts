@@ -109,6 +109,22 @@ The release profile (`opt-level = "z"`, `lto = true`, `codegen-units = 1`) exist
 
 Both files document their own process for intentionally raising a budget when a legitimate feature grows a contract's size or an operation's cost — bump the number and add a one-line justification in the PR description.
 
+### Scripts reference
+
+Scripts under `scripts/` that are not covered elsewhere in this guide:
+
+| Script | What it does | Inputs / env | CI job | When to run it by hand |
+|--------|--------------|--------------|--------|------------------------|
+| `check-abi-diff.sh` | Diffs the PR's `abi/*-abi.json` against the base ref, classifies each change per `docs/VERSIONING.md`, and fails if a MAJOR/MINOR change has no `CHANGELOG.md` entry | Base ref argument (e.g. `origin/main`); generated ABI files | `abi-diff` (`contract-ci.yml`) | Before opening a PR that changes a public contract function |
+| `check-auth-schema.js` | Compares the live auth tables (`sessions`, `refresh_tokens`, …) and their foreign key with the session model | `DATABASE_URL`; run as `npm run check:auth-schema` | None | After applying auth migrations to a backend database (see `docs/AUTH_SESSIONS.md`) |
+| `check-prisma-drift.sh` | Applies `migrations/*.sql` to an empty database and fails if `prisma/schema.prisma` differs from it | `DATABASE_URL` (empty Postgres) | `prisma-drift` (`ci.yml`); shellchecked in `lint` (`contract-ci.yml`) | After adding a migration or editing the Prisma schema |
+| `fix-bindings-package.py` | Normalises a generated `bindings/<name>/package.json` to a correct ESM-only package | Path to the generated `package.json` | Indirectly, via `generate-bindings.sh` in `bindings-smoke-test` | Not needed; `generate-bindings.sh` calls it after every generation |
+| `migrate_region.py` | One-off helper that normalises legacy region/position values (trimmed, uppercase) | Optional `db_url` argument | None | Only when migrating legacy data recorded before region/position normalisation |
+| `network.sh` | Single source of truth for network selection; sourced to set `NETWORK` / `NETWORK_PASSPHRASE` | First argument, then `STELLAR_NETWORK`, default `testnet` | Sourced by `deploy.sh`, `initialize.sh`, `generate-bindings.sh` and the emergency pause scripts in `bindings-smoke-test` | Never directly; source it from new deployment scripts |
+| `seed-integration-fixtures.sh` | Creates a player, validator and scout on the local sandbox and writes `INTEGRATION_*` variables for the bindings example tests | `.env.contracts`, running quickstart sandbox, `STELLAR_SOURCE_ACCOUNT` (default `ci-deployer`), `INTEGRATION_ENV_FILE` | `bindings-smoke-test` (`contract-ci.yml`) | Before running the bindings integration examples locally |
+| `test-migrate-db.sh` | Idempotency and tamper-detection test for `migrate-db.sh` | `DATABASE_URL` (empty Postgres) | `backend` (`ci.yml`) | After changing `migrate-db.sh` or adding a migration |
+| `tighten-budgets.sh` | Builds and measures all contracts and prints suggested tighter values for `ci/wasm-size-budget.json` and `ci/cpu-cost-budget.md`; never edits them | `--headroom-pct <N>`, `--wasm-only`, `--cpu-only`; Rust toolchain and `stellar` CLI | None | Periodically, or after a size/cost optimisation, to tighten the budgets by hand |
+
 ## Contract change checklist
 
 - [ ] New functions have unit tests covering the happy path and at least one error case
@@ -178,6 +194,8 @@ regex or AST manipulation (e.g. `patch_lib.py`, `fix_*.py`). These scripts:
 - Become stale the moment the codebase changes.
 - Risk silently corrupting sources if accidentally re-run.
 - Pollute history with non-reusable tooling.
+
+The `check-todos` job in `ci.yml` fails if any tracked `*.py` file exists outside `scripts/`.
 
 If you need a one-time migration, run it locally, verify the result, delete the script, and
 commit only the resulting source changes. Long-lived Python tooling that belongs in CI

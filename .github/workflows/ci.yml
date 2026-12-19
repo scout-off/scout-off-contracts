@@ -61,6 +61,14 @@ jobs:
           echo "No TODO/FIXME/HACK/XXX markers found."
       - name: Check database migration numbering
         run: bash scripts/check-migration-numbering.sh
+      - name: Block stray Python scripts outside scripts/
+        run: |
+          # One-off source rewriters (patch_lib.py, fix_*.py) must not return (#2129).
+          if git ls-files -- '*.py' | grep -v '^scripts/' | grep .; then
+            echo "Stray Python scripts found outside scripts/ (see list above)."
+            exit 1
+          fi
+          echo "No Python scripts outside scripts/."
 
   prisma-drift:
     name: Prisma schema drift
