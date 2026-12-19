@@ -25,7 +25,6 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
-const { Client: PgClient } = require("pg");
 
 // --- Configuration & Setup ---------------------------------------------------
 
@@ -37,7 +36,8 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--sample") args.sample = Number(argv[++i]);
+    if (a === "--help" || a === "-h") args.help = true;
+    else if (a === "--sample") args.sample = Number(argv[++i]);
     else if (a === "--json") args.json = true;
     else if (a === "--player-id") args.playerIdArg = argv[++i];
     else if (!a.startsWith("--")) {
@@ -519,8 +519,27 @@ function printTextReport(auditResults) {
 
 // --- Main Entry Point --------------------------------------------------------
 
+const USAGE = `Usage: npm run audit-events -- <player_id|all> [options]
+       node scripts/audit-event-history.js <player_id|all> [options]
+
+Required env (or .env.contracts): RPC_URL, REGISTRATION_CONTRACT_ID,
+  VERIFICATION_CONTRACT_ID, PROGRESS_CONTRACT_ID, SCOUT_ACCESS_CONTRACT_ID
+Optional env: DATABASE_URL (enables indexer cross-check)
+
+Options:
+  --player-id <id>  Player ID to audit (or pass it as the first argument)
+  --sample <n>      In 'all' mode, audit only the first N players
+  --json            Emit JSON instead of text
+  -h, --help        Show this help
+
+Exit codes: 0 = clean, 1 = inconsistencies found, 2 = configuration error`;
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.help || process.argv.length <= 2) {
+    console.log(USAGE);
+    process.exit(args.help ? 0 : 2);
+  }
   loadDotEnvContracts();
 
   requireEnv([
@@ -554,6 +573,7 @@ async function main() {
 
   let pg = null;
   if (process.env.DATABASE_URL) {
+    const { Client: PgClient } = require("pg");
     pg = new PgClient({ connectionString: process.env.DATABASE_URL });
     await pg.connect();
   }

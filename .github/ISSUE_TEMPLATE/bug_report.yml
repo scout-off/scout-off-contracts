@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in a contract, the backend, scripts, CI or docs behaves incorrectly.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities must not be reported here.** See [SECURITY.md](../blob/main/SECURITY.md).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - registration
+        - progress
+        - verification
+        - scout_access
+        - shared-types
+        - backend
+        - scripts
+        - CI
+        - docs
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: Include error codes, panics or logs.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: A failing test name or the exact `stellar contract invoke` command.
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options:
+        - local
+        - testnet
+        - mainnet
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - Low (cosmetic / docs)
+        - Medium (incorrect behaviour, workaround exists)
+        - High (funds, state or availability at risk)
+    validations:
+      required: true

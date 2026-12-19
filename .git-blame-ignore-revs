@@ -1,0 +1,5 @@
+# Formatting-only commits; skip with `git blame --ignore-revs-file .git-blame-ignore-revs`
+# or `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
+
+# style: format backend TypeScript with Prettier (#2133)
+7ad5ec82daaa1347e34e05d07c93e2c1905ca3a6

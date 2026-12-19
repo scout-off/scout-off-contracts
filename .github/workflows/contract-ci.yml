@@ -76,6 +76,11 @@ jobs:
         run: cargo clippy --workspace -- -D warnings
       - name: Format check
         run: cargo fmt --all -- --check
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check formatting (backend TypeScript)
+        run: npm install --no-save --ignore-scripts prettier@3 && npm run format:check
 
       - name: Shell script lint (shellcheck)
         run: |
