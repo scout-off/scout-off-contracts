@@ -23,9 +23,7 @@ export function issueSep10Token(payload: Sep10TokenPayload, secret: string) {
  * signing keypair; the client must later sign it with their account key.
  */
 export function buildChallengeTx(account: string): string {
-  const serverKeypair = Keypair.fromSecret(
-    process.env.SEP10_SIGNING_SECRET!
-  );
+  const serverKeypair = Keypair.fromSecret(process.env.SEP10_SIGNING_SECRET!);
   const homeDomain = process.env.HOME_DOMAIN!;
   const webAuthDomain = process.env.WEB_AUTH_DOMAIN!;
   const networkPassphrase =
@@ -33,10 +31,7 @@ export function buildChallengeTx(account: string): string {
       ? Networks.PUBLIC_NETWORK_PASSPHRASE
       : Networks.TESTNET_PASSPHRASE;
 
-  const timeBounds = new TimeBounds(
-    0,
-    Math.floor(Date.now() / 1000) + 300
-  );
+  const timeBounds = new TimeBounds(0, Math.floor(Date.now() / 1000) + 300);
 
   const challenge = WebAuth.buildChallengeTx(
     serverKeypair.secret(),
@@ -44,7 +39,7 @@ export function buildChallengeTx(account: string): string {
     homeDomain,
     webAuthDomain,
     networkPassphrase,
-    timeBounds
+    timeBounds,
   );
 
   return challenge;
@@ -59,11 +54,9 @@ export function buildChallengeTx(account: string): string {
  */
 export async function verifyChallengeTx(
   challengeTx: string,
-  clientAccount: string
+  clientAccount: string,
 ): Promise<string> {
-  const serverKeypair = Keypair.fromSecret(
-    process.env.SEP10_SIGNING_SECRET!
-  );
+  const serverKeypair = Keypair.fromSecret(process.env.SEP10_SIGNING_SECRET!);
   const homeDomain = process.env.HOME_DOMAIN!;
   const webAuthDomain = process.env.WEB_AUTH_DOMAIN!;
   const networkPassphrase =
@@ -79,7 +72,7 @@ export async function verifyChallengeTx(
     serverKeypair.secret(),
     homeDomain,
     webAuthDomain,
-    networkPassphrase
+    networkPassphrase,
   );
 
   // verifyChallengeTxSigners checks that the client account (and any
@@ -90,7 +83,7 @@ export async function verifyChallengeTx(
     homeDomain,
     webAuthDomain,
     networkPassphrase,
-    [clientAccount]
+    [clientAccount],
   );
 
   if (verifiedAccount !== clientAccount) {

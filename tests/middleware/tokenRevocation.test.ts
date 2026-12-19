@@ -14,7 +14,10 @@ afterAll(async () => {
 
 describe("Token revocation through real SEP-10 flow", () => {
   it("should include jti claim in JWT issued through sep10 signing path", async () => {
-    const token = issueSep10Token({ sub: "user123", role: "validator" }, "test-secret");
+    const token = issueSep10Token(
+      { sub: "user123", role: "validator" },
+      "test-secret",
+    );
 
     const decoded: any = jwt.verify(token, "test-secret");
 
@@ -23,7 +26,10 @@ describe("Token revocation through real SEP-10 flow", () => {
   });
 
   it("should allow revoking a token via the admin endpoint when jti is present", async () => {
-    const token = issueSep10Token({ sub: "user123", role: "validator" }, "test-secret");
+    const token = issueSep10Token(
+      { sub: "user123", role: "validator" },
+      "test-secret",
+    );
 
     await request(app)
       .post("/api/admin/tokens/revoke")
@@ -35,7 +41,10 @@ describe("Token revocation through real SEP-10 flow", () => {
   });
 
   it("should block the revoked token on subsequent requests", async () => {
-    const token = issueSep10Token({ sub: "user123", role: "validator" }, "test-secret");
+    const token = issueSep10Token(
+      { sub: "user123", role: "validator" },
+      "test-secret",
+    );
 
     await request(app)
       .post("/api/admin/tokens/revoke")
@@ -50,7 +59,10 @@ describe("Token revocation through real SEP-10 flow", () => {
   });
 
   it("should return 400 if token does not contain jti claim (manual test helper tokens)", async () => {
-    const manualToken = jwt.sign({ sub: "user123", role: "validator" }, "test-secret");
+    const manualToken = jwt.sign(
+      { sub: "user123", role: "validator" },
+      "test-secret",
+    );
 
     await request(app)
       .post("/api/admin/tokens/revoke")

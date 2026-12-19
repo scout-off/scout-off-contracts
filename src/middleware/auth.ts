@@ -14,11 +14,7 @@ export async function isTokenRevoked(jti: string): Promise<boolean> {
   return !!existingRevocation;
 }
 
-export async function requireAuth(
-  req: Request,
-  res: any,
-  next: () => void
-) {
+export async function requireAuth(req: Request, res: any, next: () => void) {
   const authHeader = req.headers["authorization"];
 
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -35,13 +31,17 @@ export async function requireAuth(
     };
 
     if (!payload.jti) {
-      return res.status(401).json({ error: "Unauthorized - token has no jti claim" });
+      return res
+        .status(401)
+        .json({ error: "Unauthorized - token has no jti claim" });
     }
 
     const isRevoked = await isTokenRevoked(payload.jti);
 
     if (isRevoked) {
-      return res.status(401).json({ error: "Unauthorized - token has been revoked" });
+      return res
+        .status(401)
+        .json({ error: "Unauthorized - token has been revoked" });
     }
 
     req.user = {
@@ -56,14 +56,8 @@ export async function requireAuth(
   }
 }
 
-export function requireRole(
-  allowedRoles: string[]
-) {
-  return function (
-    req: Request,
-    res: any,
-    next: () => void
-  ) {
+export function requireRole(allowedRoles: string[]) {
+  return function (req: Request, res: any, next: () => void) {
     if (!req.user || !req.user.role) {
       return res.status(401).json({ error: "Unauthorized - no user role" });
     }

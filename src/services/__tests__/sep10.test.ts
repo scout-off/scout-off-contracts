@@ -8,11 +8,7 @@
  */
 
 import jwt from "jsonwebtoken";
-import {
-  issueSep10Token,
-  verifySep10Token,
-  getJwtConfig,
-} from "../sep10.js";
+import { issueSep10Token, verifySep10Token, getJwtConfig } from "../sep10.js";
 
 const VALID_ADDRESS = "GABC1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
 
@@ -27,7 +23,7 @@ function signCustom(
     aud?: string;
     expiresIn?: number;
     sub?: string;
-  } = {}
+  } = {},
 ): string {
   const config = getJwtConfig();
   return jwt.sign(
@@ -37,7 +33,7 @@ function signCustom(
       expiresIn: overrides.expiresIn ?? config.ttlSeconds,
       issuer: overrides.iss ?? config.issuer,
       audience: overrides.aud ?? config.audience,
-    }
+    },
   );
 }
 
@@ -78,12 +74,10 @@ describe("verifySep10Token — expired token", () => {
         expiresIn: -1, // already expired
         issuer: getJwtConfig().issuer,
         audience: getJwtConfig().audience,
-      }
+      },
     );
 
-    expect(() => verifySep10Token(expiredToken)).toThrow(
-      jwt.TokenExpiredError
-    );
+    expect(() => verifySep10Token(expiredToken)).toThrow(jwt.TokenExpiredError);
   });
 });
 
@@ -130,7 +124,7 @@ describe("verifySep10Token — bad signature", () => {
 describe("issueSep10Token — input validation", () => {
   it("throws if stellarAddress does not start with G", () => {
     expect(() => issueSep10Token("notastellaraddress")).toThrow(
-      /valid Stellar G-address/
+      /valid Stellar G-address/,
     );
   });
 

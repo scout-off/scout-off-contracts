@@ -20,7 +20,9 @@ const issuedTokens = new Map<string, string>();
 app.get("/auth", (req: Request, res: Response) => {
   const account = req.query.account as string | undefined;
   if (!account) {
-    return res.status(400).json({ error: "account query parameter is required" });
+    return res
+      .status(400)
+      .json({ error: "account query parameter is required" });
   }
 
   try {
@@ -51,7 +53,10 @@ app.post("/auth", async (req: Request, res: Response) => {
   try {
     const verifiedAccount = await verifyChallengeTx(transaction, account);
     const role = await deriveRole(verifiedAccount);
-    const token = issueSep10Token({ sub: verifiedAccount, role }, process.env.JWT_SECRET!);
+    const token = issueSep10Token(
+      { sub: verifiedAccount, role },
+      process.env.JWT_SECRET!,
+    );
 
     issuedTokens.set(token, "active");
 
@@ -64,35 +69,41 @@ app.post("/auth", async (req: Request, res: Response) => {
 });
 
 // Revoke token endpoint (admin)
-app.post("/api/admin/tokens/revoke", requireRole(["admin"]), async (req: Request, res: Response) => {
-  const { token } = req.body;
+app.post(
+  "/api/admin/tokens/revoke",
+  requireRole(["admin"]),
+  async (req: Request, res: Response) => {
+    const { token } = req.body;
 
-  if (!token) {
-    return res.status(400).json({ error: "Token is required" });
-  }
+    if (!token) {
+      return res.status(400).json({ error: "Token is required" });
+    }
 
-  let jti: string;
+    let jti: string;
 
-  try {
-    const payload: any = jwt.verify(token, process.env.JWT_SECRET!);
-    jti = payload.jti;
-  } catch {
-    return res.status(400).json({ error: "Invalid token" });
-  }
+    try {
+      const payload: any = jwt.verify(token, process.env.JWT_SECRET!);
+      jti = payload.jti;
+    } catch {
+      return res.status(400).json({ error: "Invalid token" });
+    }
 
-  if (!jti) {
-    return res.status(400).json({ error: "Token does not contain a jti claim" });
-  }
+    if (!jti) {
+      return res
+        .status(400)
+        .json({ error: "Token does not contain a jti claim" });
+    }
 
-  await prisma.revokedToken.create({
-    data: { jti },
-  });
+    await prisma.revokedToken.create({
+      data: { jti },
+    });
 
-  // Remove from active tokens
-  issuedTokens.delete(token);
+    // Remove from active tokens
+    issuedTokens.delete(token);
 
-  res.json({ revoked: true });
-});
+    res.json({ revoked: true });
+  },
+);
 
 // Protected route example
 app.get("/api/tokens/me", requireAuth, async (req: Request, res: Response) => {

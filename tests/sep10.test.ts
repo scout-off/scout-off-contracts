@@ -9,7 +9,11 @@ jest.mock("@stellar/stellar-sdk", () => ({
   ...jest.requireActual("@stellar/stellar-sdk"),
   WebAuth: {
     buildChallengeTx: jest.fn().mockReturnValue("CHALLENGE_XDR"),
-    readChallengeTx: jest.fn().mockReturnValue("GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12"),
+    readChallengeTx: jest
+      .fn()
+      .mockReturnValue(
+        "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+      ),
     verifyChallengeTxSigners: jest.fn().mockReturnValue([]),
   },
 }));
@@ -29,7 +33,10 @@ jest.mock("../../src/db", () => ({
   },
 }));
 
-const mockedPrisma = prisma as unknown as Record<string, Record<string, jest.Mock>>;
+const mockedPrisma = prisma as unknown as Record<
+  string,
+  Record<string, jest.Mock>
+>;
 
 beforeAll(() => {
   process.env.SEP10_SIGNING_SECRET =
@@ -53,7 +60,9 @@ describe("GET /auth", () => {
   it("returns a challenge transaction for a valid account", async () => {
     const res = await request(app)
       .get("/auth")
-      .query({ account: "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12" })
+      .query({
+        account: "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+      })
       .expect(200);
 
     expect(res.body.challenge).toBe("CHALLENGE_XDR");
@@ -164,7 +173,9 @@ describe("POST /auth", () => {
 
     await request(app)
       .post("/auth")
-      .send({ account: "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12" })
+      .send({
+        account: "GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12",
+      })
       .expect(400)
       .expect((res: any) => {
         expect(res.body.error).toContain("required");
@@ -289,9 +300,12 @@ describe("Role derivation", () => {
 
   it("returns admin for the ADMIN_ADDRESS env var match", async () => {
     const originalAdmin = process.env.ADMIN_ADDRESS;
-    process.env.ADMIN_ADDRESS = "GENVADMIN1234567890ABCDEF1234567890ABCDEF12345678";
+    process.env.ADMIN_ADDRESS =
+      "GENVADMIN1234567890ABCDEF1234567890ABCDEF12345678";
 
-    const role = await deriveRole("GENVADMIN1234567890ABCDEF1234567890ABCDEF12345678");
+    const role = await deriveRole(
+      "GENVADMIN1234567890ABCDEF1234567890ABCDEF12345678",
+    );
     expect(role).toBe("admin");
 
     if (originalAdmin !== undefined) {
