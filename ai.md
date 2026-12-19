@@ -43,8 +43,8 @@ The `registration` contract uses `PlayerVitals` as an input struct:
 pub struct PlayerVitals {
     pub age:         u32,
     pub position:    String,  // max 64 bytes
-    pub region:      String,  // max 128 bytes
-    pub nationality: String,  // max 64 bytes
+    pub region:      String,  // ISO 3166-1 alpha-2 + optional "-" + 1–3 char subdivision, e.g. "NG", "NG-LA" (trimmed, upper-cased; raw ≤ 64 bytes)
+    pub nationality: String,  // exactly 2 letters (ISO 3166-1 alpha-2) after trim + upper-case; raw ≤ 64 bytes
 }
 ```
 
