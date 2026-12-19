@@ -41,6 +41,12 @@ const EXPIRE_TRIAL_OFFERS_CPU_BUDGET: u64 = 8_614_029;
 // seek avoids a full scan). Measured at a mid-history page (offset 500,
 // limit 50) — see cost_get_player_access_grants_at_1000_grants below.
 const GET_PLAYER_ACCESS_GRANTS_CPU_BUDGET: u64 = 15_000_000;
+// #1827: withdraw_fees zeroes AccumulatedFees once, before the token
+// transfer (CEI). Measured at 461,871 (withdrawal to a funded treasury); the
+// original 400,000 figure was never measured because the test did not
+// compile. ~8% headroom keeps it a regression guard for the single-write
+// CEI ordering.
+const WITHDRAW_FEES_CPU_BUDGET: u64 = 500_000;
 
 fn default_fees() -> FeeConfig {
     FeeConfig {
@@ -62,9 +68,11 @@ fn setup() -> (Env, ScoutAccessContractClient<'static>, Address) {
     let xlm = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
-    let contract_id = env.register(ScoutAccessContract, ());
+    let contract_id = env.register(
+        ScoutAccessContract,
+        (admin.clone(), xlm.clone(), default_fees()),
+    );
     let client = ScoutAccessContractClient::new(&env, &contract_id);
-    client.initialize(&admin, &xlm, &default_fees());
     common::wire_registration(&env, Some(&client), None);
     common::wire_progress_level_stub(&env, &client);
     (env, client, xlm)
@@ -150,6 +158,23 @@ fn cost_expire_trial_offers() {
     let swept = client.expire_trial_offers(&20u32);
     assert_eq!(swept, 20);
     assert_cpu_budget(&env, "expire_trial_offers", EXPIRE_TRIAL_OFFERS_CPU_BUDGET);
+}
+
+#[test]
+fn cost_withdraw_fees() {
+    let (env, client, xlm) = setup();
+    let scout = Address::generate(&env);
+    fund(&env, &xlm, &scout);
+    client.subscribe(&scout, &SubscriptionTier::Pro);
+    client.pay_to_contact(&scout, &1u64);
+
+    // Withdraw to an account that already holds a balance (a treasury), so
+    // the measurement is not dominated by creating a new balance entry.
+    let treasury = Address::generate(&env);
+    fund(&env, &xlm, &treasury);
+    env.cost_estimate().budget().reset_default();
+    client.withdraw_fees(&treasury);
+    assert_cpu_budget(&env, "withdraw_fees", WITHDRAW_FEES_CPU_BUDGET);
 }
 
 /// #1040: proves `get_player_access_grants`' CPU cost is independent of a

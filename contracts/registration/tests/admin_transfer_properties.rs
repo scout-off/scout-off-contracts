@@ -7,8 +7,8 @@
 //! 4. A replaced proposal cannot be accepted by the old proposed address.
 
 use scoutchain_registration::{RegistrationContract, RegistrationContractClient};
-use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
-use soroban_sdk::{vec, Address, Env, Val, Vec};
+use soroban_sdk::testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::{vec, Address, Env, Symbol, Val, Vec};
 
 struct Harness {
     env: Env,
@@ -33,17 +33,8 @@ fn auth(env: &Env, address: &Address, contract_id: &Address, fn_name: &str, args
 fn setup() -> Harness {
     let env = Env::default();
     let admin = Address::generate(&env);
-    let contract_id = env.register(RegistrationContract, ());
+    let contract_id = env.register(RegistrationContract, (admin.clone(),));
     let client = RegistrationContractClient::new(&env, &contract_id);
-
-    auth(
-        &env,
-        &admin,
-        &contract_id,
-        "initialize",
-        vec![&env, admin.to_val()],
-    );
-    client.initialize(&admin);
 
     Harness {
         env,
@@ -62,6 +53,17 @@ fn propose(h: &Harness, new_admin: &Address) {
         vec![&h.env, new_admin.to_val()],
     );
     h.client.propose_admin(new_admin);
+}
+
+fn transfer(h: &Harness, new_admin: &Address) {
+    auth(
+        &h.env,
+        &h.admin,
+        &h.contract_id,
+        "transfer_admin",
+        vec![&h.env, new_admin.to_val()],
+    );
+    h.client.transfer_admin(new_admin);
 }
 
 // Property 1: only the proposed address can accept
@@ -152,4 +154,93 @@ fn test_replaced_proposal_cannot_accept() {
     auth(&h.env, &first, &h.contract_id, "accept_admin", vec![&h.env]);
     let result = h.client.try_accept_admin();
     assert!(result.is_err());
+}
+
+// transfer_admin alias: only proposes, never transfers immediately (#1887)
+
+#[test]
+fn test_transfer_admin_only_proposes() {
+    let h = setup();
+    let new_admin = Address::generate(&h.env);
+    transfer(&h, &new_admin);
+
+    // Admin is still the original admin: it can still call an admin-only fn.
+    let third = Address::generate(&h.env);
+    propose(&h, &third);
+
+    // The latest proposal replaces the pending admin, and the original admin
+    // was still able to make it.
+    auth(&h.env, &third, &h.contract_id, "accept_admin", vec![&h.env]);
+    let result = h.client.try_accept_admin();
+    assert!(result.is_ok());
+}
+
+#[test]
+fn test_transfer_admin_requires_accept() {
+    let h = setup();
+    let new_admin = Address::generate(&h.env);
+    transfer(&h, &new_admin);
+
+    // Without the pending admin's auth, accept_admin must fail.
+    let result = h.client.try_accept_admin();
+    assert!(result.is_err());
+
+    // Admin is still the original admin: it can still propose.
+    let third = Address::generate(&h.env);
+    propose(&h, &third);
+
+    // The latest proposal (`third`) is now pending; it can accept.
+    auth(&h.env, &third, &h.contract_id, "accept_admin", vec![&h.env]);
+    let result2 = h.client.try_accept_admin();
+    assert!(result2.is_ok());
+}
+
+#[test]
+fn test_transfer_admin_non_admin_rejected() {
+    let h = setup();
+    let non_admin = Address::generate(&h.env);
+    let new_admin = Address::generate(&h.env);
+
+    auth(
+        &h.env,
+        &non_admin,
+        &h.contract_id,
+        "transfer_admin",
+        vec![&h.env, new_admin.to_val()],
+    );
+    let result = h.client.try_transfer_admin(&new_admin);
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_transfer_admin_emits_propose_event() {
+    let h = setup();
+    let new_admin = Address::generate(&h.env);
+
+    transfer(&h, &new_admin);
+    let transfer_events = h.env.events().all();
+
+    let h2 = setup();
+    let new_admin2 = Address::generate(&h2.env);
+    propose(&h2, &new_admin2);
+    let propose_events = h2.env.events().all();
+
+    let transfer_events = transfer_events.events();
+    let propose_events = propose_events.events();
+    assert_eq!(transfer_events.len(), propose_events.len());
+    for (t, p) in transfer_events.iter().zip(propose_events.iter()) {
+        assert_eq!(t.contract_id, p.contract_id);
+        assert_eq!(t.body, p.body);
+    }
+}
+
+// contract_kind is pinned for the wiring handshake (#1888)
+
+#[test]
+fn test_contract_kind() {
+    let h = setup();
+    assert_eq!(
+        h.client.contract_kind(),
+        Symbol::new(&h.env, "registration")
+    );
 }

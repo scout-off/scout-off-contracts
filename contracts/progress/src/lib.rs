@@ -10,7 +10,9 @@ use scoutchain_shared_types::{
     MigrationStatus, ProgressLevel,
 };
 use types::CODE_SCHEMA_VERSION;
-pub use types::{DataKey, FrontierPeak, HistoryProofStep, ProgressEntry, ProgressWiringState};
+pub use types::{
+    DataKey, FrontierPeak, HistoryProofStep, HistorySince, ProgressEntry, ProgressWiringState,
+};
 
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
@@ -33,6 +35,10 @@ const ADMIN_BUMP_LEDGERS: u32 = 518_400;
 
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HISTORY_PAGE_SIZE: u32 = 8;
+/// History entries removed per `purge_player_data` call, sized so a call
+/// (entries, their history pages and the final-page scalars) stays under
+/// Soroban's 50 write-entry / 100 footprint-entry transaction limits.
+pub const PURGE_PAGE_SIZE: u32 = 32;
 
 // Minimal client for the registration contract.
 // Used to sync a player's level after advance_level / reset_player_level.
@@ -60,6 +66,7 @@ mod registration_contract {
             player_id: u64,
             level: ProgressLevel,
         ) -> Result<(), RegClientError>;
+        fn is_erasure_authorized(env: Env, player_id: u64) -> bool;
     }
 }
 
@@ -94,13 +101,34 @@ impl ProgressContract {
     // Admin
     // -------------------------------------------------------------------------
 
+    // -------------------------------------------------------------------------
+    // Constructor (atomic deployment + initialization — issue #1369)
+    // -------------------------------------------------------------------------
+
+    /// Soroban constructor: called atomically during `stellar contract deploy`.
+    /// Eliminates the front-running window between deploy and initialize.
+    /// See `docs/DEPLOYMENT.md` and `docs/VERSIONING.md`.
+    pub fn __constructor(env: Env, admin: Address) {
+        Self::bump_instance_ttl(&env);
+        Self::init_state(&env, &admin);
+    }
+
+    /// One-time contract initialisation. Kept for backward compatibility.
+    /// Returns `AlreadyInitialized` if the constructor already ran. New
+    /// deployments should rely on the constructor; never call this on a
+    /// freshly deployed contract.
     pub fn initialize(env: Env, admin: Address) -> Result<(), ProgressError> {
         if env.storage().instance().has(&DataKey::Initialized) {
             return Err(ProgressError::AlreadyInitialized);
         }
         admin.require_auth();
         Self::bump_instance_ttl(&env);
-        env.storage().persistent().set(&DataKey::Admin, &admin);
+        Self::init_state(&env, &admin);
+        Ok(())
+    }
+
+    fn init_state(env: &Env, admin: &Address) {
+        env.storage().persistent().set(&DataKey::Admin, admin);
         env.storage().persistent().extend_ttl(
             &DataKey::Admin,
             ADMIN_BUMP_LEDGERS,
@@ -114,7 +142,6 @@ impl ProgressContract {
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &CODE_SCHEMA_VERSION);
-        Ok(())
     }
 
     /// Store the verification contract address allowed to call `advance_level`.
@@ -122,6 +149,9 @@ impl ProgressContract {
     /// Store the registration contract address so we can sync player levels (admin only).
     pub fn set_registration_contract(env: Env, addr: Address) -> Result<(), ProgressError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "registration", 0) {
+            return Err(ProgressError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::RegistrationContract,
@@ -135,6 +165,14 @@ impl ProgressContract {
     pub fn pause_contract(env: Env) -> Result<(), ProgressError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &true);
         events::contract_paused(&env, &admin);
         Ok(())
@@ -143,6 +181,14 @@ impl ProgressContract {
     pub fn unpause_contract(env: Env) -> Result<(), ProgressError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &false);
         events::contract_unpaused(&env, &admin);
         Ok(())
@@ -153,6 +199,9 @@ impl ProgressContract {
     pub fn set_verification_contract(env: Env, addr: Address) -> Result<(), ProgressError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "verification", 0) {
+            return Err(ProgressError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::VerificationContract,
@@ -168,6 +217,9 @@ impl ProgressContract {
     pub fn set_scout_access_contract(env: Env, addr: Address) -> Result<(), ProgressError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "scout_access", 0) {
+            return Err(ProgressError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::ScoutAccessContract,
@@ -269,6 +321,7 @@ impl ProgressContract {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
 
         // Require a wired registration contract to validate player existence.
@@ -334,6 +387,7 @@ impl ProgressContract {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
 
         // Only the configured VerificationContract (or the optional secondary
         // ScoutAccessContract for trial-offer Level-3 advances) may call this
@@ -360,6 +414,69 @@ impl ProgressContract {
         } else {
             return Err(ProgressError::NotInitialized);
         }
+
+        Self::advance_level_authorized(
+            env,
+            caller,
+            caller_is_secondary,
+            verification_contract,
+            player_id,
+            milestone_ref,
+        )
+    }
+
+    /// Trial-offer Level-3 advance with scout attribution (issue #1640).
+    ///
+    /// Only the whitelisted `ScoutAccessContract` may call this — its auth is
+    /// required independently of `scout`, so a scout invoking it directly is
+    /// rejected. `scout` is recorded as `ProgressEntry.updated_by` and emitted
+    /// as the `progress_updated` topic, so history attributes the EliteTier
+    /// step to the scout who made the offer rather than the contract.
+    pub fn advance_level_for_scout(
+        env: Env,
+        scout: Address,
+        player_id: u64,
+        milestone_ref: u32,
+    ) -> Result<ProgressLevel, ProgressError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env)?;
+        Self::require_initialized(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
+
+        let secondary: Address = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::ScoutAccessContract)
+            .ok_or(ProgressError::NotInitialized)?;
+        secondary.require_auth();
+
+        let verification_contract: Option<Address> = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::VerificationContract);
+
+        Self::advance_level_authorized(
+            env,
+            scout,
+            true,
+            verification_contract,
+            player_id,
+            milestone_ref,
+        )
+    }
+
+    /// Shared body of `advance_level` / `advance_level_for_scout`, run after
+    /// the whitelisted invoking contract has been authenticated. `updated_by`
+    /// is the attribution recorded in history and the `progress_updated` event.
+    fn advance_level_authorized(
+        env: Env,
+        updated_by: Address,
+        caller_is_secondary: bool,
+        verification_contract: Option<Address>,
+        player_id: u64,
+        milestone_ref: u32,
+    ) -> Result<ProgressLevel, ProgressError> {
+        let caller = updated_by;
 
         // #457: When called via the secondary (ScoutAccessContract) path,
         // validate that milestone_ref actually exists on-chain for this
@@ -480,6 +597,7 @@ impl ProgressContract {
     /// Admin-only. Returns `PlayerLevelRecordEvicted` if the entry has already
     /// been fully evicted (key absent) and is unrecoverable.
     pub fn restore_player_level_record(env: Env, player_id: u64) -> Result<(), ProgressError> {
+        Self::require_player_not_erased(&env, player_id)?;
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         let _level: ProgressLevel = env
             .storage()
@@ -702,17 +820,23 @@ impl ProgressContract {
     ///
     /// Returns up to `limit` entries where `updated_at >= since_timestamp`,
     /// starting from the **most recent** entries and working backwards.
+    /// **Ordering is newest-first**, unlike the other history getters, which
+    /// are oldest-first.
     ///
     /// ## Bounded Cost
     ///
-    /// Unlike the previous unbounded implementation, this function scans at most
-    /// `MAX_PAGES_SCAN` pages (10 pages = 80 entries with the current page size)
-    /// starting from the newest page. This bounds CPU and storage cost to a
-    /// fixed maximum regardless of total history length.
+    /// This function scans at most `MAX_PAGES_SCAN` pages (10 pages = 80
+    /// entries with the current page size) starting from the newest page, and
+    /// returns as soon as it meets the first entry older than
+    /// `since_timestamp` (history is chronological, so everything older also
+    /// fails the filter).
     ///
     /// `limit` is clamped to `1..=MAX_HISTORY_PAGE_LIMIT`. If more matching entries exist beyond the
     /// scanned pages, callers should use `get_history_page_with_cursor` with a
     /// snapshot taken at the desired timestamp for complete results.
+    /// `limit` is clamped to 1..=50. This getter does **not** tell callers
+    /// when results were cut off by `limit` or the page cap; use
+    /// `get_history_since_v2`, which reports `truncated`.
     ///
     /// Returns an empty Vec if the player has no history or no entries match.
     pub fn get_history_since(
@@ -779,8 +903,23 @@ impl ProgressContract {
                 }
             }
         }
+        Self::history_since(&env, player_id, since_timestamp, limit).0
+    }
 
-        result
+    /// Same as `get_history_since` (newest-first, same bounds), but also
+    /// reports whether matching entries may have been omitted.
+    ///
+    /// `truncated` is `true` when another matching entry exists beyond
+    /// `limit`, or when the 10-page scan cap was reached before an older
+    /// entry was found (more matching entries may exist further back).
+    pub fn get_history_since_v2(
+        env: Env,
+        player_id: u64,
+        since_timestamp: u64,
+        limit: u32,
+    ) -> HistorySince {
+        let (entries, truncated) = Self::history_since(&env, player_id, since_timestamp, limit);
+        HistorySince { entries, truncated }
     }
 
     /// Return the current Merkle commitment root over a player's full
@@ -984,6 +1123,7 @@ impl ProgressContract {
     pub fn close_migration_window(env: Env) -> Result<(), ProgressError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
+        Self::require_migration_active(&env)?;
         env.storage()
             .instance()
             .set(&DataKey::MigrationActive, &false);
@@ -1014,8 +1154,10 @@ impl ProgressContract {
     ///
     /// - `HistoryEntry(player_id, history_index)` — the individual entry
     /// - `HistoryCounter(player_id)` — per-player monotonic counter
-    /// - `HistoryVec(player_id)` — full Vec for O(1) reads
-    /// - `HistoryRoot(player_id)` — RFC 6962 Merkle commitment root
+    /// - `HistoryPage(player_id, page)` — bounded history shard (#1618; the
+    ///   unbounded `HistoryVec` is no longer written)
+    /// - `HistoryRoot(player_id)` / `HistoryFrontier(player_id)` — RFC 6962
+    ///   commitment root, updated incrementally in O(log n) hashes
     ///
     /// ## Idempotency
     ///
@@ -1033,8 +1175,8 @@ impl ProgressContract {
     /// ## Merkle verification
     ///
     /// When `expected_root` is `Some`, after writing the entry this function
-    /// recomputes the full Merkle root over all entries in `HistoryVec` using
-    /// the same `mth_range` / `leaf_hash` logic as the live contract.  If the
+    /// compares the incrementally maintained Merkle root (same leaf/node hashing
+    /// as the live contract) against it.  If the
     /// recomputed root ≠ `expected_root`, the function returns
     /// `MerkleRootMismatch`.  Soroban's transaction atomicity guarantees that
     /// **all writes are rolled back** on error, so no partial state persists.
@@ -1057,6 +1199,7 @@ impl ProgressContract {
         require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
 
         // history_index is 1-based; 0 is never a valid index.
         if history_index == 0 {
@@ -1101,6 +1244,33 @@ impl ProgressContract {
             return Err(ProgressError::InvalidHistoryIndex);
         }
 
+        // ── Entry validation (#1617) ──────────────────────────────────────────
+        // The Merkle leaf binds `entry.player_id`, so a mis-keyed entry could
+        // never be proven. Levels must chain (`old_level` == previous
+        // `new_level`, `Unverified` for the first entry). Reset entries
+        // (`milestone_ref == 0`) may jump `new_level` arbitrarily, but their
+        // `old_level` must still match the chain. Timestamps and ledger
+        // sequences must be non-decreasing.
+        if entry.player_id != player_id {
+            return Err(ProgressError::SeedPlayerMismatch);
+        }
+        let (prev_level, prev_at, prev_ledger) = if current_counter == 0 {
+            (ProgressLevel::Unverified, 0u64, 0u32)
+        } else {
+            let prev: ProgressEntry = env
+                .storage()
+                .persistent()
+                .get(&DataKey::HistoryEntry(player_id, current_counter))
+                .ok_or(ProgressError::InvalidHistoryIndex)?;
+            (prev.new_level, prev.updated_at, prev.ledger_sequence)
+        };
+        if entry.old_level != prev_level {
+            return Err(ProgressError::SeedLevelDiscontinuity);
+        }
+        if entry.updated_at < prev_at || entry.ledger_sequence < prev_ledger {
+            return Err(ProgressError::SeedTimestampRegression);
+        }
+
         // ── Write HistoryEntry ────────────────────────────────────────────────
         env.storage().persistent().set(&entry_key, &entry);
         env.storage()
@@ -1113,27 +1283,29 @@ impl ProgressContract {
             .persistent()
             .extend_ttl(&counter_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
-        // ── Append to HistoryVec ──────────────────────────────────────────────
-        let vec_key = DataKey::HistoryVec(player_id);
-        let mut history: Vec<ProgressEntry> = env
+        // ── Append to the paged history (#1618) ───────────────────────────────
+        // Same bounded `HistoryPage` layout as `record_progress_entry`; the
+        // unbounded `HistoryVec` is no longer written (readers fall back to it
+        // only for players that predate paging).
+        let page_key = DataKey::HistoryPage(player_id, Self::history_page_index(history_index));
+        let mut page: Vec<ProgressEntry> = env
             .storage()
             .persistent()
-            .get(&vec_key)
+            .get(&page_key)
             .unwrap_or_else(|| Vec::new(&env));
-        history.push_back(entry);
-        env.storage().persistent().set(&vec_key, &history);
+        page.push_back(entry.clone());
+        env.storage().persistent().set(&page_key, &page);
         env.storage()
             .persistent()
-            .extend_ttl(&vec_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+            .extend_ttl(&page_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
-        // ── Recompute and persist Merkle root ─────────────────────────────────
-        // Replay the incremental frontier over the whole seeded history. The
-        // replay path reconstructs arbitrary history during a migration, so it
-        // legitimately sees every leaf; it still records the resulting
-        // `HistoryFrontier` so later appends against the migrated player stay
-        // incremental rather than paying this cost again.
+        // ── Update Merkle root incrementally ──────────────────────────────────
+        // O(log n) hashes: fold the new leaf onto the stored frontier. The
+        // full-history rebuild only runs when no frontier exists yet.
         let root_key = DataKey::HistoryRoot(player_id);
-        let frontier = Self::build_frontier(&env, &history, history.len());
+        let mut frontier = Self::load_or_build_frontier(&env, player_id, current_counter);
+        let leaf = Self::leaf_hash(&env, &entry);
+        Self::frontier_append(&env, &mut frontier, leaf);
         let root = Self::frontier_root(&env, &frontier);
         env.storage().persistent().set(&root_key, &root);
         env.storage()
@@ -1160,6 +1332,165 @@ impl ProgressContract {
         }
 
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // GDPR right-to-erasure (issue #1373)
+    // -------------------------------------------------------------------------
+
+    /// Paged erasure of a player's progress state (admin only).
+    ///
+    /// Removes `PlayerLevel`, `HistoryRoot`, `HistoryVec`, and up to
+    /// `PAGE_SIZE` `HistoryEntry` / `HistoryPage` records per call. Start with
+    /// `cursor=0` and pass the returned cursor to the next call; any other
+    /// cursor is rejected with `InvalidPurgeCursor`. On the final page it also
+    /// removes `HistoryCounter`, `HistoryFrontier` and `MigrationCursor`.
+    /// When `more` is `false` in the returned tuple all data has been removed.
+    /// `HistoryFrontier` is only present for players whose history was written
+    /// after #1368, so its absence is tolerated.
+    ///
+    /// # Safety invariants
+    /// - Ledger history (the transaction record itself) is immutable and cannot
+    ///   be erased from the public blockchain. This function only removes
+    ///   **current-state ledger entries**. Document this limitation to players
+    ///   before offering erasure (see `docs/PLAYER_ERASURE.md`).
+    /// - Player IDs are never reused after erasure to prevent ContactRecord
+    ///   collisions (see issue #234).
+    pub fn purge_player_data(
+        env: Env,
+        player_id: u64,
+        cursor: u32,
+    ) -> Result<(u32, bool), ProgressError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_initialized(&env)?;
+        Self::bump_instance_ttl(&env);
+
+        // #1807: refuse unless registration says erasure is pending (fails closed).
+        let reg: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::RegistrationContract)
+            .ok_or(ProgressError::ErasureNotAuthorized)?;
+        match registration_contract::Client::new(&env, &reg).try_is_erasure_authorized(&player_id) {
+            Ok(Ok(true)) => {}
+            _ => return Err(ProgressError::ErasureNotAuthorized),
+        }
+
+        let mut removed: u32 = 0;
+
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HistoryCounter(player_id))
+            .unwrap_or(0u32);
+        let expected_cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+        if cursor != expected_cursor || cursor > total {
+            return Err(ProgressError::InvalidPurgeCursor);
+        }
+
+        // Remove history entries starting at cursor+1 (entries are 1-indexed).
+        let next_cursor = cursor.saturating_add(PURGE_PAGE_SIZE).min(total);
+        for offset in 0..(next_cursor - cursor) {
+            let idx = cursor + offset + 1;
+            let key = DataKey::HistoryEntry(player_id, idx);
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().remove(&key);
+                removed += 1;
+            }
+            // Also remove paged history entries.
+            let page = (idx - 1) / HISTORY_PAGE_SIZE;
+            let page_key = DataKey::HistoryPage(player_id, page);
+            if env.storage().persistent().has(&page_key) {
+                env.storage().persistent().remove(&page_key);
+                removed += 1;
+            }
+        }
+
+        let more = next_cursor < total;
+
+        if more {
+            let key = DataKey::PurgeCursor(player_id);
+            env.storage().persistent().set(&key, &next_cursor);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        } else {
+            for key in [
+                DataKey::PlayerLevel(player_id),
+                DataKey::HistoryRoot(player_id),
+                DataKey::HistoryVec(player_id),
+                DataKey::HistoryCounter(player_id),
+            ] {
+                if env.storage().persistent().has(&key) {
+                    env.storage().persistent().remove(&key);
+                    removed += 1;
+                }
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PurgeCursor(player_id));
+        }
+
+        // On the final page, also drop the per-player commitment state: the
+        // Merkle frontier accumulator (#1368) and the migration cursor. The
+        // frontier only exists for players whose history postdates #1368, so
+        // its absence is expected and skipped silently.
+        if !more {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::HistoryFrontier(player_id))
+            {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::HistoryFrontier(player_id));
+                removed += 1;
+            }
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::MigrationCursor(player_id))
+            {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MigrationCursor(player_id));
+                removed += 1;
+            }
+        }
+
+        // On the final page, also drop the per-player commitment state: the
+        // Merkle frontier accumulator (#1368) and the migration cursor. The
+        // frontier only exists for players whose history postdates #1368, so
+        // its absence is expected and skipped silently.
+        if !more {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::HistoryFrontier(player_id))
+            {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::HistoryFrontier(player_id));
+                removed += 1;
+            }
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::MigrationCursor(player_id))
+            {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MigrationCursor(player_id));
+                removed += 1;
+            }
+        }
+
+        events::player_data_purged(&env, &admin, player_id, removed, more);
+        Ok((next_cursor, more))
     }
 
     pub fn health(env: Env) -> ContractHealth {
@@ -1255,6 +1586,11 @@ impl ProgressContract {
     /// Returns the deployed crate version (from Cargo.toml at build time).
     pub fn version(env: Env) -> String {
         String::from_str(&env, CONTRACT_VERSION)
+    }
+
+    /// Stable contract identifier used by the on-chain wiring handshake (#1610).
+    pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+        soroban_sdk::Symbol::new(&env, "progress")
     }
 
     /// Returns a snapshot of all cross-contract peer address pointers held by
@@ -1817,11 +2153,26 @@ impl ProgressContract {
         // logical history is reconstructed by concatenating the pages in order.
         let page_index = Self::history_page_index(next_index);
         let page_key = DataKey::HistoryPage(player_id, page_index);
+        // #1609: a player whose earlier entries predate paging has no page
+        // yet; seed it from the always-written `HistoryEntry` keys so the new
+        // page is not a partial page that readers would trust over them.
         let mut page: Vec<ProgressEntry> = env
             .storage()
             .persistent()
             .get(&page_key)
-            .unwrap_or_else(|| Vec::new(env));
+            .unwrap_or_else(|| {
+                let mut seeded: Vec<ProgressEntry> = Vec::new(env);
+                for idx in (page_index * HISTORY_PAGE_SIZE + 1)..next_index {
+                    if let Some(e) = env
+                        .storage()
+                        .persistent()
+                        .get(&DataKey::HistoryEntry(player_id, idx))
+                    {
+                        seeded.push_back(e);
+                    }
+                }
+                seeded
+            });
         page.push_back(entry.clone());
         env.storage().persistent().set(&page_key, &page);
         env.storage()
@@ -1911,17 +2262,198 @@ impl ProgressContract {
         }
         Ok(())
     }
+
+    /// Require that the player has not been erased via `registration.deregister_player`.
+    /// This is the push-model erasure guard — registration pushes a tombstone to each
+    /// contract rather than each contract pulling from registration on every write.
+    fn require_player_not_erased(env: &Env, player_id: u64) -> Result<(), ProgressError> {
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::Erased(player_id))
+            .unwrap_or(false)
+        {
+            return Err(ProgressError::PlayerErased);
+        }
+        Ok(())
+    }
+
+    /// Mark a player as erased. Called by `registration.deregister_player` after
+    /// purging the player's data from all contracts. Once set, all player-scoped
+    /// writes are permanently blocked for this player_id.
+    ///
+    /// Only the registration contract may call this function (enforced via auth).
+    pub fn mark_player_erased(env: Env, player_id: u64) -> Result<(), ProgressError> {
+        // Verify the caller is the registration contract
+        let registration_addr = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::RegistrationContract);
+        let registration_addr =
+            registration_addr.ok_or(ProgressError::RegistrationNotConfigured)?;
+
+        registration_addr.require_auth();
+
+        // Write the tombstone flag with long TTL (same as core identity data)
+        env.storage()
+            .persistent()
+            .set(&DataKey::Erased(player_id), &true);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Erased(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+
+        Ok(())
+    }
 }
 
 // =============================================================================
 // Tests
 // =============================================================================
+impl ProgressContract {
+    /// Shared scan for `get_history_since` / `get_history_since_v2`.
+    /// Returns `(entries newest-first, truncated)`.
+    fn history_since(
+        env: &Env,
+        player_id: u64,
+        since_timestamp: u64,
+        limit: u32,
+    ) -> (Vec<ProgressEntry>, bool) {
+        const MAX_PAGE: u32 = 50;
+        const MAX_PAGES_SCAN: u32 = 10; // bounds cost to ~80 entries max
+
+        let mut result: Vec<ProgressEntry> = Vec::new(env);
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HistoryCounter(player_id))
+            .unwrap_or(0u32);
+
+        if count == 0 {
+            return (result, false);
+        }
+
+        let effective_limit = limit.clamp(1, MAX_PAGE);
+        let total_pages = count.div_ceil(HISTORY_PAGE_SIZE);
+        let pages_to_scan = total_pages.min(MAX_PAGES_SCAN);
+
+        // Scan from newest page backwards, at most `pages_to_scan` pages.
+        for page_index in (0..total_pages).rev().take(pages_to_scan as usize) {
+            let page_key = DataKey::HistoryPage(player_id, page_index);
+            let page: Vec<ProgressEntry> = match env.storage().persistent().get(&page_key) {
+                Some(p) => p,
+                None => {
+                    // Reconstruct from individual entries if page missing
+                    let start = page_index * HISTORY_PAGE_SIZE + 1;
+                    let end = (start + HISTORY_PAGE_SIZE - 1).min(count);
+                    let mut reconstructed: Vec<ProgressEntry> = Vec::new(env);
+                    for idx in start..=end {
+                        if let Some(entry) = env
+                            .storage()
+                            .persistent()
+                            .get(&DataKey::HistoryEntry(player_id, idx))
+                        {
+                            reconstructed.push_back(entry);
+                        }
+                    }
+                    reconstructed
+                }
+            };
+
+            // Page entries are in chronological order (oldest first); iterate
+            // in reverse. History is chronological across pages too, so the
+            // first older entry ends the whole scan.
+            for i in (0..page.len()).rev() {
+                if let Some(entry) = page.get(i) {
+                    if entry.updated_at < since_timestamp {
+                        return (result, false);
+                    }
+                    if result.len() >= effective_limit {
+                        return (result, true);
+                    }
+                    result.push_back(entry);
+                }
+            }
+        }
+
+        // Every scanned entry matched; older pages beyond the cap are unread.
+        (result, pages_to_scan < total_pages)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    // #1692: the absence of PlayerLevel is distinct from the Unverified view.
+    #[test]
+    fn test_restore_player_level_record_missing_returns_evicted() {
+        let (env, client, _) = setup_for_storage_tests();
+        assert_eq!(client.get_level(&999u64), ProgressLevel::Unverified);
+        assert_eq!(
+            client.try_restore_player_level_record(&999u64),
+            Err(Ok(ProgressError::PlayerLevelRecordEvicted))
+        );
+        // Reading an Unverified default must not create the persistent key.
+        assert_eq!(client.get_level(&999u64), ProgressLevel::Unverified);
+        let absent = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .has(&DataKey::PlayerLevel(999u64))
+        });
+        assert!(!absent);
+    }
+
+    #[test]
+    fn test_restore_player_level_record_success_emits_event_and_extends_ttl() {
+        use soroban_sdk::testutils::{storage::Persistent as _, Ledger};
+        let (env, client, _) = setup_for_storage_tests();
+        env.ledger().with_mut(|l| {
+            l.sequence_number = 100;
+            l.max_entry_ttl = PERSISTENT_TTL_MAX + 1;
+        });
+        let player = 42u64;
+        client.reset_player_level(&player, &ProgressLevel::VerifiedIdentity);
+        env.ledger().with_mut(|l| l.sequence_number = 4_100);
+        let key = DataKey::PlayerLevel(player);
+        let before = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&key));
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().persistent().get(&DataKey::Admin).unwrap()
+        });
+        client.restore_player_level_record(&player);
+        assert_eq!(
+            env.events().all(),
+            soroban_sdk::vec![&env, {
+                let e = crate::events::PlayerLevelRecordRestored {
+                    admin,
+                    player_id: player,
+                };
+                (
+                    client.address.clone(),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
+                )
+            },]
+        );
+        let after = env.as_contract(&client.address, || env.storage().persistent().get_ttl(&key));
+        assert!(after > before);
+        env.ledger().with_mut(|l| l.sequence_number = 4_250);
+        assert_eq!(client.get_level(&player), ProgressLevel::VerifiedIdentity);
+    }
+
+    #[test]
+    fn test_restore_player_level_record_rejects_non_admin() {
+        let (env, client, _) = setup_for_storage_tests();
+        let player = 10u64;
+        client.reset_player_level(&player, &ProgressLevel::VerifiedIdentity);
+        env.mock_auths(&[]);
+        assert!(client.try_restore_player_level_record(&player).is_err());
+    }
+
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
-        vec, Env, IntoVal, Symbol,
+        vec, Env,
     };
 
     /// Registration stand-in that accepts every level sync. Since #1409,
@@ -1933,6 +2465,15 @@ mod tests {
 
     #[soroban_sdk::contractimpl]
     impl RegistrationStub {
+        /// Wiring handshake (#1610): report the kind of contract this stub stands in for.
+        pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+            soroban_sdk::Symbol::new(&env, "registration")
+        }
+
+        pub fn version(env: Env) -> soroban_sdk::String {
+            soroban_sdk::String::from_str(&env, "2.0.0")
+        }
+
         pub fn set_player_level(_env: Env, _player_id: u64, _level: ProgressLevel) {}
     }
 
@@ -1941,13 +2482,96 @@ mod tests {
         client.set_registration_contract(&reg_id);
     }
 
+    /// Writes `n` chronological history entries (updated_at = 100 + i) directly
+    /// into storage as 8-entry pages.
+    fn seed_history(env: &Env, id: &Address, player_id: u64, n: u32) {
+        let by = Address::generate(env);
+        env.as_contract(id, || {
+            let mut page: Vec<ProgressEntry> = Vec::new(env);
+            let mut page_index = 0u32;
+            for i in 0..n {
+                page.push_back(ProgressEntry {
+                    player_id,
+                    old_level: ProgressLevel::Unverified,
+                    new_level: ProgressLevel::Unverified,
+                    updated_by: by.clone(),
+                    updated_at: 100 + i as u64,
+                    milestone_ref: 0,
+                    ledger_sequence: 0,
+                });
+                if page.len() == HISTORY_PAGE_SIZE || i + 1 == n {
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::HistoryPage(player_id, page_index), &page);
+                    page = Vec::new(env);
+                    page_index += 1;
+                }
+            }
+            env.storage()
+                .persistent()
+                .set(&DataKey::HistoryCounter(player_id), &n);
+        });
+    }
+
+    #[test]
+    fn test_get_history_since_far_future_reads_one_page() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(ProgressContract, (Address::generate(&env),));
+        let client = ProgressContractClient::new(&env, &id);
+        seed_history(&env, &id, 1, 80);
+        // Remove every page but the newest: an early return must not touch them.
+        env.as_contract(&id, || {
+            for p in 0..9u32 {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::HistoryPage(1, p));
+            }
+        });
+        let r = client.get_history_since_v2(&1, &u64::MAX, &50);
+        assert_eq!(r.entries.len(), 0);
+        assert!(!r.truncated);
+    }
+
+    #[test]
+    fn test_get_history_since_newest_first_and_stops_at_older() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(ProgressContract, (Address::generate(&env),));
+        let client = ProgressContractClient::new(&env, &id);
+        seed_history(&env, &id, 1, 20);
+        // updated_at 100..=119; since 117 -> 119,118,117.
+        let r = client.get_history_since_v2(&1, &117, &50);
+        assert_eq!(r.entries.len(), 3);
+        assert_eq!(r.entries.get(0).unwrap().updated_at, 119);
+        assert_eq!(r.entries.get(2).unwrap().updated_at, 117);
+        assert!(!r.truncated);
+        assert_eq!(client.get_history_since(&1, &117, &50).len(), 3);
+    }
+
+    #[test]
+    fn test_get_history_since_reports_truncation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let id = env.register(ProgressContract, (Address::generate(&env),));
+        let client = ProgressContractClient::new(&env, &id);
+        seed_history(&env, &id, 1, 100);
+        // 100 matching entries; limit caps at 50.
+        let r = client.get_history_since_v2(&1, &0, &50);
+        assert_eq!(r.entries.len(), 50);
+        assert!(r.truncated);
+        // Exactly `limit` matching entries is not truncated.
+        let r = client.get_history_since_v2(&1, &150, &50);
+        assert_eq!(r.entries.len(), 50);
+        assert!(!r.truncated);
+    }
+
     #[test]
     fn test_get_level_unverified_for_new_player() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
+        let id = env.register(ProgressContract, (Address::generate(&env),));
         let client = ProgressContractClient::new(&env, &id);
-        client.initialize(&Address::generate(&env));
 
         // A player that has never had advance_level called should be Unverified
         let player_id = 42u64;
@@ -1958,9 +2582,8 @@ mod tests {
     fn test_get_history_entry_out_of_range_returns_history_entry_not_found() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
+        let id = env.register(ProgressContract, (Address::generate(&env),));
         let client = ProgressContractClient::new(&env, &id);
-        client.initialize(&Address::generate(&env));
 
         let player_id = 99u64;
         // No advances made — index 1 does not exist
@@ -1972,9 +2595,8 @@ mod tests {
     fn test_advance_level_blocked_when_paused() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
+        let id = env.register(ProgressContract, (Address::generate(&env),));
         let client = ProgressContractClient::new(&env, &id);
-        client.initialize(&Address::generate(&env));
 
         // Pause the contract
         client.pause_contract();
@@ -1991,13 +2613,12 @@ mod tests {
     fn test_get_verification_contract_before_and_after_configuration() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
+        let id = env.register(ProgressContract, (Address::generate(&env),));
         let client = ProgressContractClient::new(&env, &id);
 
         assert_eq!(client.get_verification_contract(), None);
 
-        client.initialize(&Address::generate(&env));
-        let peer = Address::generate(&env);
+        let peer = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
         client.set_verification_contract(&peer);
         assert_eq!(client.get_verification_contract(), Some(peer));
     }
@@ -2006,13 +2627,12 @@ mod tests {
     fn test_get_registration_contract_before_and_after_configuration() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
+        let id = env.register(ProgressContract, (Address::generate(&env),));
         let client = ProgressContractClient::new(&env, &id);
 
         assert_eq!(client.get_registration_contract(), None);
 
-        client.initialize(&Address::generate(&env));
-        let peer = Address::generate(&env);
+        let peer = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
         client.set_registration_contract(&peer);
         assert_eq!(client.get_registration_contract(), Some(peer));
     }
@@ -2021,13 +2641,12 @@ mod tests {
     fn test_get_scout_access_contract_before_and_after_configuration() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
+        let id = env.register(ProgressContract, (Address::generate(&env),));
         let client = ProgressContractClient::new(&env, &id);
 
         assert_eq!(client.get_scout_access_contract(), None);
 
-        client.initialize(&Address::generate(&env));
-        let peer = Address::generate(&env);
+        let peer = scoutchain_shared_types::testutils::peer_stub(&env, "scout_access");
         client.set_scout_access_contract(&peer);
         assert_eq!(client.get_scout_access_contract(), Some(peer));
     }
@@ -2050,10 +2669,9 @@ mod tests {
     fn setup() -> (Env, ProgressContractClient<'static>, Address) {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
 
         // Wire a real verification contract so advance_level's on-chain
         // milestone_ref validation (#457) has something to query. Pre-approve
@@ -2061,10 +2679,15 @@ mod tests {
         // caps each validator at 5) for every player_id used across this test
         // suite so existing level-progression tests (unrelated to milestone
         // validation itself) keep passing.
-        let ver_id = env.register(scoutchain_verification::VerificationContract, ());
-        let ver_client = scoutchain_verification::VerificationContractClient::new(&env, &ver_id);
         let ver_admin = Address::generate(&env);
-        ver_client.initialize(&ver_admin);
+        let ver_id = env.register(
+            scoutchain_verification::VerificationContract,
+            (ver_admin.clone(),),
+        );
+        let ver_client = scoutchain_verification::VerificationContractClient::new(&env, &ver_id);
+        ver_client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         let mut cid_seed: u32 = 0;
         for player_id in [1u64, 2, 5, 7, 10, 20, 42, 55] {
             for _ in 0..2u32 {
@@ -2109,10 +2732,9 @@ mod tests {
     fn setup_for_storage_tests() -> (Env, ProgressContractClient<'static>, Address) {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
         wire_registration_stub(&env, &client);
         (env, client, id)
     }
@@ -2241,28 +2863,12 @@ mod tests {
     }
 
     #[test]
-    fn test_advance_level_not_initialized() {
-        let env = Env::default();
-        env.mock_all_auths();
-        // Register the contract but deliberately skip initialize()
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
-
-        let caller = Address::generate(&env);
-        let result = client.try_advance_level(&caller, &99u64, &1u32);
-
-        // Contract is not initialized, so NotInitialized is returned.
-        assert_eq!(result, Err(Ok(ProgressError::NotInitialized)));
-    }
-
-    #[test]
     fn test_advance_level_without_verification_contract() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
         // Deliberately skip set_verification_contract
 
         let caller = Address::generate(&env);
@@ -2414,23 +3020,19 @@ mod tests {
         let contract_id = client.address.clone();
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ProgressUpdated {
+                    updated_by: validator.clone(),
+                    player_id,
+                    old_level: ProgressLevel::Unverified,
+                    new_level: ProgressLevel::VerifiedIdentity,
+                };
                 (
                     contract_id,
-                    soroban_sdk::vec![
-                        &env,
-                        Symbol::new(&env, crate::events::PROGRESS_UPDATED).into_val(&env),
-                        validator.into_val(&env),
-                    ],
-                    (
-                        player_id,
-                        ProgressLevel::Unverified,
-                        ProgressLevel::VerifiedIdentity
-                    )
-                        .into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -2451,28 +3053,26 @@ mod tests {
     fn test_admin_transfer_propose_replace_and_accept() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &contract_id);
         let old_admin = Address::generate(&env);
         let stale_admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&old_admin);
+        let contract_id = env.register(ProgressContract, (old_admin.clone(),));
+        let client = ProgressContractClient::new(&env, &contract_id);
 
         client.propose_admin(&stale_admin);
         assert_eq!(
             env.events().all(),
-            vec![
-                &env,
+            vec![&env, {
+                let e = crate::events::AdminTransferProposed {
+                    old_admin: old_admin.clone(),
+                    new_admin: stale_admin.clone(),
+                };
                 (
                     contract_id.clone(),
-                    vec![
-                        &env,
-                        Symbol::new(&env, events::ADMIN_TRANSFER_PROPOSED).into_val(&env),
-                        old_admin.clone().into_val(&env),
-                    ],
-                    stale_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
 
         // The old admin remains fully functional while acceptance is pending.
@@ -2507,18 +3107,17 @@ mod tests {
         client.accept_admin();
         assert_eq!(
             env.events().all(),
-            vec![
-                &env,
+            vec![&env, {
+                let e = crate::events::AdminTransferred {
+                    old_admin: old_admin.clone(),
+                    new_admin: new_admin.clone(),
+                };
                 (
                     contract_id.clone(),
-                    vec![
-                        &env,
-                        Symbol::new(&env, events::ADMIN_TRANSFERRED).into_val(&env),
-                        old_admin.clone().into_val(&env),
-                    ],
-                    new_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
         env.as_contract(&contract_id, || {
             assert_eq!(
@@ -2535,11 +3134,10 @@ mod tests {
     fn test_transfer_admin_alias_creates_proposal() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &contract_id);
         let old_admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&old_admin);
+        let contract_id = env.register(ProgressContract, (old_admin.clone(),));
+        let client = ProgressContractClient::new(&env, &contract_id);
         client.transfer_admin(&new_admin);
 
         env.as_contract(&contract_id, || {
@@ -2574,11 +3172,10 @@ mod tests {
     fn test_transfer_admin_called_by_non_admin_is_rejected() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&admin);
+        let contract_id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &contract_id);
 
         // No authorizations are mocked for this call, so the stored admin's
         // `require_auth()` inside `require_admin` cannot be satisfied.
@@ -2603,12 +3200,11 @@ mod tests {
     fn test_third_party_cannot_accept_admin() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &contract_id);
         let old_admin = Address::generate(&env);
         let pending_admin = Address::generate(&env);
         let third_party = Address::generate(&env);
-        client.initialize(&old_admin);
+        let contract_id = env.register(ProgressContract, (old_admin.clone(),));
+        let client = ProgressContractClient::new(&env, &contract_id);
         client.propose_admin(&pending_admin);
 
         env.mock_auths(&[MockAuth {
@@ -2657,18 +3253,21 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
-
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
 
         // Wire a real verification contract with one approved milestone so
         // advance_level's on-chain milestone_ref validation (#457) succeeds.
-        let ver_id = env.register(scoutchain_verification::VerificationContract, ());
-        let ver_client = scoutchain_verification::VerificationContractClient::new(&env, &ver_id);
         let ver_admin = Address::generate(&env);
-        ver_client.initialize(&ver_admin);
+        let ver_id = env.register(
+            scoutchain_verification::VerificationContract,
+            (ver_admin.clone(),),
+        );
+        let ver_client = scoutchain_verification::VerificationContractClient::new(&env, &ver_id);
+        ver_client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         let milestone_validator = Address::generate(&env);
         ver_client.register_validator(
             &milestone_validator,
@@ -2719,11 +3318,10 @@ mod tests {
         // test_advance_level_sequence via setup().
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register_contract(None, ProgressContract);
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
-        let verification = Address::generate(&env);
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
+        let verification = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
         client.set_verification_contract(&verification);
         wire_registration_stub(&env, &client);
 
@@ -2754,19 +3352,19 @@ mod tests {
         // (Symbol, admin); data is (player_id, old_level, target_level).
         assert_eq!(
             env.events().all(),
-            vec![
-                &env,
+            vec![&env, {
+                let e = crate::events::PlayerLevelReset {
+                    admin,
+                    player_id,
+                    old_level: ProgressLevel::PerformanceMilestones,
+                    target_level: ProgressLevel::Unverified,
+                };
                 (
                     client.address.clone(),
-                    (Symbol::new(&env, crate::events::PLAYER_LEVEL_RESET), admin,).into_val(&env),
-                    (
-                        player_id,
-                        ProgressLevel::PerformanceMilestones,
-                        ProgressLevel::Unverified,
-                    )
-                        .into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
 
         assert_eq!(client.get_level(&player_id), ProgressLevel::Unverified);
@@ -2935,18 +3533,19 @@ mod tests {
         env.mock_all_auths();
 
         // Deploy verification contract and register a validator + milestone.
-        let ver_id = env.register(VerificationContract, ());
-        let ver_client = VerificationContractClient::new(&env, &ver_id);
         let ver_admin = Address::generate(&env);
-        ver_client.initialize(&ver_admin);
+        let ver_id = env.register(VerificationContract, (ver_admin.clone(),));
+        let ver_client = VerificationContractClient::new(&env, &ver_id);
+        ver_client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
 
         // Deploy progress contract and wire the verification + scout_access addresses.
-        let prog_id = env.register(ProgressContract, ());
-        let prog_client = ProgressContractClient::new(&env, &prog_id);
         let prog_admin = Address::generate(&env);
-        prog_client.initialize(&prog_admin);
+        let prog_id = env.register(ProgressContract, (prog_admin.clone(),));
+        let prog_client = ProgressContractClient::new(&env, &prog_id);
         prog_client.set_verification_contract(&ver_id);
-        let scout_access = Address::generate(&env);
+        let scout_access = scoutchain_shared_types::testutils::peer_stub(&env, "scout_access");
         prog_client.set_scout_access_contract(&scout_access);
         wire_registration_stub(&env, &prog_client);
 
@@ -2985,11 +3584,10 @@ mod tests {
         // accepted (backward-compatible behaviour).
         let env = Env::default();
         env.mock_all_auths();
-        let prog_id = env.register(ProgressContract, ());
-        let prog_client = ProgressContractClient::new(&env, &prog_id);
         let admin = Address::generate(&env);
-        prog_client.initialize(&admin);
-        let verification = Address::generate(&env);
+        let prog_id = env.register(ProgressContract, (admin.clone(),));
+        let prog_client = ProgressContractClient::new(&env, &prog_id);
+        let verification = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
         prog_client.set_verification_contract(&verification);
         // Note: no real verification contract deployed — but the milestone
         // validation is skipped when the stored address has no milestone data
@@ -2998,10 +3596,9 @@ mod tests {
         // set_verification_contract.
         let env2 = Env::default();
         env2.mock_all_auths();
-        let prog_id2 = env2.register(ProgressContract, ());
-        let prog_client2 = ProgressContractClient::new(&env2, &prog_id2);
         let admin2 = Address::generate(&env2);
-        prog_client2.initialize(&admin2);
+        let prog_id2 = env2.register(ProgressContract, (admin2.clone(),));
+        let prog_client2 = ProgressContractClient::new(&env2, &prog_id2);
         // No set_verification_contract call here — should error NotInitialized
         // (no VerificationContract key means advance_level rejects).
         let caller = Address::generate(&env2);
@@ -3033,25 +3630,26 @@ mod tests {
     fn test_pause_contract_emits_contract_paused_event() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
-        let verification = Address::generate(&env);
+        let contract_id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &contract_id);
+        let verification = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
         client.set_verification_contract(&verification);
 
         client.pause_contract();
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractPaused {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (Symbol::new(&env, "contract_paused"), admin.clone()).into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -3059,11 +3657,10 @@ mod tests {
     fn test_unpause_contract_emits_contract_unpaused_event() {
         let env = Env::default();
         env.mock_all_auths();
-        let contract_id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
-        let verification = Address::generate(&env);
+        let contract_id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &contract_id);
+        let verification = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
         client.set_verification_contract(&verification);
 
         client.pause_contract();
@@ -3075,14 +3672,16 @@ mod tests {
         // supports equality against a `Vec<(Address, Vec<Val>, Val)>`.
         assert_eq!(
             env.events().all(),
-            vec![
-                &env,
+            vec![&env, {
+                let e = crate::events::ContractUnpaused {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (Symbol::new(&env, "contract_unpaused"), admin.clone()).into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -3385,6 +3984,67 @@ mod tests {
         }));
     }
 
+    /// A complete purge must also erase the per-player commitment state:
+    /// `HistoryFrontier` (written on every append since #1368) and
+    /// `MigrationCursor`. Otherwise per-player commitment state would survive
+    /// erasure (issue #1826).
+    #[test]
+    fn purge_player_data_removes_frontier_and_migration_cursor() {
+        let (env, client, id) = setup_for_storage_tests();
+        let player = 77u64;
+        for _ in 0..5 {
+            append_reset(&client, player);
+        }
+
+        // Precondition: the frontier exists because history was appended.
+        assert!(env.as_contract(&id, || {
+            env.storage()
+                .persistent()
+                .has(&DataKey::HistoryFrontier(player))
+        }));
+
+        // Simulate a migration cursor for this player.
+        env.as_contract(&id, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::MigrationCursor(player), &player);
+        });
+
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
+        // Purge to completion.
+        let mut cursor = 0u32;
+        loop {
+            let (next, more) = client.purge_player_data(&player, &cursor);
+            cursor = next;
+            if !more {
+                break;
+            }
+        }
+
+        env.as_contract(&id, || {
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::HistoryFrontier(player)),
+                "HistoryFrontier must be removed by a complete purge"
+            );
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::MigrationCursor(player)),
+                "MigrationCursor must be removed by a complete purge"
+            );
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::HistoryCounter(player)),
+                "HistoryCounter must be removed by a complete purge"
+            );
+        });
+    }
+
     /// After a lazy rebuild, a second append must be incremental from the
     /// persisted frontier and still agree with the reference.
     #[test]
@@ -3451,10 +4111,9 @@ mod tests {
     fn test_get_wiring_state_initially_unconfigured() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
 
         let state = client.get_wiring_state();
         // All three links must be unconfigured (no address, epoch == 0).
@@ -3471,13 +4130,12 @@ mod tests {
     fn test_get_wiring_state_reflects_wiring_link_fields() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        let reg_addr = Address::generate(&env);
-        let ver_addr = Address::generate(&env);
-        let sa_addr = Address::generate(&env);
-        client.initialize(&admin);
+        let reg_addr = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
+        let ver_addr = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
+        let sa_addr = scoutchain_shared_types::testutils::peer_stub(&env, "scout_access");
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
 
         client.set_registration_contract(&reg_addr);
         client.set_verification_contract(&ver_addr);
@@ -3498,12 +4156,11 @@ mod tests {
     fn test_get_wiring_state_epoch_increments_on_rewire() {
         let env = Env::default();
         env.mock_all_auths();
-        let id = env.register(ProgressContract, ());
-        let client = ProgressContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        let reg_addr1 = Address::generate(&env);
-        let reg_addr2 = Address::generate(&env);
-        client.initialize(&admin);
+        let reg_addr1 = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
+        let reg_addr2 = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
+        let id = env.register(ProgressContract, (admin.clone(),));
+        let client = ProgressContractClient::new(&env, &id);
 
         client.set_registration_contract(&reg_addr1);
         assert_eq!(client.get_wiring_state().registration_contract.epoch, 1);
@@ -3556,6 +4213,93 @@ mod tests {
             result,
             Err(Ok(ProgressError::HistoryEntryNotFound)),
             "expected HistoryEntryNotFound for missing history index"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #1823 — purge_player_data guard semantics
+    // -----------------------------------------------------------------------
+
+    /// Erasure is a compliance operation, not user activity: it must remain
+    /// available while the contract is paused (an incident pause is exactly
+    /// when an operator may be told to stop processing personal data).
+    #[test]
+    fn test_purge_player_data_succeeds_while_paused() {
+        let (env, client, validator) = setup();
+        let player_id = 77u64;
+
+        client.advance_level(&validator, &player_id, &1u32);
+        assert_eq!(client.get_history_count(&player_id), 1);
+
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
+        client.pause_contract();
+
+        // Paused must not block erasure.
+        client.purge_player_data(&player_id, &0u32);
+
+        assert_eq!(client.get_level(&player_id), ProgressLevel::Unverified);
+        assert_eq!(client.get_history_count(&player_id), 0);
+
+        // The contract is still paused afterwards — purge does not unpause.
+        let err = client
+            .try_advance_level(&validator, &player_id, &1u32)
+            .expect_err("expected an error while paused");
+        assert_eq!(err.unwrap(), ProgressError::ContractPaused);
+        let _ = env;
+    }
+
+    /// Erasure still requires initialisation: a contract with no admin/state
+    /// must reject the call with a typed error rather than trap.
+    #[test]
+    fn test_purge_player_data_before_initialization_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let id = env.register(ProgressContract, (admin,));
+        let client = ProgressContractClient::new(&env, &id);
+
+        // Simulate a contract that never ran its constructor/initialize.
+        env.as_contract(&id, || {
+            env.storage().instance().remove(&DataKey::Initialized);
+            env.storage().persistent().remove(&DataKey::Admin);
+        });
+
+        let result = client.try_purge_player_data(&1u64, &0u32);
+        assert_eq!(
+            result,
+            Err(Ok(ProgressError::NotInitialized)),
+            "purge must require initialisation"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // #1825 — purge_player_data cursor arithmetic must not trap
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_purge_player_data_u32_max_cursor_returns_typed_error() {
+        let (env, client, validator) = setup();
+        let player_id = 88u64;
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
+
+        client.advance_level(&validator, &player_id, &1u32);
+
+        // A cursor at u32::MAX must be rejected with a typed error, not a
+        // host panic from overflow-checked arithmetic.
+        let result = client.try_purge_player_data(&player_id, &0u32);
+        assert!(result.is_ok(), "in-range purge must succeed");
+
+        // Re-seed history and drive the paged path with an out-of-range cursor.
+        client.advance_level(&validator, &player_id, &1u32);
+        let result = client.try_purge_player_data(&player_id, &u32::MAX);
+        assert_eq!(
+            result,
+            Err(Ok(ProgressError::InvalidPurgeCursor)),
+            "out-of-range cursor must return InvalidPurgeCursor"
         );
     }
 }

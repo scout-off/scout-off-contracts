@@ -12,9 +12,9 @@ use scoutchain_scout_access::{
     FeeConfig, ScoutAccessContract, ScoutAccessContractClient, ScoutAccessError, SubscriptionTier,
 };
 use soroban_sdk::{
-    testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Ledger},
     token::StellarAssetClient,
-    Address, Env, IntoVal, String,
+    Address, Env, String,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -64,9 +64,8 @@ fn setup() -> Harness {
     token_client.mint(&scout2, &1_000_000_000);
 
     // Deploy registration contract
-    let reg_id = env.register(RegistrationContract, ());
+    let reg_id = env.register(RegistrationContract, (admin.clone(),));
     let registration_client = RegistrationContractClient::new(&env, &reg_id);
-    registration_client.initialize(&admin);
 
     // Register scouts in registration contract
     let _scout1_id = registration_client.register_scout(&scout1, &String::from_str(&env, "US"));
@@ -74,9 +73,11 @@ fn setup() -> Harness {
     let _scout2_id = registration_client.register_scout(&scout2, &String::from_str(&env, "FR"));
 
     // Deploy scout_access contract
-    let sa_id = env.register(ScoutAccessContract, ());
+    let sa_id = env.register(
+        ScoutAccessContract,
+        (admin.clone(), xlm.clone(), default_fees()),
+    );
     let scout_access_client = ScoutAccessContractClient::new(&env, &sa_id);
-    scout_access_client.initialize(&admin, &xlm, &default_fees());
 
     // Wire registration contract into scout_access
     scout_access_client.set_registration_contract(&reg_id);
@@ -244,31 +245,17 @@ fn test_set_registration_contract_requires_admin() {
     let env = Env::default();
     env.ledger().with_mut(|l| l.timestamp = 1_000_000);
     let admin = Address::generate(&env);
-    let contract_id = env.register(ScoutAccessContract, ());
-    let client = ScoutAccessContractClient::new(&env, &contract_id);
     let xlm = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
 
-    // Mock ONLY the admin's initialize auth; set_registration_contract's
-    // require_admin check then fails for any unauthenticated caller.
-    env.mock_auths(&[MockAuth {
-        address: &admin,
-        invoke: &MockAuthInvoke {
-            contract: &contract_id,
-            fn_name: "initialize",
-            args: soroban_sdk::vec![
-                &env,
-                admin.to_val(),
-                xlm.to_val(),
-                default_fees().into_val(&env)
-            ],
-            sub_invokes: &[],
-        },
-    }]);
-    client.initialize(&admin, &xlm, &default_fees());
+    let contract_id = env.register(
+        ScoutAccessContract,
+        (admin.clone(), xlm.clone(), default_fees()),
+    );
+    let client = ScoutAccessContractClient::new(&env, &contract_id);
 
-    let random_contract = Address::generate(&env);
+    let random_contract = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
     let result = client.try_set_registration_contract(&random_contract);
     assert!(
         result.is_err(),
@@ -288,9 +275,11 @@ fn test_unwired_registration_fails_closed_for_paid_tiers() {
     token_client.mint(&scout3, &1_000_000_000);
 
     // Do NOT wire registration contract; create a new scout_access instance
-    let sa_id = h.env.register(ScoutAccessContract, ());
+    let sa_id = h.env.register(
+        ScoutAccessContract,
+        (h.admin.clone(), h.xlm.clone(), default_fees()),
+    );
     let sa_client = ScoutAccessContractClient::new(&h.env, &sa_id);
-    sa_client.initialize(&h.admin, &h.xlm, &default_fees());
 
     for tier in [SubscriptionTier::Pro, SubscriptionTier::Elite] {
         assert_eq!(
@@ -387,4 +376,136 @@ fn test_attacker_cannot_pay_for_elite_instead() {
         .scout_access_client
         .try_subscribe(&attacker, &SubscriptionTier::Elite);
     assert_eq!(result, Err(Ok(ScoutAccessError::ScoutNotVerified)));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests: revocation via unverify_scout (#1608)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_unverify_scout_records_audit_fields() {
+    let h = setup();
+    let id = h
+        .registration_client
+        .get_scout_by_wallet(&h.scout1)
+        .scout_id;
+    h.registration_client.verify_scout(&id);
+    h.registration_client
+        .unverify_scout(&id, &String::from_str(&h.env, "fraud"));
+
+    let rec = h.registration_client.get_scout_verification(&id);
+    assert!(!rec.verified);
+    assert!(rec.verified_at.is_some());
+    assert_eq!(rec.revoked_at, Some(1_000_000));
+    assert_eq!(rec.revoked_reason, Some(String::from_str(&h.env, "fraud")));
+    assert!(!h.registration_client.is_scout_verified(&h.scout1));
+
+    // Already unverified: second call is rejected.
+    assert!(h
+        .registration_client
+        .try_unverify_scout(&id, &String::from_str(&h.env, "again"))
+        .is_err());
+}
+
+#[test]
+fn test_renew_if_due_fails_after_unverify_for_pro() {
+    let h = setup();
+    let id = h
+        .registration_client
+        .get_scout_by_wallet(&h.scout1)
+        .scout_id;
+    h.registration_client.verify_scout(&id);
+    h.scout_access_client
+        .subscribe(&h.scout1, &SubscriptionTier::Pro);
+    h.scout_access_client.set_auto_renew(&h.scout1, &true);
+
+    h.registration_client
+        .unverify_scout(&id, &String::from_str(&h.env, "fraud"));
+    h.env
+        .ledger()
+        .with_mut(|l| l.timestamp = 1_000_000 + 31 * 24 * 60 * 60);
+
+    assert_eq!(
+        h.scout_access_client.try_renew_if_due(&h.scout1),
+        Err(Ok(ScoutAccessError::ScoutNotVerified))
+    );
+}
+
+#[test]
+fn test_basic_tier_renewal_unaffected_by_unverify() {
+    let h = setup();
+    let id = h
+        .registration_client
+        .get_scout_by_wallet(&h.scout1)
+        .scout_id;
+    h.scout_access_client
+        .subscribe(&h.scout1, &SubscriptionTier::Basic);
+    h.scout_access_client.set_auto_renew(&h.scout1, &true);
+    // Never verified; Basic renewal must still succeed.
+    let _ = id;
+    h.env
+        .ledger()
+        .with_mut(|l| l.timestamp = 1_000_000 + 31 * 24 * 60 * 60);
+    h.scout_access_client.renew_if_due(&h.scout1);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests: on-chain wiring handshake (#1610)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_wiring_rejects_non_scoutchain_and_wrong_kind_peers() {
+    let h = setup();
+
+    // Plain account address: not a contract.
+    let not_a_contract = Address::generate(&h.env);
+    assert_eq!(
+        h.scout_access_client
+            .try_set_registration_contract(&not_a_contract),
+        Err(Ok(ScoutAccessError::InvalidPeerContract))
+    );
+
+    // A real ScoutChain contract of the wrong kind (scout_access itself).
+    let wrong_kind = h.scout_access_client.address.clone();
+    assert_eq!(
+        h.scout_access_client
+            .try_set_registration_contract(&wrong_kind),
+        Err(Ok(ScoutAccessError::InvalidPeerContract))
+    );
+    assert_eq!(
+        h.scout_access_client.try_set_progress_contract(&wrong_kind),
+        Err(Ok(ScoutAccessError::InvalidPeerContract))
+    );
+
+    // The correct kind is accepted.
+    h.scout_access_client
+        .set_registration_contract(&h.registration_client.address);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests: deregistered scouts fail closed (issue #1641)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_deregistered_scout_is_rejected() {
+    use scoutchain_scout_access::ScoutAccessError;
+
+    let h = setup();
+    let scout_id = h
+        .registration_client
+        .get_scout_by_wallet(&h.scout1)
+        .scout_id;
+    h.registration_client.deregister_scout(&scout_id);
+
+    // A missing profile must not fall through to "allowed".
+    assert_eq!(
+        h.scout_access_client
+            .try_subscribe(&h.scout1, &SubscriptionTier::Basic),
+        Err(Ok(ScoutAccessError::ScoutNotRegistered))
+    );
+    // Other, still-registered scouts are unaffected.
+    assert!(h
+        .scout_access_client
+        .try_subscribe(&h.scout2, &SubscriptionTier::Basic)
+        .is_ok());
 }

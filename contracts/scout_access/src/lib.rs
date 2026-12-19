@@ -1,6 +1,6 @@
 #![cfg_attr(target_family = "wasm", no_std)]
 mod errors;
-mod events;
+pub mod events;
 mod types;
 
 use types::{FeeConfigProposal, ProContactPeriod, ScoutAccessWiringState};
@@ -8,7 +8,8 @@ use types::{FeeConfigProposal, ProContactPeriod, ScoutAccessWiringState};
 pub use errors::ScoutAccessError;
 pub use types::{
     ContactRecord, DataKey, EvidenceAccessGrant, FeeConfig, FeeConfigHistoryEntry,
-    ScoutContactsPage, Subscription, SubscriptionTier, TrialEscrow, TrialOffer,
+    ScoutContactsPage, Subscription, SubscriptionTier, TrialEscrow, TrialOffer, TrialOfferEntry,
+    TrialOfferPage,
 };
 
 use soroban_sdk::{contract, contractimpl, token, Address, Env, String, Vec};
@@ -40,9 +41,9 @@ mod progress_contract {
     #[contractclient(name = "Client")]
     #[allow(dead_code)]
     pub trait ProgressContractClient {
-        fn advance_level(
+        fn advance_level_for_scout(
             env: Env,
-            caller: Address,
+            scout: Address,
             player_id: u64,
             milestone_ref: u32,
         ) -> Result<ProgressLevel, ProgClientError>;
@@ -73,6 +74,8 @@ mod registration_contract {
         pub verified_at: Option<u64>,
         pub evidence_ref: Option<String>,
         pub method: Option<String>,
+        pub revoked_at: Option<u64>,
+        pub revoked_reason: Option<String>,
     }
 
     // Named uniquely (not `Error`) — see the note in `mod progress_contract`
@@ -93,6 +96,8 @@ mod registration_contract {
         fn get_scout_by_wallet(env: Env, wallet: Address) -> Result<ScoutProfile, RegClientError>;
         fn get_player_id_by_wallet(env: Env, wallet: Address) -> Result<u64, RegClientError>;
         fn is_scout_deactivated(env: Env, scout_id: u64) -> bool;
+        fn is_scout_verified(env: Env, wallet: Address) -> bool;
+        fn is_erasure_authorized(env: Env, player_id: u64) -> bool;
     }
 }
 
@@ -108,6 +113,10 @@ const PERSISTENT_TTL_MAX: u32 = 518_400;
 
 // Admin key bumped to match other contracts, ensuring consistent cross-contract behavior.
 const ADMIN_BUMP_LEDGERS: u32 = 518_400;
+/// Trial indices removed per `purge_player_data` call. Each index can write up
+/// to three entries (offer, escrow, scout back-reference), so 15 keeps a call
+/// under Soroban's 50 write-entry / 100 footprint-entry transaction limits.
+pub const PURGE_PAGE_SIZE: u32 = 15;
 
 // Trial offer TTL: ~30 days at 5 s/ledger. Trial offers are ephemeral and do not
 // carry the same lifetime significance as identity records, so they follow their own (longer than default but reasonable) schedule.
@@ -141,6 +150,17 @@ const MAX_CONTACT_FEE_STROOPS: i128 = 100_000_000_000; // 10,000 XLM
 const MAX_SUB_FEE_STROOPS: i128 = 1_000_000_000_000; // 100,000 XLM
 const MAX_SUB_DURATION_SECS: u64 = 365 * 24 * 3600; // 1 year
 const MAX_PRO_CONTACT_LIMIT: u32 = 10_000;
+
+// Trial-offer bounds (#1624).
+/// Maximum per-offer trial escrow; equal to `MAX_SUB_FEE_STROOPS`.
+const MAX_TRIAL_ESCROW_STROOPS: i128 = MAX_SUB_FEE_STROOPS;
+/// Minimum trial offer expiry (1 hour); shorter windows make nearly every
+/// confirmation fall into the late-refund branch.
+const MIN_TRIAL_EXPIRY_SECS: u64 = 3_600;
+/// Maximum trial offer expiry (30 days). Matches the `TRIAL_TTL_EXTEND_TO`
+/// horizon (518_400 ledgers at ~5s) so the escrow entry cannot archive
+/// before it expires.
+const MAX_TRIAL_EXPIRY_SECS: u64 = 30 * 24 * 3600;
 
 // Fee config proposal activation delay: 7 days (604,800 seconds) at average
 // 5s/ledger ≈ 120,960 ledgers. Scouts have one full week to react to a
@@ -181,10 +201,12 @@ pub struct ScoutAccessContract;
 #[contractimpl]
 impl ScoutAccessContract {
     #[inline(always)]
-    /// Check that the scout (identified by wallet) has not been deactivated
-    /// in the registration contract. This is a best-effort cross-contract call:
-    /// if the registration contract is not wired, the check is skipped (graceful
-    /// degradation, matching the Pro-tier verification pattern).
+    /// Check that the scout (identified by wallet) is registered and has not
+    /// been deactivated in the registration contract. If the registration
+    /// contract is not wired, the check is skipped (graceful degradation,
+    /// matching the Pro-tier verification pattern). Once wired, a missing
+    /// profile — never registered, or erased by `deregister_scout` — fails
+    /// closed with `ScoutNotRegistered` (issue #1641).
     fn require_scout_not_deactivated(env: &Env, scout: &Address) -> Result<(), ScoutAccessError> {
         if let Some(reg_contract_addr) = env
             .storage()
@@ -193,16 +215,39 @@ impl ScoutAccessContract {
         {
             let reg_client = registration_contract::Client::new(env, &reg_contract_addr);
             match reg_client.try_get_scout_by_wallet(scout) {
-                Ok(Ok(profile)) if reg_client.is_scout_deactivated(&profile.scout_id) => {
-                    return Err(ScoutAccessError::ScoutDeactivated);
+                Ok(Ok(profile)) => {
+                    if reg_client.is_scout_deactivated(&profile.scout_id) {
+                        return Err(ScoutAccessError::ScoutDeactivated);
+                    }
                 }
-                _ => {
-                    // Scout not found in registration contract — allow the
-                    // operation (graceful degradation).
-                }
+                _ => return Err(ScoutAccessError::ScoutNotRegistered),
             }
         }
         Ok(())
+    }
+
+    /// Pro and Elite actions require the scout to be *currently* verified in
+    /// the registration contract (verification can be revoked by
+    /// `unverify_scout`). Basic tier is unaffected. Fails closed: if the
+    /// registration contract is unwired or the call fails, access is denied.
+    fn require_verified_for_tier(
+        env: &Env,
+        scout: &Address,
+        tier: &SubscriptionTier,
+    ) -> Result<(), ScoutAccessError> {
+        if *tier == SubscriptionTier::Basic {
+            return Ok(());
+        }
+        let reg_contract_addr = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::RegistrationContract)
+            .ok_or(ScoutAccessError::RegistrationContractNotSet)?;
+        let reg_client = registration_contract::Client::new(env, &reg_contract_addr);
+        match reg_client.try_is_scout_verified(scout) {
+            Ok(Ok(true)) => Ok(()),
+            _ => Err(ScoutAccessError::ScoutNotVerified),
+        }
     }
 
     fn bump_instance_ttl(env: &Env) {
@@ -215,6 +260,32 @@ impl ScoutAccessContract {
     // Admin
     // -------------------------------------------------------------------------
 
+    // -------------------------------------------------------------------------
+    // Constructor (atomic deployment + initialization — issue #1369)
+    // -------------------------------------------------------------------------
+
+    /// Soroban constructor: called atomically during `stellar contract deploy`.
+    /// Takes the same arguments as the legacy `initialize` entrypoint so the
+    /// deploy scripts can supply them in a single transaction.
+    /// Eliminates the front-running window between deploy and initialize.
+    /// See `docs/DEPLOYMENT.md` and `docs/VERSIONING.md`.
+    pub fn __constructor(
+        env: Env,
+        admin: Address,
+        xlm_token: Address,
+        fee_config: FeeConfig,
+    ) -> Result<(), ScoutAccessError> {
+        // Probe the supplied xlm_token address to confirm it is a deployed
+        // token contract before we accept it.
+        Self::require_xlm_decimals(&env, &xlm_token)?;
+        Self::validate_fee_config(&fee_config)?;
+        Self::init_state(&env, &admin, &xlm_token, &fee_config);
+        Ok(())
+    }
+
+    /// One-time contract initialisation. Kept for backward compatibility with
+    /// already-deployed contracts. Returns `AlreadyInitialized` if the
+    /// constructor already ran. New deployments should rely on the constructor.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -230,30 +301,41 @@ impl ScoutAccessContract {
         // otherwise only surface as an opaque failure on the first
         // subscribe() call's transfer. The probe is read-only and
         // side-effect-free.
-        match token::Client::new(&env, &xlm_token).try_decimals() {
-            Ok(_) => {}
-            Err(_) => return Err(ScoutAccessError::InvalidInput),
-        }
+        Self::require_xlm_decimals(&env, &xlm_token)?;
         admin.require_auth();
         Self::validate_fee_config(&fee_config)?;
         Self::bump_instance_ttl(&env);
-        env.storage().persistent().set(&DataKey::Admin, &admin);
+        Self::init_state(&env, &admin, &xlm_token, &fee_config);
+        Ok(())
+    }
+
+    /// #1621: every fee bound is expressed in 7-decimal XLM stroops, so any
+    /// token with a different precision is rejected at initialization.
+    fn require_xlm_decimals(env: &Env, token: &Address) -> Result<(), ScoutAccessError> {
+        match token::Client::new(env, token).try_decimals() {
+            Ok(Ok(7)) => Ok(()),
+            Ok(Ok(_)) => Err(ScoutAccessError::UnsupportedTokenDecimals),
+            _ => Err(ScoutAccessError::InvalidInput),
+        }
+    }
+
+    fn init_state(env: &Env, admin: &Address, xlm_token: &Address, fee_config: &FeeConfig) {
+        env.storage().persistent().set(&DataKey::Admin, admin);
         env.storage().persistent().extend_ttl(
             &DataKey::Admin,
             ADMIN_BUMP_LEDGERS,
             ADMIN_BUMP_LEDGERS,
         );
-        env.storage().instance().set(&DataKey::XlmToken, &xlm_token);
+        env.storage().instance().set(&DataKey::XlmToken, xlm_token);
         env.storage()
             .instance()
-            .set(&DataKey::FeeConfig, &fee_config);
+            .set(&DataKey::FeeConfig, fee_config);
         env.storage().instance().set(&DataKey::Initialized, &true);
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage()
             .instance()
             .set(&DataKey::AccumulatedFees, &0i128);
-        events::contract_initialized(&env, &admin);
-        Ok(())
+        events::contract_initialized(env, admin);
     }
 
     pub fn update_fee_config(env: Env, fee_config: FeeConfig) -> Result<(), ScoutAccessError> {
@@ -397,7 +479,6 @@ impl ScoutAccessContract {
         let xlm = Self::get_token(&env)?;
         let contract_addr = env.current_contract_address();
         token::Client::new(&env, &xlm).transfer(&contract_addr, &to, &fees);
-        env.storage().instance().set(&key, &0i128);
         events::fees_withdrawn(&env, &admin, &to, fees);
         Ok(fees)
     }
@@ -405,6 +486,14 @@ impl ScoutAccessContract {
     pub fn pause_contract(env: Env) -> Result<(), ScoutAccessError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &true);
         events::contract_paused(&env, &admin);
         Ok(())
@@ -413,6 +502,14 @@ impl ScoutAccessContract {
     pub fn unpause_contract(env: Env) -> Result<(), ScoutAccessError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &false);
         events::contract_unpaused(&env, &admin);
         Ok(())
@@ -433,6 +530,14 @@ impl ScoutAccessContract {
             .persistent()
             .get(&DataKey::Admin)
             .ok_or(ScoutAccessError::NotInitialized)?;
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::PausedPayToContact)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage()
             .instance()
             .set(&DataKey::PausedPayToContact, &true);
@@ -450,6 +555,14 @@ impl ScoutAccessContract {
             .persistent()
             .get(&DataKey::Admin)
             .ok_or(ScoutAccessError::NotInitialized)?;
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::PausedPayToContact)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage()
             .instance()
             .set(&DataKey::PausedPayToContact, &false);
@@ -466,6 +579,9 @@ impl ScoutAccessContract {
     pub fn set_progress_contract(env: Env, addr: Address) -> Result<(), ScoutAccessError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "progress", 0) {
+            return Err(ScoutAccessError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::ProgressContract,
@@ -495,6 +611,9 @@ impl ScoutAccessContract {
     pub fn set_registration_contract(env: Env, addr: Address) -> Result<(), ScoutAccessError> {
         Self::bump_instance_ttl(&env);
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &addr, "registration", 0) {
+            return Err(ScoutAccessError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::RegistrationContract,
@@ -823,6 +942,8 @@ impl ScoutAccessContract {
             .get(&DataKey::Subscription(scout.clone()))
             .ok_or(ScoutAccessError::ScoutNotSubscribed)?;
 
+        Self::require_verified_for_tier(&env, &scout, &existing.tier)?;
+
         let now = env.ledger().timestamp();
         let config = Self::fee_config(&env)?;
 
@@ -917,11 +1038,6 @@ impl ScoutAccessContract {
         Ok(())
     }
 
-    /// Helper: increment contact count for Pro tier scouts.
-    fn increment_contact_count(env: &Env, scout: &Address) {
-        Self::increment_contact_count_by(env, scout, 1)
-    }
-
     /// `ContactCount` key for `scout` in the current 30-day wall-clock bucket.
     fn contact_count_key(env: &Env, scout: &Address) -> DataKey {
         const SECONDS_PER_MONTH: u64 = 2_592_000;
@@ -941,6 +1057,121 @@ impl ScoutAccessContract {
         env.storage()
             .persistent()
             .extend_ttl(&quota_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+    }
+
+    /// Advance the renewal-aware Pro quota counter (`ProContactCount`) by `n`.
+    /// No-op for non-Pro tiers. A counter whose `period_start` predates
+    /// `sub.subscribed_at` is treated as zero (the subscription was renewed).
+    fn bump_pro_quota(
+        env: &Env,
+        scout: &Address,
+        sub: &Subscription,
+        n: u32,
+    ) -> Result<(), ScoutAccessError> {
+        if sub.tier != SubscriptionTier::Pro {
+            return Ok(());
+        }
+        let period_key = DataKey::ProContactCount(scout.clone());
+        let period: ProContactPeriod =
+            env.storage()
+                .persistent()
+                .get(&period_key)
+                .unwrap_or(ProContactPeriod {
+                    period_start: sub.subscribed_at,
+                    count: 0,
+                });
+        let current = if period.period_start == sub.subscribed_at {
+            period.count
+        } else {
+            0u32
+        };
+        let updated = ProContactPeriod {
+            period_start: sub.subscribed_at,
+            count: safe_add_u32(current, n).map_err(|_| ScoutAccessError::Overflow)?,
+        };
+        env.storage().persistent().set(&period_key, &updated);
+        env.storage()
+            .persistent()
+            .extend_ttl(&period_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        Ok(())
+    }
+
+    /// Record one *new* contact: write the `ContactRecord`, update the
+    /// `ScoutContacts` and `PlayerContacts` indexes, issue the evidence grant
+    /// (#1040) and emit `player_contacted`.
+    ///
+    /// Shared by `pay_to_contact` and `batch_contact_players`, which both run,
+    /// in this order: (1) pause / auth / deactivation / subscription guards,
+    /// (2) duplicate-contact and tier-level checks, (3) Pro quota check,
+    /// (4) `collect_fee`, (5) `record_contact` per new contact, (6)
+    /// `bump_pro_quota`, the legacy `ContactCount` bump and the `Subscription`
+    /// TTL extension. Nothing is written before the charge succeeds, so the
+    /// grant is issued if and only if the fee was collected.
+    fn record_contact(
+        env: &Env,
+        scout: &Address,
+        player_id: u64,
+        sub: &Subscription,
+        fee: i128,
+    ) -> Result<(), ScoutAccessError> {
+        let contacted_at = env.ledger().timestamp();
+        let contact_key = DataKey::ContactRecord(player_id, scout.clone());
+        let record = ContactRecord {
+            player_id,
+            scout: scout.clone(),
+            contacted_at,
+        };
+        env.storage().persistent().set(&contact_key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&contact_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Scout-centric outbound index.
+        let scout_index_key = DataKey::ScoutContacts(scout.clone());
+        let mut contacted: soroban_sdk::Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&scout_index_key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+        if !contacted.contains(player_id) {
+            contacted.push_back(player_id);
+        }
+        env.storage().persistent().set(&scout_index_key, &contacted);
+        env.storage().persistent().extend_ttl(
+            &scout_index_key,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+
+        // Player-centric inbound index, so a player can list the scouts who
+        // contacted them from on-chain state without replaying events.
+        let player_index_key = DataKey::PlayerContacts(player_id);
+        let mut inbound: soroban_sdk::Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&player_index_key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+        if !inbound.contains(scout) {
+            inbound.push_back(scout.clone());
+        }
+        env.storage().persistent().set(&player_index_key, &inbound);
+        env.storage().persistent().extend_ttl(
+            &player_index_key,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+
+        Self::grant_evidence_access(
+            env,
+            player_id,
+            scout,
+            &sub.tier,
+            contacted_at,
+            contacted_at.saturating_add(EVIDENCE_ACCESS_GRANT_TTL_SECS),
+        )?;
+
+        events::player_contacted(env, player_id, scout, fee);
+        Ok(())
     }
 
     /// Write an `EvidenceAccessGrant(player_id, scout)` and append `scout` to
@@ -1019,6 +1250,7 @@ impl ScoutAccessContract {
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
         Self::require_pay_to_contact_not_paused(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
         scout.require_auth();
 
         // Reject deactivated scouts.
@@ -1032,6 +1264,7 @@ impl ScoutAccessContract {
         if subscription.expires_at < env.ledger().timestamp() {
             return Err(ScoutAccessError::SubscriptionExpired);
         }
+        Self::require_verified_for_tier(&env, &scout, &subscription.tier)?;
 
         // Pro-tier quota is enforced below via `ProContactCount`, which resets
         // on subscription renewal (issue #19). `check_pro_contact_quota` uses
@@ -1049,112 +1282,25 @@ impl ScoutAccessContract {
         // Basic tier has no contact entitlement. Pro tier cannot contact Level-3 players.
         Self::check_tier_level_access(&env, &subscription.tier, player_id)?;
 
-        // Pro-tier quota enforcement: limit contacts to pro_contact_limit per
-        // subscription period.  The counter resets automatically on renewal
-        // because a new period_start is stored when the scout subscribes again.
-        if subscription.tier == SubscriptionTier::Pro {
-            let period_key = DataKey::ProContactCount(scout.clone());
-            let period: ProContactPeriod =
-                env.storage()
-                    .persistent()
-                    .get(&period_key)
-                    .unwrap_or(ProContactPeriod {
-                        period_start: subscription.subscribed_at,
-                        count: 0,
-                    });
-            // If the stored period_start predates the current subscription,
-            // treat the counter as zero (subscription was renewed).
-            let current_count = if period.period_start == subscription.subscribed_at {
-                period.count
-            } else {
-                0u32
-            };
-            if current_count >= config.pro_contact_limit {
-                return Err(ScoutAccessError::ProContactLimitReached);
-            }
-            let new_period = ProContactPeriod {
-                period_start: subscription.subscribed_at,
-                count: safe_add_u32(current_count, 1).map_err(|_| ScoutAccessError::Overflow)?,
-            };
-            env.storage().persistent().set(&period_key, &new_period);
-            env.storage().persistent().extend_ttl(
-                &period_key,
-                PERSISTENT_TTL_MIN,
-                PERSISTENT_TTL_MAX,
-            );
-        }
+        // Pro-tier quota (renewal-aware): checked here, written by
+        // `bump_pro_quota` after the charge. See `record_contact`.
+        Self::check_pro_contact_quota_with_count(&env, &scout, 1)?;
 
         Self::collect_fee(&env, &scout, config.contact_fee_stroops)?;
-        Self::increment_contact_count(&env, &scout);
-
-        let record = ContactRecord {
+        Self::record_contact(
+            &env,
+            &scout,
             player_id,
-            scout: scout.clone(),
-            contacted_at: env.ledger().timestamp(),
-        };
-        env.storage().persistent().set(&contact_key, &record);
-        env.storage()
-            .persistent()
-            .extend_ttl(&contact_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+            &subscription,
+            config.contact_fee_stroops,
+        )?;
+        Self::bump_pro_quota(&env, &scout, &subscription, 1)?;
+        Self::increment_contact_count_by(&env, &scout, 1);
         env.storage().persistent().extend_ttl(
             &DataKey::Subscription(scout.clone()),
             PERSISTENT_TTL_MIN,
             PERSISTENT_TTL_MAX,
         );
-
-        // Update scout-centric contact index
-        let index_key = DataKey::ScoutContacts(scout.clone());
-        let mut contacted: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&index_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !contacted.contains(player_id) {
-            contacted.push_back(player_id);
-        }
-        env.storage().persistent().set(&index_key, &contacted);
-        env.storage()
-            .persistent()
-            .extend_ttl(&index_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-
-        // Update player-centric inbound contact index so a player can list
-        // all scouts who have contacted them directly from on-chain state
-        // without replaying off-chain events.
-        let player_index_key = DataKey::PlayerContacts(player_id);
-        let mut inbound: soroban_sdk::Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&player_index_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !inbound.contains(&scout) {
-            inbound.push_back(scout.clone());
-        }
-        env.storage().persistent().set(&player_index_key, &inbound);
-        env.storage().persistent().extend_ttl(
-            &player_index_key,
-            PERSISTENT_TTL_MIN,
-            PERSISTENT_TTL_MAX,
-        );
-
-        // #1040: a successful pay_to_contact is the on-chain authorization
-        // event for this scout to request the wrapped decryption key for
-        // player_id's confidential evidence. This runs after every check
-        // above has already passed and the fee has already been collected,
-        // so it is unreachable on any rejected call (see
-        // adversarial_atomicity.rs / atomic_fee_settlement.rs for the
-        // atomicity tests this must satisfy).
-        Self::grant_evidence_access(
-            &env,
-            player_id,
-            &scout,
-            &subscription.tier,
-            record.contacted_at,
-            record
-                .contacted_at
-                .saturating_add(EVIDENCE_ACCESS_GRANT_TTL_SECS),
-        )?;
-
-        events::player_contacted(&env, player_id, &scout, config.contact_fee_stroops);
         Ok(())
     }
 
@@ -1174,10 +1320,18 @@ impl ScoutAccessContract {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
+        // #1616: the function-scoped pause covers every fee-charging contact path.
+        Self::require_pay_to_contact_not_paused(&env)?;
         scout.require_auth();
 
         // Reject deactivated scouts.
         Self::require_scout_not_deactivated(&env, &scout)?;
+
+        // Reject erased players in the batch.
+        for i in 0..player_ids.len() {
+            let pid = player_ids.get(i).unwrap();
+            Self::require_player_not_erased(&env, pid)?;
+        }
 
         let sub = Self::require_active_subscription(&env, &scout)?;
 
@@ -1192,6 +1346,7 @@ impl ScoutAccessContract {
         if sub.tier == SubscriptionTier::Basic {
             return Err(ScoutAccessError::TierNotPermitted);
         }
+        Self::require_verified_for_tier(&env, &scout, &sub.tier)?;
 
         let config = Self::fee_config(&env)?;
         let mut new_contacts: u32 = 0;
@@ -1246,104 +1401,12 @@ impl ScoutAccessContract {
             if env.storage().persistent().has(&contact_key) {
                 continue;
             }
-            let record = ContactRecord {
-                player_id,
-                scout: scout.clone(),
-                contacted_at: env.ledger().timestamp(),
-            };
-            env.storage().persistent().set(&contact_key, &record);
-            env.storage().persistent().extend_ttl(
-                &contact_key,
-                PERSISTENT_TTL_MIN,
-                PERSISTENT_TTL_MAX,
-            );
-
-            // Update scout-centric outbound index
-            let scout_index_key = DataKey::ScoutContacts(scout.clone());
-            let mut scout_contacted: soroban_sdk::Vec<u64> = env
-                .storage()
-                .persistent()
-                .get(&scout_index_key)
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-            if !scout_contacted.contains(player_id) {
-                scout_contacted.push_back(player_id);
-            }
-            env.storage()
-                .persistent()
-                .set(&scout_index_key, &scout_contacted);
-            env.storage().persistent().extend_ttl(
-                &scout_index_key,
-                PERSISTENT_TTL_MIN,
-                PERSISTENT_TTL_MAX,
-            );
-
-            // Update player-centric inbound index
-            let player_index_key = DataKey::PlayerContacts(player_id);
-            let mut inbound: soroban_sdk::Vec<Address> = env
-                .storage()
-                .persistent()
-                .get(&player_index_key)
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-            if !inbound.contains(&scout) {
-                inbound.push_back(scout.clone());
-            }
-            env.storage().persistent().set(&player_index_key, &inbound);
-            env.storage().persistent().extend_ttl(
-                &player_index_key,
-                PERSISTENT_TTL_MIN,
-                PERSISTENT_TTL_MAX,
-            );
-
-            // #1040: same grant issuance as pay_to_contact, for each new
-            // contact this batch call actually recorded (and charged) — a
-            // scout must not be able to bypass evidence-access grants by
-            // reaching a contact through the batch entrypoint instead.
-            Self::grant_evidence_access(
-                &env,
-                player_id,
-                &scout,
-                &sub.tier,
-                record.contacted_at,
-                record
-                    .contacted_at
-                    .saturating_add(EVIDENCE_ACCESS_GRANT_TTL_SECS),
-            )?;
-
-            events::player_contacted(&env, player_id, &scout, config.contact_fee_stroops);
+            Self::record_contact(&env, &scout, player_id, &sub, config.contact_fee_stroops)?;
         }
 
         Self::increment_contact_count_by(&env, &scout, new_contacts);
 
-        // Keep the renewal-aware Pro quota counter in lockstep with the
-        // legacy monthly analytics counter. `pay_to_contact` writes this
-        // counter before charging; batch writes it after the single charge.
-        if sub.tier == SubscriptionTier::Pro {
-            let period_key = DataKey::ProContactCount(scout.clone());
-            let period: ProContactPeriod =
-                env.storage()
-                    .persistent()
-                    .get(&period_key)
-                    .unwrap_or(ProContactPeriod {
-                        period_start: sub.subscribed_at,
-                        count: 0,
-                    });
-            let current = if period.period_start == sub.subscribed_at {
-                period.count
-            } else {
-                0u32
-            };
-            let updated = ProContactPeriod {
-                period_start: sub.subscribed_at,
-                count: safe_add_u32(current, new_contacts)
-                    .map_err(|_| ScoutAccessError::Overflow)?,
-            };
-            env.storage().persistent().set(&period_key, &updated);
-            env.storage().persistent().extend_ttl(
-                &period_key,
-                PERSISTENT_TTL_MIN,
-                PERSISTENT_TTL_MAX,
-            );
-        }
+        Self::bump_pro_quota(&env, &scout, &sub, new_contacts)?;
 
         env.storage().persistent().extend_ttl(
             &DataKey::Subscription(scout.clone()),
@@ -1358,8 +1421,18 @@ impl ScoutAccessContract {
     // Trial offer
     // -------------------------------------------------------------------------
 
-    /// Log a trial offer on-chain. Scout must have an Elite subscription.
-    /// Also calls progress.advance_level if the progress contract is registered.
+    /// Log a trial offer from an Elite scout to a player they have contacted.
+    ///
+    /// Step one of the two-step escrow flow: the scout's
+    /// `trial_offer_escrow_stroops` is moved into escrow and the offer is
+    /// recorded under the next trial index (returned, 1-based). The player's
+    /// level only changes later, when the player calls `confirm_trial_offer`
+    /// before the offer expires.
+    ///
+    /// Errors: `ContractPaused`, `NotInitialized`, `InvalidInput` (bad
+    /// `details_hash` or no prior contact), `Unauthorized` (not Elite),
+    /// `ScoutNotVerified`, `TrialOffersDisabled` (escrow set to 0),
+    /// `TrialOfferRateLimited`, `Overflow`.
     pub fn log_trial_offer(
         env: Env,
         scout: Address,
@@ -1369,6 +1442,7 @@ impl ScoutAccessContract {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
         scout.require_auth();
 
         // Reject deactivated scouts.
@@ -1379,6 +1453,19 @@ impl ScoutAccessContract {
         let sub = Self::require_active_subscription(&env, &scout)?;
         if sub.tier != SubscriptionTier::Elite {
             return Err(ScoutAccessError::Unauthorized);
+        }
+        Self::require_verified_for_tier(&env, &scout, &sub.tier)?;
+
+        // #1625: `trial_offer_escrow_stroops == 0` disables trial offers.
+        // Rejected before any state change. Offers already pending can still
+        // be confirmed or expired.
+        let fee_cfg: FeeConfig = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig)
+            .ok_or(ScoutAccessError::InvalidInput)?;
+        if fee_cfg.trial_offer_escrow_stroops == 0 {
+            return Err(ScoutAccessError::TrialOffersDisabled);
         }
         env.storage().persistent().extend_ttl(
             &DataKey::Subscription(scout.clone()),
@@ -1459,12 +1546,6 @@ impl ScoutAccessContract {
             TRIAL_TTL_EXTEND_TO,
         );
 
-        // Store escrow for the trial offer
-        let fee_cfg: FeeConfig = env
-            .storage()
-            .instance()
-            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig)
-            .ok_or(ScoutAccessError::InvalidInput)?;
         let escrow_amount = fee_cfg.trial_offer_escrow_stroops;
         let expires_at = safe_add_u64(now, fee_cfg.trial_offer_expiry_secs)
             .map_err(|_| ScoutAccessError::Overflow)?;
@@ -1615,8 +1696,9 @@ impl ScoutAccessContract {
             }
         };
         let progress_client = progress_contract::Client::new(&env, &progress_addr);
-        match progress_client.try_advance_level(&env.current_contract_address(), &player_id, &index)
-        {
+        // #1640: attribute the EliteTier step to the scout; progress authenticates
+        // this contract separately as the whitelisted secondary caller.
+        match progress_client.try_advance_level_for_scout(&offer.scout, &player_id, &index) {
             Ok(_) => {}
             Err(Ok(progress_contract::ProgClientError::AlreadyAtMaxLevel)) => {
                 // #1419: Player is already at the maximum level — treat this as
@@ -1681,10 +1763,14 @@ impl ScoutAccessContract {
     /// backlog cannot exceed the CPU-instruction budget in a single
     /// invocation — call repeatedly to drain a larger backlog. Entries not
     /// yet past `expires_at` are left in place for a later call. Returns the
-    /// number of escrows actually swept.
+    /// number of escrows actually swept. `limit == 0` returns `InvalidInput`.
     pub fn expire_trial_offers(env: Env, limit: u32) -> Result<u32, ScoutAccessError> {
         Self::bump_instance_ttl(&env);
         require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        // State-changing batch: `limit == 0` is rejected (pagination convention, #1720).
+        if limit == 0 {
+            return Err(ScoutAccessError::InvalidInput);
+        }
 
         let cap = limit.min(EXPIRE_TRIAL_OFFERS_MAX_LIMIT);
         let index_key = DataKey::OutstandingTrialEscrows;
@@ -1765,7 +1851,8 @@ impl ScoutAccessContract {
     }
 
     /// Admin-only rescue valve: directly refund one identified, still
-    /// outstanding `TrialEscrow` entry — e.g. one flagged by a scout
+    /// outstanding `TrialEscrow` entry to the scout who logged the offer
+    /// (`TrialOffer.scout`) — e.g. one flagged by a scout
     /// complaint or surfaced by the indexer's drift-detection — without
     /// waiting for `expire_trial_offers` to reach it. See
     /// docs/TRIAL_ESCROW_IMPACT.md, recommendation 2.
@@ -1776,7 +1863,62 @@ impl ScoutAccessContract {
     /// check and the removal target the same record, a retried call after a
     /// successful refund finds nothing outstanding and safely no-ops into
     /// that same error instead of transferring a second time.
+    ///
+    /// The destination is always the originating scout; the admin cannot
+    /// redirect funds (#1623). If the `TrialOffer` record is missing (orphan
+    /// escrow) this fails with `TrialEscrowNotOutstanding`; use
+    /// `admin_rescue_orphan_trial_escrow` for that case.
     pub fn admin_refund_trial_escrow(
+        env: Env,
+        player_id: u64,
+        offer_index: u32,
+    ) -> Result<(), ScoutAccessError> {
+        Self::bump_instance_ttl(&env);
+        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+
+        let escrow_key = DataKey::TrialEscrow(player_id, offer_index);
+        let escrow: TrialEscrow = env
+            .storage()
+            .persistent()
+            .get(&escrow_key)
+            .ok_or(ScoutAccessError::TrialEscrowNotOutstanding)?;
+        let offer: TrialOffer = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrialOffer(player_id, offer_index))
+            .ok_or(ScoutAccessError::TrialEscrowNotOutstanding)?;
+
+        let token_addr = Self::get_token(&env)?;
+        let contract_addr = env.current_contract_address();
+        token::Client::new(&env, &token_addr).transfer(
+            &contract_addr,
+            &offer.scout,
+            &escrow.amount,
+        );
+
+        // Same cleanup order as confirm_trial_offer/expire_trial_offers:
+        // drop the primary record, then scrub the enumeration index, so no
+        // later sweep or late confirm can see or act on this entry again.
+        env.storage().persistent().remove(&escrow_key);
+        Self::remove_from_outstanding_trial_escrows(&env, player_id, offer_index);
+
+        events::trial_escrow_admin_refunded(
+            &env,
+            player_id,
+            offer_index,
+            &offer.scout,
+            escrow.amount,
+        );
+        Ok(())
+    }
+
+    /// Admin-only rescue for an orphan `TrialEscrow` whose `TrialOffer`
+    /// record no longer exists, so the originating scout cannot be
+    /// determined. The admin chooses `to`; emits the distinct
+    /// `trial_escrow_orphan_rescued` event. Fails with
+    /// `TrialEscrowNotOutstanding` if there is no escrow, or if the
+    /// `TrialOffer` still exists (use `admin_refund_trial_escrow` instead).
+    pub fn admin_rescue_orphan_trial_escrow(
         env: Env,
         player_id: u64,
         offer_index: u32,
@@ -1791,18 +1933,32 @@ impl ScoutAccessContract {
             .persistent()
             .get(&escrow_key)
             .ok_or(ScoutAccessError::TrialEscrowNotOutstanding)?;
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::TrialOffer(player_id, offer_index))
+        {
+            return Err(ScoutAccessError::TrialEscrowNotOutstanding);
+        }
+
+        let contract_addr = env.current_contract_address();
+        // Reject the contract itself as recipient: the "rescued" funds would
+        // stay in the contract while the escrow record is deleted, silently
+        // converting owed funds into untracked balance.
+        if to == contract_addr {
+            return Err(ScoutAccessError::InvalidInput);
+        }
 
         let token_addr = Self::get_token(&env)?;
-        let contract_addr = env.current_contract_address();
-        token::Client::new(&env, &token_addr).transfer(&contract_addr, &to, &escrow.amount);
 
-        // Same cleanup order as confirm_trial_offer/expire_trial_offers:
-        // drop the primary record, then scrub the enumeration index, so no
-        // later sweep or late confirm can see or act on this entry again.
+        // Checks-effects-interactions: drop the primary record and scrub the
+        // enumeration index before the external token transfer.
         env.storage().persistent().remove(&escrow_key);
         Self::remove_from_outstanding_trial_escrows(&env, player_id, offer_index);
 
-        events::trial_escrow_admin_refunded(&env, player_id, offer_index, &to, escrow.amount);
+        token::Client::new(&env, &token_addr).transfer(&contract_addr, &to, &escrow.amount);
+
+        events::trial_escrow_orphan_rescued(&env, player_id, offer_index, &to, escrow.amount);
         Ok(())
     }
 
@@ -1946,11 +2102,80 @@ impl ScoutAccessContract {
             .unwrap_or(0i128)
     }
 
-    pub fn get_subscribers_by_tier(env: Env, tier: SubscriptionTier) -> soroban_sdk::Vec<Address> {
-        env.storage()
+    /// Return the native XLM token contract address configured at
+    /// initialization. The solvency monitor calls this to look up the SAC
+    /// address so it can query `balance(contract)` without hard-coding it.
+    ///
+    /// Returns `None` before the contract has been initialized.
+    pub fn get_xlm_token(env: Env) -> Option<Address> {
+        Self::bump_instance_ttl(&env);
+        env.storage().instance().get(&DataKey::XlmToken)
+    }
+
+    /// Return a bounded page of `(player_id, trial_index, amount)` tuples from
+    /// the `OutstandingTrialEscrows` global index.
+    ///
+    /// `offset` is a 0-based item offset; `limit` is clamped to 1..=50. The
+    /// returned tuple has a third `bool` field: `true` when more entries follow
+    /// (i.e. `offset + limit < total`).
+    ///
+    /// The solvency monitor uses this to sum outstanding escrow balances
+    /// without an off-chain index — paginate until `more == false`.
+    ///
+    /// **Footprint note**: each call reads one `OutstandingTrialEscrows` list
+    /// and up to `limit` individual `TrialEscrow` records. For the monitor's
+    /// read-only simulation mode this is free; on-chain callers should keep
+    /// `limit <= 50`.
+    pub fn get_outstanding_escrows_page(
+        env: Env,
+        offset: u32,
+        limit: u32,
+    ) -> (soroban_sdk::Vec<(u64, u32, i128)>, bool) {
+        Self::bump_instance_ttl(&env);
+        let clamped_limit = limit.clamp(1, 50);
+        let index_key = DataKey::OutstandingTrialEscrows;
+        let outstanding: soroban_sdk::Vec<(u64, u32)> = env
+            .storage()
             .persistent()
-            .get(&DataKey::TierSubscribers(tier))
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+            .get(&index_key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+
+        let total = outstanding.len();
+        let mut result: soroban_sdk::Vec<(u64, u32, i128)> = soroban_sdk::Vec::new(&env);
+
+        let start = offset.min(total);
+        let end = (start + clamped_limit).min(total);
+        for i in start..end {
+            let (player_id, index) = outstanding.get(i).unwrap();
+            let escrow_key = DataKey::TrialEscrow(player_id, index);
+            let amount: i128 = env
+                .storage()
+                .persistent()
+                .get::<DataKey, TrialEscrow>(&escrow_key)
+                .map(|e| e.amount)
+                .unwrap_or(0);
+            result.push_back((player_id, index, amount));
+        }
+
+        let more = end < total;
+        (result, more)
+    }
+
+    pub fn get_subscribers_by_tier(env: Env, tier: SubscriptionTier) -> soroban_sdk::Vec<Address> {
+        Self::bump_instance_ttl(&env);
+        let key = DataKey::TierSubscribers(tier);
+        let list: soroban_sdk::Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        // Read-side keep-alive, matching the other scout_access getters (#1829).
+        if !list.is_empty() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+        list
     }
 
     /// Return subscriptions whose `expires_at` is at or before `before_timestamp`,
@@ -2274,6 +2499,12 @@ impl ScoutAccessContract {
         env.storage()
             .persistent()
             .extend_ttl(&grant_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        // #1607: remember the takedown so a player cannot reinstate it.
+        let admin_key = DataKey::EvidenceAccessAdminRevoked(player_id, scout.clone());
+        env.storage().persistent().set(&admin_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&admin_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
         events::evidence_access_revoked(&env, player_id, &scout, &admin);
         Ok(())
@@ -2333,6 +2564,132 @@ impl ScoutAccessContract {
         Ok(())
     }
 
+    /// Pay to renew an expired evidence-access grant (#1607).
+    ///
+    /// Requires an active subscription whose tier may access the player's
+    /// level, an existing `ContactRecord`, and a grant that has expired but
+    /// was not revoked (a revoked grant only comes back through
+    /// `reinstate_evidence_access`). Charges `contact_fee_stroops` (added to
+    /// `AccumulatedFees`), does **not** count toward the Pro contact quota
+    /// (no new player is contacted), and updates the grant in place so the
+    /// enumeration index never lists the scout twice.
+    pub fn renew_evidence_access(
+        env: Env,
+        scout: Address,
+        player_id: u64,
+    ) -> Result<(), ScoutAccessError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env)?;
+        Self::require_initialized(&env)?;
+        Self::require_pay_to_contact_not_paused(&env)?;
+        scout.require_auth();
+        Self::require_scout_not_deactivated(&env, &scout)?;
+
+        let subscription: Subscription = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Subscription(scout.clone()))
+            .ok_or(ScoutAccessError::ScoutNotSubscribed)?;
+        let now = env.ledger().timestamp();
+        if subscription.expires_at < now {
+            return Err(ScoutAccessError::SubscriptionExpired);
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::ContactRecord(player_id, scout.clone()))
+        {
+            return Err(ScoutAccessError::ContactNotFound);
+        }
+
+        let grant_key = DataKey::EvidenceAccessGrant(player_id, scout.clone());
+        let mut grant: EvidenceAccessGrant = env
+            .storage()
+            .persistent()
+            .get(&grant_key)
+            .ok_or(ScoutAccessError::GrantNotFound)?;
+        if grant.revoked {
+            return Err(ScoutAccessError::GrantAlreadyRevoked);
+        }
+        if grant.expires_at > now {
+            return Err(ScoutAccessError::GrantNotExpired);
+        }
+
+        Self::check_tier_level_access(&env, &subscription.tier, player_id)?;
+        let config = Self::fee_config(&env)?;
+        Self::collect_fee(&env, &scout, config.contact_fee_stroops)?;
+
+        grant.expires_at = now.saturating_add(EVIDENCE_ACCESS_GRANT_TTL_SECS);
+        grant.tier_at_grant = subscription.tier.clone();
+        env.storage().persistent().set(&grant_key, &grant);
+        env.storage()
+            .persistent()
+            .extend_ttl(&grant_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        events::evidence_access_renewed(
+            &env,
+            player_id,
+            &scout,
+            grant.expires_at,
+            config.contact_fee_stroops,
+        );
+        Ok(())
+    }
+
+    /// Player re-approves a scout whose grant they previously revoked (#1607).
+    ///
+    /// Needs only the player's authorization (verified against the
+    /// registration contract): the scout already paid for the contact, so
+    /// neither scout consent nor a new fee is required. The grant is updated
+    /// in place with a fresh 90-day expiry. A grant revoked by the admin
+    /// (compliance takedown) cannot be reinstated by the player.
+    pub fn reinstate_evidence_access(
+        env: Env,
+        player: Address,
+        player_id: u64,
+        scout: Address,
+    ) -> Result<(), ScoutAccessError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_not_paused(&env)?;
+        Self::require_initialized(&env)?;
+        player.require_auth();
+
+        let grant_key = DataKey::EvidenceAccessGrant(player_id, scout.clone());
+        let mut grant: EvidenceAccessGrant = env
+            .storage()
+            .persistent()
+            .get(&grant_key)
+            .ok_or(ScoutAccessError::GrantNotFound)?;
+        if !grant.revoked {
+            return Err(ScoutAccessError::GrantNotRevoked);
+        }
+        Self::verify_player_ownership(&env, &player, player_id)?;
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::EvidenceAccessAdminRevoked(
+                player_id,
+                scout.clone(),
+            ))
+        {
+            return Err(ScoutAccessError::GrantAdminRevoked);
+        }
+
+        grant.revoked = false;
+        grant.revoked_at = None;
+        grant.expires_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(EVIDENCE_ACCESS_GRANT_TTL_SECS);
+        env.storage().persistent().set(&grant_key, &grant);
+        env.storage()
+            .persistent()
+            .extend_ttl(&grant_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        events::evidence_access_reinstated(&env, player_id, &scout, &player, grant.expires_at);
+        Ok(())
+    }
+
     /// Verify that `player` Address owns `player_id` through the registration
     /// contract's `get_player_id_by_wallet` cross-contract call.
     /// Returns `PlayerNotVerified` if the registration contract is not
@@ -2378,9 +2735,14 @@ impl ScoutAccessContract {
     /// in-flight escrow state instead of replaying only the offer metadata.
     pub fn get_trial_escrow(env: Env, player_id: u64, index: u32) -> Option<TrialEscrow> {
         Self::bump_instance_ttl(&env);
-        env.storage()
-            .persistent()
-            .get(&DataKey::TrialEscrow(player_id, index))
+        let key = DataKey::TrialEscrow(player_id, index);
+        let escrow: Option<TrialEscrow> = env.storage().persistent().get(&key);
+        if escrow.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TRIAL_TTL_THRESHOLD, TRIAL_TTL_EXTEND_TO);
+        }
+        escrow
     }
 
     pub fn get_trial_count(env: Env, player_id: u64) -> u32 {
@@ -2402,6 +2764,10 @@ impl ScoutAccessContract {
 
     /// Return all trial offers for a given player in ascending index order (1..=N).
     /// Returns an empty Vec for a player with no trial offers.
+    ///
+    /// **Deprecated**: unbounded, and entries carry no index (callers must infer
+    /// it from position, which breaks if a key is missing). Use
+    /// `get_trial_offers_page`.
     pub fn get_player_trial_offers(env: Env, player_id: u64) -> soroban_sdk::Vec<TrialOffer> {
         Self::bump_instance_ttl(&env);
         let count: u32 = env
@@ -2422,8 +2788,12 @@ impl ScoutAccessContract {
         offers
     }
 
-    /// Return all trial offers for a player in a single call.
-    /// Bounded at 20 to prevent gas exhaustion. Returns empty Vec for no offers.
+    /// Return trial offers for a player in a single call.
+    ///
+    /// **Deprecated**: despite the name this returns only the **20 oldest**
+    /// offers (indices 1..=20) with no offset and no truncation signal; newer
+    /// offers are silently omitted. Use `get_trial_offers_page`. Returns an
+    /// empty Vec for no offers.
     pub fn get_all_trial_offers(env: Env, player_id: u64) -> soroban_sdk::Vec<TrialOffer> {
         const MAX_OFFERS: u32 = 20;
         Self::bump_instance_ttl(&env);
@@ -2446,6 +2816,45 @@ impl ScoutAccessContract {
             }
         }
         offers
+    }
+
+    /// Page through a player's trial offers, **newest first**.
+    ///
+    /// `offset` is a zero-based position in newest-first order (0 = the most
+    /// recent offer); `limit` is clamped to 1..=50 (0 is treated as 1). An
+    /// `offset` at or past `total` yields an empty page. Each entry carries its
+    /// 1-based `index`, the value `confirm_trial_offer` expects. Missing keys
+    /// are skipped, so a page may hold fewer than `limit` entries.
+    ///
+    /// Read-only: like the other list getters it does not extend the TTL of
+    /// the `TrialOffer` keys it reads (unlike `get_trial_offer`).
+    pub fn get_trial_offers_page(
+        env: Env,
+        player_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> TrialOfferPage {
+        Self::bump_instance_ttl(&env);
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrialCounter(player_id))
+            .unwrap_or(0u32);
+        let cap = if limit == 0 { 1 } else { limit.min(50) };
+        let mut entries: soroban_sdk::Vec<TrialOfferEntry> = soroban_sdk::Vec::new(&env);
+        let mut pos = offset;
+        while pos < total && entries.len() < cap {
+            let index = total - pos;
+            if let Some(offer) = env
+                .storage()
+                .persistent()
+                .get(&DataKey::TrialOffer(player_id, index))
+            {
+                entries.push_back(TrialOfferEntry { index, offer });
+            }
+            pos += 1;
+        }
+        TrialOfferPage { entries, total }
     }
 
     // -------------------------------------------------------------------------
@@ -2479,6 +2888,7 @@ impl ScoutAccessContract {
     pub fn close_migration_window(env: Env) -> Result<(), ScoutAccessError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
+        Self::require_migration_active(&env)?;
         env.storage()
             .instance()
             .set(&DataKey::MigrationActive, &false);
@@ -2591,6 +3001,7 @@ impl ScoutAccessContract {
         require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
+        Self::require_player_not_erased(&env, contact.player_id)?;
 
         let cr_key = DataKey::ContactRecord(contact.player_id, contact.scout.clone());
 
@@ -2676,6 +3087,7 @@ impl ScoutAccessContract {
         require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
 
         let to_key = DataKey::TrialOffer(player_id, trial_index);
 
@@ -2851,6 +3263,190 @@ impl ScoutAccessContract {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // GDPR right-to-erasure (issue #1373)
+    // -------------------------------------------------------------------------
+
+    /// Paged erasure of a player's scout_access state (admin only).
+    ///
+    /// Removes `PlayerContacts`, `TrialOffer`, `TrialEscrow`, `TrialCounter`,
+    /// `ScoutTrialOffers` back-references, `EvidenceAccessGrant`,
+    /// `EvidenceAccessGrantPage`, and `EvidenceAccessGrantCount` for the player.
+    ///
+    /// `ContactRecord(player_id, scout)` entries are **retained** for billing
+    /// audit as documented in `docs/PLAYER_ERASURE.md`.
+    ///
+    /// **Outstanding escrows must be refunded before calling this** — the
+    /// function returns `TrialEscrowOutstanding` if an unexpired escrow
+    /// remains in the page being purged (callers should first call
+    /// `expire_trial_offers` or wait for expiry). Start with `cursor=0` and pass the returned cursor to
+    /// the next call until `more == false`; any other cursor is rejected with
+    /// `InvalidPurgeCursor`. The cursor is monotonically non-decreasing.
+    ///
+    /// ## Pagination phases
+    ///
+    /// - `cursor < trial_count`: removing `TrialOffer` / `TrialEscrow` entries
+    ///   (and the scout back-references) in pages of `PURGE_PAGE_SIZE`
+    ///   (1-based indices), sized to stay within Soroban's per-transaction
+    ///   ledger-entry limits.
+    /// - `cursor >= trial_count`: removing one `EvidenceAccessGrantPage` (and
+    ///   the `EvidenceAccessGrant` entries it lists) per call; the grant page
+    ///   index is `cursor - trial_count`.
+    ///
+    /// `TrialCounter`, `EvidenceAccessGrantCount` and `PlayerContacts` are
+    /// removed only on the final call (when `more == false`).
+    pub fn purge_player_data(
+        env: Env,
+        player_id: u64,
+        cursor: u32,
+    ) -> Result<(u32, bool), ScoutAccessError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        // Erasure is a compliance operation and stays available while paused (#1823).
+        Self::require_initialized(&env)?;
+        Self::bump_instance_ttl(&env);
+
+        // #1807: refuse unless registration says erasure is pending (fails closed).
+        let reg: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::RegistrationContract)
+            .ok_or(ScoutAccessError::ErasureNotAuthorized)?;
+        match registration_contract::Client::new(&env, &reg).try_is_erasure_authorized(&player_id) {
+            Ok(Ok(true)) => {}
+            _ => return Err(ScoutAccessError::ErasureNotAuthorized),
+        }
+
+        let mut removed: u32 = 0;
+
+        // Counters are kept alive until the final page (#1784).
+        let trial_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TrialCounter(player_id))
+            .unwrap_or(0u32);
+        let grant_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EvidenceAccessGrantCount(player_id))
+            .unwrap_or(0u32);
+        let grant_pages: u32 = grant_count.div_ceil(ACCESS_GRANT_PAGE_SIZE);
+        let total = trial_count.saturating_add(grant_pages);
+
+        let expected_cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+        if cursor != expected_cursor || cursor > total {
+            return Err(ScoutAccessError::InvalidPurgeCursor);
+        }
+
+        let next_cursor: u32;
+        if cursor < trial_count {
+            // ── Phase 1: TrialOffer + TrialEscrow, page covers (cursor, end] ──
+            let start = cursor;
+            let end = start.saturating_add(PURGE_PAGE_SIZE).min(trial_count);
+
+            // Refuse if any unexpired escrow remains in this page (#1824).
+            // Pages run in order, so every escrow is checked before its offer
+            // is removed, and the read footprint stays bounded per call.
+            let now = env.ledger().timestamp();
+            // Trial indices are 1-based (log_trial_offer returns 1 for the first).
+            for idx in (start + 1)..=end {
+                let ek = DataKey::TrialEscrow(player_id, idx);
+                if let Some(escrow) = env.storage().persistent().get::<DataKey, TrialEscrow>(&ek) {
+                    if now <= escrow.expires_at && escrow.amount > 0 {
+                        return Err(ScoutAccessError::TrialEscrowOutstanding);
+                    }
+                }
+            }
+            for offset in 0..(end - start) {
+                let idx = start + offset + 1;
+                let tok = DataKey::TrialOffer(player_id, idx);
+                if let Some(offer) = env.storage().persistent().get::<DataKey, TrialOffer>(&tok) {
+                    // Strip this (player_id, idx) pair from the scout's index
+                    // so no dangling back-reference survives (#1785).
+                    let sto_key = DataKey::ScoutTrialOffers(offer.scout.clone());
+                    if let Some(sto) = env
+                        .storage()
+                        .persistent()
+                        .get::<DataKey, soroban_sdk::Vec<(u64, u32)>>(&sto_key)
+                    {
+                        let mut kept: soroban_sdk::Vec<(u64, u32)> = soroban_sdk::Vec::new(&env);
+                        for entry in sto.iter() {
+                            if entry != (player_id, idx) {
+                                kept.push_back(entry);
+                            }
+                        }
+                        if kept.is_empty() {
+                            env.storage().persistent().remove(&sto_key);
+                        } else {
+                            env.storage().persistent().set(&sto_key, &kept);
+                        }
+                    }
+                    env.storage().persistent().remove(&tok);
+                    removed += 1;
+                }
+                let tek = DataKey::TrialEscrow(player_id, idx);
+                if env.storage().persistent().has(&tek) {
+                    env.storage().persistent().remove(&tek);
+                    removed += 1;
+                }
+            }
+            next_cursor = end;
+        } else if cursor < total {
+            // ── Phase 2: one EvidenceAccessGrantPage per call (#1785) ─────────
+            let page_idx = cursor - trial_count;
+            let page_key = DataKey::EvidenceAccessGrantPage(player_id, page_idx);
+            if let Some(scouts) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, soroban_sdk::Vec<Address>>(&page_key)
+            {
+                for scout in scouts.iter() {
+                    let gk = DataKey::EvidenceAccessGrant(player_id, scout);
+                    if env.storage().persistent().has(&gk) {
+                        env.storage().persistent().remove(&gk);
+                        removed += 1;
+                    }
+                }
+                env.storage().persistent().remove(&page_key);
+                removed += 1;
+            }
+            next_cursor = cursor + 1;
+        } else {
+            // Nothing (left) to page through.
+            next_cursor = cursor;
+        }
+
+        let more = next_cursor < total;
+
+        if more {
+            let key = DataKey::PurgeCursor(player_id);
+            env.storage().persistent().set(&key, &next_cursor);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        } else {
+            for key in [
+                DataKey::PlayerContacts(player_id),
+                DataKey::EvidenceAccessGrantCount(player_id),
+                DataKey::TrialCounter(player_id),
+            ] {
+                if env.storage().persistent().has(&key) {
+                    env.storage().persistent().remove(&key);
+                    removed += 1;
+                }
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PurgeCursor(player_id));
+        }
+
+        events::player_data_purged(&env, &admin, player_id, removed, more);
+        Ok((next_cursor, more))
+    }
+
     /// Returns all (player_id, trial_index) tuples for every trial offer logged
     /// by `scout`. The returned Vec is in insertion order (oldest first).
     ///
@@ -2876,6 +3472,11 @@ impl ScoutAccessContract {
     /// Returns the deployed crate version (from Cargo.toml at build time).
     pub fn version(env: Env) -> String {
         String::from_str(&env, CONTRACT_VERSION)
+    }
+
+    /// Stable contract identifier used by the on-chain wiring handshake (#1610).
+    pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+        soroban_sdk::Symbol::new(&env, "scout_access")
     }
 
     // -------------------------------------------------------------------------
@@ -3056,6 +3657,50 @@ impl ScoutAccessContract {
         Ok(())
     }
 
+    /// Require that the player has not been erased via `registration.deregister_player`.
+    /// This is the push-model erasure guard — registration pushes a tombstone to each
+    /// contract rather than each contract pulling from registration on every write.
+    fn require_player_not_erased(env: &Env, player_id: u64) -> Result<(), ScoutAccessError> {
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::Erased(player_id))
+            .unwrap_or(false)
+        {
+            return Err(ScoutAccessError::PlayerErased);
+        }
+        Ok(())
+    }
+
+    /// Mark a player as erased. Called by `registration.deregister_player` after
+    /// purging the player's data from all contracts. Once set, all player-scoped
+    /// writes are permanently blocked for this player_id.
+    ///
+    /// Only the registration contract may call this function (enforced via auth).
+    pub fn mark_player_erased(env: Env, player_id: u64) -> Result<(), ScoutAccessError> {
+        // Verify the caller is the registration contract
+        let registration_addr = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::RegistrationContract);
+        let registration_addr =
+            registration_addr.ok_or(ScoutAccessError::RegistrationContractNotSet)?;
+
+        registration_addr.require_auth();
+
+        // Write the tombstone flag with long TTL (same as core identity data)
+        env.storage()
+            .persistent()
+            .set(&DataKey::Erased(player_id), &true);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Erased(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+
+        Ok(())
+    }
+
     fn get_token(env: &Env) -> Result<Address, ScoutAccessError> {
         env.storage()
             .instance()
@@ -3194,7 +3839,10 @@ impl ScoutAccessContract {
     /// - `sub_duration_secs` must be in `(0, MAX_SUB_DURATION_SECS]`.
     /// - `pro_contact_limit` must be in `[1, MAX_PRO_CONTACT_LIMIT]`.
     /// - `trial_offer_escrow_stroops` must be `>= 0`; **0 disables trial offers**.
-    /// - `trial_offer_expiry_secs` must be `> 0` when `trial_offer_escrow_stroops > 0`.
+    /// - `trial_offer_escrow_stroops` must be `<= MAX_TRIAL_ESCROW_STROOPS`.
+    /// - `trial_offer_expiry_secs` must be within
+    ///   `[MIN_TRIAL_EXPIRY_SECS, MAX_TRIAL_EXPIRY_SECS]` (1 hour – 30 days)
+    ///   when `trial_offer_escrow_stroops > 0`.
     fn validate_fee_config(config: &FeeConfig) -> Result<(), ScoutAccessError> {
         // Floor and ceiling checks for subscription fees
         if config.basic_sub_stroops < MIN_SUB_FEE_STROOPS
@@ -3236,10 +3884,15 @@ impl ScoutAccessContract {
 
         // trial_offer_escrow_stroops: 0 means trial offers are disabled (valid);
         // negative values are rejected; when > 0, expiry must also be set.
-        if config.trial_offer_escrow_stroops < 0 {
+        if config.trial_offer_escrow_stroops < 0
+            || config.trial_offer_escrow_stroops > MAX_TRIAL_ESCROW_STROOPS
+        {
             return Err(ScoutAccessError::InvalidInput);
         }
-        if config.trial_offer_escrow_stroops > 0 && config.trial_offer_expiry_secs == 0 {
+        if config.trial_offer_escrow_stroops > 0
+            && (config.trial_offer_expiry_secs < MIN_TRIAL_EXPIRY_SECS
+                || config.trial_offer_expiry_secs > MAX_TRIAL_EXPIRY_SECS)
+        {
             return Err(ScoutAccessError::InvalidInput);
         }
 
@@ -3334,6 +3987,25 @@ mod tests {
 
     #[contractimpl]
     impl RegistrationStub {
+        /// Every scout counts as verified for the Pro/Elite re-check (#1608).
+        pub fn is_scout_verified(_env: Env, _wallet: Address) -> bool {
+            true
+        }
+
+        /// Every player counts as pending erasure so purge tests run (#1807).
+        pub fn is_erasure_authorized(_env: Env, _player_id: u64) -> bool {
+            true
+        }
+
+        /// Wiring handshake (#1610): report the kind of contract this stub stands in for.
+        pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+            soroban_sdk::Symbol::new(&env, "registration")
+        }
+
+        pub fn version(env: Env) -> soroban_sdk::String {
+            soroban_sdk::String::from_str(&env, "2.0.0")
+        }
+
         pub fn get_scout_by_wallet(
             env: Env,
             wallet: Address,
@@ -3349,6 +4021,8 @@ mod tests {
                     verified_at: None,
                     evidence_ref: None,
                     method: None,
+                    revoked_at: None,
+                    revoked_reason: None,
                 },
                 registered_at: 0,
             }
@@ -3367,6 +4041,15 @@ mod tests {
 
     #[contractimpl]
     impl ProgressStub {
+        /// Wiring handshake (#1610): report the kind of contract this stub stands in for.
+        pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+            soroban_sdk::Symbol::new(&env, "progress")
+        }
+
+        pub fn version(env: Env) -> soroban_sdk::String {
+            soroban_sdk::String::from_str(&env, "2.0.0")
+        }
+
         pub fn get_level(_env: Env, _player_id: u64) -> scoutchain_shared_types::ProgressLevel {
             scoutchain_shared_types::ProgressLevel::Unverified
         }
@@ -3379,6 +4062,15 @@ mod tests {
 
     #[contractimpl]
     impl LevelSyncStub {
+        /// Wiring handshake (#1610): report the kind of contract this stub stands in for.
+        pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+            soroban_sdk::Symbol::new(&env, "registration")
+        }
+
+        pub fn version(env: Env) -> soroban_sdk::String {
+            soroban_sdk::String::from_str(&env, "2.0.0")
+        }
+
         pub fn set_player_level(
             _env: Env,
             _player_id: u64,
@@ -3403,9 +4095,11 @@ mod tests {
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
+        let contract_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), default_fees()),
+        );
         let client = ScoutAccessContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &xlm, &default_fees());
         (env, admin, xlm, contract_id, client)
     }
 
@@ -3421,31 +4115,209 @@ mod tests {
         (env, admin, xlm, contract_id, client)
     }
 
+    // #1690 — trial-offer listing regressions. Use the existing setup and the
+    // public migration entrypoint to seed large indices without creating 21
+    // subscriptions/escrows solely for a read-only listing test.
+    fn seed_trial_offers_for_listing(
+        env: &Env,
+        client: &ScoutAccessContractClient<'static>,
+        player_id: u64,
+        count: u32,
+    ) {
+        client.open_migration_window();
+        for i in 1..=count {
+            let offer = TrialOffer {
+                player_id,
+                scout: Address::generate(env),
+                details_hash: String::from_str(
+                    env,
+                    "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB",
+                ),
+                logged_at: 1_000 + u64::from(i),
+            };
+            client.admin_seed_trial_offer(&player_id, &i, &offer, &None);
+        }
+        client.close_migration_window();
+    }
+
+    #[test]
+    fn test_trial_offer_lists_empty_for_player_without_offers() {
+        let (_env, _, _, _, client) = setup();
+        assert_eq!(client.get_all_trial_offers(&42u64).len(), 0);
+        assert_eq!(client.get_player_trial_offers(&42u64).len(), 0);
+    }
+
+    #[test]
+    fn test_trial_offer_lists_three_in_index_order() {
+        let (env, _, _, _, client) = setup();
+        seed_trial_offers_for_listing(&env, &client, 7, 3);
+        let all = client.get_all_trial_offers(&7u64);
+        let player = client.get_player_trial_offers(&7u64);
+        assert_eq!(all.len(), 3);
+        assert_eq!(player.len(), 3);
+        for i in 1..=3u32 {
+            let expected = client.get_trial_offer(&7u64, &i);
+            assert_eq!(all.get(i - 1).unwrap().scout, expected.scout);
+            assert_eq!(player.get(i - 1).unwrap().logged_at, expected.logged_at);
+        }
+    }
+
+    #[test]
+    fn test_trial_offer_lists_cap_only_global_result_at_twenty() {
+        let (env, _, _, _, client) = setup();
+        seed_trial_offers_for_listing(&env, &client, 7, 21);
+        let all = client.get_all_trial_offers(&7u64);
+        let player = client.get_player_trial_offers(&7u64);
+        assert_eq!(all.len(), 20);
+        assert_eq!(player.len(), 21);
+        assert_eq!(client.get_trial_count(&7u64), 21);
+        for i in 1..=20u32 {
+            assert_eq!(all.get(i - 1).unwrap().logged_at, 1_000 + u64::from(i));
+            assert_eq!(
+                all.get(i - 1).unwrap().scout,
+                player.get(i - 1).unwrap().scout
+            );
+        }
+        assert_eq!(player.get(20).unwrap().logged_at, 1_021);
+    }
+
+    #[test]
+    fn test_trial_offer_logged_fields_match_both_lists_and_event() {
+        let (env, admin, token, contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        mint_token(&env, &token, &admin, &scout, 100_000_000);
+        client.subscribe(&scout, &SubscriptionTier::Elite);
+        client.pay_to_contact(&scout, &1u64);
+        let details = String::from_str(&env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB");
+        let timestamp = env.ledger().timestamp();
+        assert_eq!(client.log_trial_offer(&scout, &1u64, &details), 1);
+        // `events().all()` only covers the latest invocation, so check the
+        // event before the getter calls below.
+        assert_eq!(
+            scoutchain_shared_types::testutils::count_events(
+                &env,
+                "trial_offer_logged",
+                Some(&contract_id),
+            ),
+            1
+        );
+        for offers in [
+            client.get_player_trial_offers(&1u64),
+            client.get_all_trial_offers(&1u64),
+        ] {
+            assert_eq!(offers.len(), 1);
+            let offer = offers.get(0).unwrap();
+            assert_eq!(offer.scout, scout);
+            assert_eq!(offer.details_hash, details);
+            assert_eq!(offer.logged_at, timestamp);
+            assert_eq!(offer.player_id, 1);
+        }
+    }
+
+    #[test]
+    fn test_trial_offer_lists_include_different_scouts_for_same_player() {
+        let (env, _, _, _, client) = setup();
+        seed_trial_offers_for_listing(&env, &client, 7, 3);
+        let offers = client.get_player_trial_offers(&7u64);
+        assert_ne!(offers.get(0).unwrap().scout, offers.get(1).unwrap().scout);
+        assert_ne!(offers.get(1).unwrap().scout, offers.get(2).unwrap().scout);
+        assert_eq!(client.get_all_trial_offers(&7u64).len(), 3);
+    }
+
+    #[test]
+    fn test_trial_offer_list_preserves_logged_fields_and_public_getter() {
+        let (env, _, _, _, client) = setup();
+        seed_trial_offers_for_listing(&env, &client, 7, 3);
+        let offers = client.get_player_trial_offers(&7u64);
+        for i in 1..=3u32 {
+            let offer = offers.get(i - 1).unwrap();
+            let stored = client.get_trial_offer(&7u64, &i);
+            assert_eq!(offer.player_id, 7);
+            assert_eq!(offer.scout, stored.scout);
+            assert_eq!(offer.details_hash, stored.details_hash);
+            assert_eq!(offer.logged_at, stored.logged_at);
+            assert_eq!(offer.logged_at, 1_000 + u64::from(i));
+        }
+    }
+
+    // #1694 — admin-only recovery and read-back remain metadata-preserving.
+    #[test]
+    fn test_restore_subscription_record_succeeds_and_emits_event() {
+        let (env, admin, token, contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        mint_token(&env, &token, &admin, &scout, 20_000_000);
+        client.subscribe(&scout, &SubscriptionTier::Basic);
+        client.restore_subscription_record(&scout);
+        assert_eq!(
+            scoutchain_shared_types::testutils::count_events(
+                &env,
+                "subscription_record_restored",
+                Some(&contract_id),
+            ),
+            1
+        );
+        assert_eq!(client.get_subscription(&scout).scout, scout);
+    }
+
+    #[test]
+    fn test_restore_subscription_record_rejects_absent_wallet() {
+        let (env, _, _, _, client) = setup();
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_restore_subscription_record(&stranger),
+            Err(Ok(ScoutAccessError::SubscriptionRecordEvicted))
+        );
+    }
+
+    #[test]
+    fn test_restore_subscription_record_requires_admin_auth() {
+        let (env, admin, token, _, client) = setup();
+        let scout = Address::generate(&env);
+        mint_token(&env, &token, &admin, &scout, 20_000_000);
+        client.subscribe(&scout, &SubscriptionTier::Basic);
+        env.mock_auths(&[]);
+        assert!(client.try_restore_subscription_record(&scout).is_err());
+    }
+
+    #[test]
+    fn test_restore_subscription_record_preserves_tier_and_expiry() {
+        let (env, admin, token, _, client) = setup();
+        let scout = Address::generate(&env);
+        mint_token(&env, &token, &admin, &scout, 20_000_000);
+        client.subscribe(&scout, &SubscriptionTier::Basic);
+        let before = client.get_subscription(&scout);
+        client.restore_subscription_record(&scout);
+        let after = client.get_subscription(&scout);
+        assert_eq!(after.tier, before.tier);
+        assert_eq!(after.expires_at, before.expires_at);
+        assert_eq!(after.subscribed_at, before.subscribed_at);
+    }
+
     #[test]
     fn test_initialize_event() {
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
 
-        client.initialize(&admin, &xlm, &default_fees());
+        let contract_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), default_fees()),
+        );
+        let client = ScoutAccessContractClient::new(&env, &contract_id);
 
         assert_eq!(
             env.events().all().filter_by_contract(&contract_id),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractInitialized {
+                    admin: admin.clone(),
+                };
                 (
                     contract_id.clone(),
-                    (
-                        Symbol::new(&env, crate::events::CONTRACT_INITIALIZED),
-                        admin.clone()
-                    )
-                        .into_val(&env),
-                    admin.clone().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
 
         let res = client.try_initialize(&admin, &xlm, &default_fees());
@@ -3465,50 +4337,66 @@ mod tests {
 
     #[test]
     fn test_initialize_accepts_real_token_contract() {
-        // A registered SAC exposes decimals() and must pass the probe.
+        // A registered SAC exposes decimals() and must pass the probe, so the
+        // constructor succeeds and the contract is initialized on deploy.
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
+        let contract_id = env.register(ScoutAccessContract, (admin, xlm, default_fees()));
         let client = ScoutAccessContractClient::new(&env, &contract_id);
+        assert!(client.health().initialized);
+    }
 
-        let res = client.try_initialize(&admin, &xlm, &default_fees());
-        assert!(res.is_ok(), "real token contract should be accepted");
+    /// Run the constructor's decimals() probe against `token` inside a real
+    /// scout_access contract context.
+    fn probe_xlm_token(env: &Env, token: &Address) -> Result<(), ScoutAccessError> {
+        let admin = Address::generate(env);
+        let xlm = create_token(env, &admin);
+        let contract_id = env.register(ScoutAccessContract, (admin, xlm, default_fees()));
+        env.as_contract(&contract_id, || {
+            ScoutAccessContract::require_xlm_decimals(env, token)
+        })
     }
 
     #[test]
     fn test_initialize_rejects_plain_account_as_xlm_token() {
         // A generated Address is a plain account, not a contract. The
-        // decimals() probe must fail and initialize must return InvalidInput
-        // with no storage side effects.
+        // decimals() probe must fail with InvalidInput.
         let env = Env::default();
         env.mock_all_auths();
-        let admin = Address::generate(&env);
         let not_a_token = Address::generate(&env);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
-
-        let res = client.try_initialize(&admin, &not_a_token, &default_fees());
-        assert_eq!(res, Err(Ok(ScoutAccessError::InvalidInput)));
-        assert!(!client.health().initialized);
+        assert_eq!(
+            probe_xlm_token(&env, &not_a_token),
+            Err(ScoutAccessError::InvalidInput)
+        );
     }
 
     #[test]
     fn test_initialize_rejects_non_token_contract_as_xlm_token() {
         // A registered contract that does not expose decimals() must also be
-        // rejected. We register a fresh contract (the scout_access contract
-        // itself) which has no decimals() method.
+        // rejected. Another scout_access instance has no decimals() method.
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
-        let not_a_token = env.register(ScoutAccessContract, ());
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
+        let xlm = create_token(&env, &admin);
+        let not_a_token = env.register(ScoutAccessContract, (admin, xlm, default_fees()));
+        assert_eq!(
+            probe_xlm_token(&env, &not_a_token),
+            Err(ScoutAccessError::InvalidInput)
+        );
+    }
 
-        let res = client.try_initialize(&admin, &not_a_token, &default_fees());
-        assert_eq!(res, Err(Ok(ScoutAccessError::InvalidInput)));
-        assert!(!client.health().initialized);
+    /// The constructor refuses to deploy with a non-token payment address, so
+    /// a misconfigured contract can never exist.
+    #[test]
+    #[should_panic]
+    fn test_constructor_rejects_plain_account_as_xlm_token() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let not_a_token = Address::generate(&env);
+        env.register(ScoutAccessContract, (admin, not_a_token, default_fees()));
     }
 
     #[test]
@@ -3541,20 +4429,30 @@ mod tests {
             events,
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "fee_config_updated"), _admin.clone(),).into_val(&env),
-                    (old_config.clone(), new_fees.clone()).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
+                {
+                    let e = crate::events::FeeConfigUpdated {
+                        admin: _admin.clone(),
+                        old_config: old_config.clone(),
+                        new_config: new_fees.clone(),
+                    };
                     (
-                        Symbol::new(&env, "fee_config_delay_bypassed"),
-                        _admin.clone(),
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    (old_config, new_fees.clone()).into_val(&env)
-                )
+                },
+                {
+                    let e = crate::events::FeeConfigDelayBypassed {
+                        admin: _admin.clone(),
+                        old_config,
+                        new_config: new_fees.clone(),
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                }
             ]
         );
 
@@ -3619,16 +4517,31 @@ mod tests {
             emitted,
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "subscription_created"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Basic, sub.subscribed_at, sub.expires_at).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "scout_subscribed"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Basic, default_fees().basic_sub_stroops).into_val(&env)
-                )
+                {
+                    let e = crate::events::SubscriptionCreated {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Basic,
+                        subscribed_at: sub.subscribed_at,
+                        expires_at: sub.expires_at,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                },
+                {
+                    let e = crate::events::ScoutSubscribed {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Basic,
+                        fee_paid: default_fees().basic_sub_stroops,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                }
             ]
         );
     }
@@ -3649,16 +4562,31 @@ mod tests {
             emitted,
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "subscription_created"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Pro, sub.subscribed_at, sub.expires_at).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "scout_subscribed"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Pro, default_fees().pro_sub_stroops).into_val(&env)
-                )
+                {
+                    let e = crate::events::SubscriptionCreated {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Pro,
+                        subscribed_at: sub.subscribed_at,
+                        expires_at: sub.expires_at,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                },
+                {
+                    let e = crate::events::ScoutSubscribed {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Pro,
+                        fee_paid: default_fees().pro_sub_stroops,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                }
             ]
         );
     }
@@ -3739,24 +4667,30 @@ mod tests {
             env.events().all().filter_by_contract(&contract_id),
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
+                {
+                    let e = crate::events::EvidenceAccessGranted {
+                        scout: scout.clone(),
+                        player_id: 42u64,
+                        tier: SubscriptionTier::Elite,
+                    };
                     (
-                        Symbol::new(&env, crate::events::EVIDENCE_ACCESS_GRANTED),
-                        scout.clone()
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    (42u64, SubscriptionTier::Elite).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
+                },
+                {
+                    let e = crate::events::PlayerContacted {
+                        scout: scout.clone(),
+                        player_id: 42u64,
+                        fee_paid: default_fees().contact_fee_stroops,
+                    };
                     (
-                        Symbol::new(&env, crate::events::PLAYER_CONTACTED),
-                        scout.clone()
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    (42u64, default_fees().contact_fee_stroops).into_val(&env)
-                )
+                }
             ]
         );
     }
@@ -3848,8 +4782,6 @@ mod tests {
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
         let fees = FeeConfig {
             contact_fee_stroops: 100_000,
             basic_sub_stroops: 1_000_000,
@@ -3860,7 +4792,11 @@ mod tests {
             trial_offer_escrow_stroops: 500_000,
             trial_offer_expiry_secs: 3_600,
         };
-        client.initialize(&admin, &xlm, &fees);
+        let contract_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), fees.clone()),
+        );
+        let client = ScoutAccessContractClient::new(&env, &contract_id);
         client.set_registration_contract(&env.register(RegistrationStub, ()));
         wire_progress_stub(&env, &client);
 
@@ -3885,8 +4821,6 @@ mod tests {
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
         let fees = FeeConfig {
             contact_fee_stroops: 100_000,
             basic_sub_stroops: 1_000_000,
@@ -3897,7 +4831,11 @@ mod tests {
             trial_offer_escrow_stroops: 500_000,
             trial_offer_expiry_secs: 3_600,
         };
-        client.initialize(&admin, &xlm, &fees);
+        let contract_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), fees.clone()),
+        );
+        let client = ScoutAccessContractClient::new(&env, &contract_id);
         client.set_registration_contract(&env.register(RegistrationStub, ()));
 
         let scout = Address::generate(&env);
@@ -3918,8 +4856,6 @@ mod tests {
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
         let period_secs: u64 = 30 * 24 * 60 * 60;
         let fees = FeeConfig {
             contact_fee_stroops: 100_000,
@@ -3931,7 +4867,11 @@ mod tests {
             trial_offer_escrow_stroops: 500_000,
             trial_offer_expiry_secs: 3_600,
         };
-        client.initialize(&admin, &xlm, &fees);
+        let contract_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), fees.clone()),
+        );
+        let client = ScoutAccessContractClient::new(&env, &contract_id);
         client.set_registration_contract(&env.register(RegistrationStub, ()));
         wire_progress_stub(&env, &client);
 
@@ -3965,11 +4905,6 @@ mod tests {
     fn test_validate_fee_config_rejects_zero_pro_contact_limit() {
         let env = Env::default();
         env.mock_all_auths();
-        let admin = Address::generate(&env);
-        let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
-
         let bad_fees = FeeConfig {
             contact_fee_stroops: 100_000,
             basic_sub_stroops: 1_000_000,
@@ -3980,8 +4915,8 @@ mod tests {
             trial_offer_escrow_stroops: 500_000,
             trial_offer_expiry_secs: 3_600,
         };
-        let res = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(res, Err(Ok(ScoutAccessError::InvalidInput)));
+        let res = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(res, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
@@ -4270,18 +5205,17 @@ mod tests {
         client.propose_admin(&stale_admin);
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::AdminTransferProposed {
+                    old_admin: old_admin.clone(),
+                    new_admin: stale_admin.clone(),
+                };
                 (
                     contract_id.clone(),
-                    (
-                        Symbol::new(&env, events::ADMIN_TRANSFER_PROPOSED),
-                        old_admin.clone(),
-                    )
-                        .into_val(&env),
-                    stale_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
 
         client.pause_contract();
@@ -4315,18 +5249,17 @@ mod tests {
         client.accept_admin();
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::AdminTransferred {
+                    old_admin: old_admin.clone(),
+                    new_admin: new_admin.clone(),
+                };
                 (
                     contract_id.clone(),
-                    (
-                        Symbol::new(&env, events::ADMIN_TRANSFERRED),
-                        old_admin.clone(),
-                    )
-                        .into_val(&env),
-                    new_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
         env.as_contract(&contract_id, || {
             assert_eq!(
@@ -4404,36 +5337,32 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractPaused {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::CONTRACT_PAUSED),
-                        admin.clone()
-                    )
-                        .into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
 
         client.unpause_contract();
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractUnpaused {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::CONTRACT_UNPAUSED),
-                        admin.clone()
-                    )
-                        .into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -4514,86 +5443,69 @@ mod tests {
     // validate_fee_config tests
     // -------------------------------------------------------------------------
 
-    fn make_contract() -> (Env, Address, Address, ScoutAccessContractClient<'static>) {
-        let env = Env::default();
-        env.mock_all_auths();
-        let admin = Address::generate(&env);
-        let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
-        (env, admin, xlm, client)
-    }
-
     #[test]
     fn test_initialize_zero_contact_fee_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             contact_fee_stroops: 0,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_zero_basic_sub_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             basic_sub_stroops: 0,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_zero_pro_sub_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             pro_sub_stroops: 0,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_zero_elite_sub_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             elite_sub_stroops: 0,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_zero_sub_duration_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             sub_duration_secs: 0,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_negative_fee_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             contact_fee_stroops: -1,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_valid_fee_config_succeeds() {
-        let (_env, admin, xlm, client) = make_contract();
-        let result = client.try_initialize(&admin, &xlm, &default_fees());
+        let result = ScoutAccessContract::validate_fee_config(&default_fees());
         assert!(result.is_ok());
     }
 
@@ -4714,37 +5626,53 @@ mod tests {
     // Issue #822: FeeConfig validation for trial-offer escrow fields
     // -------------------------------------------------------------------------
 
+    /// #1624: boundary tests for the trial escrow / expiry bounds.
+    #[test]
+    fn test_trial_config_bounds() {
+        let ok = |escrow: i128, expiry: u64| {
+            let fees = FeeConfig {
+                trial_offer_escrow_stroops: escrow,
+                trial_offer_expiry_secs: expiry,
+                ..default_fees()
+            };
+            ScoutAccessContract::validate_fee_config(&fees).is_ok()
+        };
+        assert!(ok(MAX_TRIAL_ESCROW_STROOPS, MIN_TRIAL_EXPIRY_SECS));
+        assert!(!ok(MAX_TRIAL_ESCROW_STROOPS + 1, MIN_TRIAL_EXPIRY_SECS));
+        assert!(ok(1, MAX_TRIAL_EXPIRY_SECS));
+        assert!(!ok(1, MAX_TRIAL_EXPIRY_SECS + 1));
+        assert!(!ok(1, MIN_TRIAL_EXPIRY_SECS - 1));
+        assert!(ok(1, MIN_TRIAL_EXPIRY_SECS));
+    }
+
     /// A zero escrow is valid and disables trial offers (#1421).
     #[test]
     fn test_initialize_zero_trial_escrow_disables_trial_offers() {
-        let (_env, admin, xlm, client) = make_contract();
         let fees = FeeConfig {
             trial_offer_escrow_stroops: 0,
             ..default_fees()
         };
-        assert_eq!(client.try_initialize(&admin, &xlm, &fees), Ok(Ok(())));
+        assert_eq!(ScoutAccessContract::validate_fee_config(&fees), Ok(()));
     }
 
     #[test]
     fn test_initialize_zero_trial_expiry_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             trial_offer_expiry_secs: 0,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
     fn test_initialize_negative_trial_escrow_returns_invalid_input() {
-        let (_env, admin, xlm, client) = make_contract();
         let bad_fees = FeeConfig {
             trial_offer_escrow_stroops: -1,
             ..default_fees()
         };
-        let result = client.try_initialize(&admin, &xlm, &bad_fees);
-        assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
+        let result = ScoutAccessContract::validate_fee_config(&bad_fees);
+        assert_eq!(result, Err(ScoutAccessError::InvalidInput));
     }
 
     #[test]
@@ -5001,14 +5929,16 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events.filter_by_contract(&contract_id),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractPaused {
+                    admin: admin.clone(),
+                };
                 (
                     contract_id.clone(),
-                    (Symbol::new(&env, "contract_paused"), admin.clone()).into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
 
         // Verify contract is actually paused
@@ -5096,7 +6026,7 @@ mod tests {
     #[test]
     fn test_set_progress_contract_emits_event() {
         let (env, _admin, _xlm, contract_id, client) = setup();
-        let progress_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
 
         client.set_progress_contract(&progress_addr);
 
@@ -5107,25 +6037,30 @@ mod tests {
             env.events().all().filter_by_contract(&contract_id),
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
+                {
+                    let e = crate::events::ProgressContractUpdated {
+                        admin: _admin.clone(),
+                        progress_contract: progress_addr.clone(),
+                    };
                     (
-                        Symbol::new(&env, crate::events::PROGRESS_CONTRACT_UPDATED),
-                        _admin.clone(),
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    progress_addr.clone().into_val(&env),
-                ),
-                (
-                    contract_id.clone(),
+                },
+                {
+                    let e = crate::events::WiringUpdated {
+                        admin: _admin.clone(),
+                        link: Symbol::new(&env, "progress_contract"),
+                        new_address: progress_addr.clone(),
+                        new_epoch: 1u32,
+                    };
                     (
-                        Symbol::new(&env, crate::events::WIRING_UPDATED),
-                        _admin.clone(),
-                        Symbol::new(&env, "progress_contract"),
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    (progress_addr.clone(), 1u32).into_val(&env),
-                )
+                }
             ]
         );
     }
@@ -5133,8 +6068,8 @@ mod tests {
     #[test]
     fn test_update_progress_contract_is_alias_for_set() {
         let (env, _admin, _xlm, contract_id, client) = setup();
-        let first = Address::generate(&env);
-        let second = Address::generate(&env);
+        let first = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
+        let second = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
 
         client.set_progress_contract(&first);
         client.update_progress_contract(&second);
@@ -5159,7 +6094,7 @@ mod tests {
 
         assert_eq!(client.get_progress_contract(), None);
 
-        let progress_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_addr);
         assert_eq!(client.get_progress_contract(), Some(progress_addr));
     }
@@ -5180,8 +6115,8 @@ mod tests {
     fn test_get_wiring_state_reflects_both_links_and_bumps_epoch() {
         let (env, _admin, _xlm, _contract_id, client) = setup_unwired();
 
-        let progress_addr = Address::generate(&env);
-        let reg_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
+        let reg_addr = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
         client.set_progress_contract(&progress_addr);
         client.set_registration_contract(&reg_addr);
 
@@ -5194,7 +6129,7 @@ mod tests {
 
         // Freely re-settable — no first-call-only guard on either link — and
         // a second call must bump the epoch again, not reset it.
-        let new_progress_addr = Address::generate(&env);
+        let new_progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&new_progress_addr);
         assert_eq!(
             client.get_wiring_state().progress_contract.epoch,
@@ -5206,7 +6141,7 @@ mod tests {
     #[test]
     fn test_set_registration_contract_emits_wiring_updated_event() {
         let (env, _admin, _xlm, contract_id, client) = setup_unwired();
-        let reg_addr = Address::generate(&env);
+        let reg_addr = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
 
         client.set_registration_contract(&reg_addr);
 
@@ -5214,25 +6149,30 @@ mod tests {
             env.events().all().filter_by_contract(&contract_id),
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
+                {
+                    let e = crate::events::RegistrationContractUpdated {
+                        admin: _admin.clone(),
+                        registration_contract: reg_addr.clone(),
+                    };
                     (
-                        Symbol::new(&env, crate::events::REGISTRATION_CONTRACT_UPDATED),
-                        _admin.clone(),
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    reg_addr.clone().into_val(&env),
-                ),
-                (
-                    contract_id.clone(),
+                },
+                {
+                    let e = crate::events::WiringUpdated {
+                        admin: _admin.clone(),
+                        link: Symbol::new(&env, "registration_contract"),
+                        new_address: reg_addr,
+                        new_epoch: 1u32,
+                    };
                     (
-                        Symbol::new(&env, crate::events::WIRING_UPDATED),
-                        _admin.clone(),
-                        Symbol::new(&env, "registration_contract"),
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    (reg_addr, 1u32).into_val(&env),
-                )
+                }
             ]
         );
     }
@@ -5254,25 +6194,28 @@ mod tests {
         env.mock_all_auths();
 
         // --- deploy verification contract ---
-        let ver_id = env.register(VerificationContract, ());
-        let ver_client = VerificationContractClient::new(&env, &ver_id);
         let ver_admin = Address::generate(&env);
-        ver_client.initialize(&ver_admin);
+        let ver_id = env.register(VerificationContract, (ver_admin.clone(),));
+        let ver_client = VerificationContractClient::new(&env, &ver_id);
+        ver_client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
 
         // --- deploy progress contract ---
-        let progress_id = env.register(ProgressContract, ());
-        let progress_client = ProgressContractClient::new(&env, &progress_id);
         let progress_admin = Address::generate(&env);
-        progress_client.initialize(&progress_admin);
+        let progress_id = env.register(ProgressContract, (progress_admin.clone(),));
+        let progress_client = ProgressContractClient::new(&env, &progress_id);
         progress_client.set_verification_contract(&ver_id);
         progress_client.set_registration_contract(&env.register(LevelSyncStub, ()));
 
         // --- deploy scout_access contract ---
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let scout_access_id = env.register(ScoutAccessContract, ());
+        let scout_access_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), default_fees()),
+        );
         let client = ScoutAccessContractClient::new(&env, &scout_access_id);
-        client.initialize(&admin, &xlm, &default_fees());
         client.set_registration_contract(&env.register(RegistrationStub, ()));
 
         // Wire scout_access → progress
@@ -5374,25 +6317,28 @@ mod tests {
         env.mock_all_auths();
 
         // --- deploy verification contract ---
-        let ver_id = env.register(VerificationContract, ());
-        let ver_client = VerificationContractClient::new(&env, &ver_id);
         let ver_admin = Address::generate(&env);
-        ver_client.initialize(&ver_admin);
+        let ver_id = env.register(VerificationContract, (ver_admin.clone(),));
+        let ver_client = VerificationContractClient::new(&env, &ver_id);
+        ver_client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
 
         // --- deploy progress contract ---
-        let progress_id = env.register(ProgressContract, ());
-        let progress_client = ProgressContractClient::new(&env, &progress_id);
         let progress_admin = Address::generate(&env);
-        progress_client.initialize(&progress_admin);
+        let progress_id = env.register(ProgressContract, (progress_admin.clone(),));
+        let progress_client = ProgressContractClient::new(&env, &progress_id);
         progress_client.set_verification_contract(&ver_id);
         progress_client.set_registration_contract(&env.register(LevelSyncStub, ()));
 
         // --- deploy scout_access contract ---
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let scout_access_id = env.register(ScoutAccessContract, ());
+        let scout_access_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), default_fees()),
+        );
         let client = ScoutAccessContractClient::new(&env, &scout_access_id);
-        client.initialize(&admin, &xlm, &default_fees());
         client.set_registration_contract(&env.register(RegistrationStub, ()));
 
         // Wire scout_access → progress
@@ -5632,16 +6578,31 @@ mod tests {
             emitted,
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "subscription_created"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Elite, sub.subscribed_at, sub.expires_at).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "scout_subscribed"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Elite, default_fees().elite_sub_stroops).into_val(&env)
-                )
+                {
+                    let e = crate::events::SubscriptionCreated {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Elite,
+                        subscribed_at: sub.subscribed_at,
+                        expires_at: sub.expires_at,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                },
+                {
+                    let e = crate::events::ScoutSubscribed {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Elite,
+                        fee_paid: default_fees().elite_sub_stroops,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                }
             ]
         );
         // Event includes scout, tier, and expiry (acceptance criteria #462)
@@ -5676,16 +6637,31 @@ mod tests {
             emitted,
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "subscription_renewed"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Basic, sub.subscribed_at, sub.expires_at).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "scout_subscribed"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Basic, default_fees().basic_sub_stroops).into_val(&env)
-                )
+                {
+                    let e = crate::events::SubscriptionRenewed {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Basic,
+                        subscribed_at: sub.subscribed_at,
+                        expires_at: sub.expires_at,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                },
+                {
+                    let e = crate::events::ScoutSubscribed {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Basic,
+                        fee_paid: default_fees().basic_sub_stroops,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                }
             ]
         );
     }
@@ -5708,16 +6684,31 @@ mod tests {
             emitted,
             soroban_sdk::vec![
                 &env,
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "subscription_created"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Pro, sub.subscribed_at, sub.expires_at).into_val(&env)
-                ),
-                (
-                    contract_id.clone(),
-                    (Symbol::new(&env, "scout_subscribed"), scout.clone()).into_val(&env),
-                    (SubscriptionTier::Pro, default_fees().pro_sub_stroops).into_val(&env)
-                )
+                {
+                    let e = crate::events::SubscriptionCreated {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Pro,
+                        subscribed_at: sub.subscribed_at,
+                        expires_at: sub.expires_at,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                },
+                {
+                    let e = crate::events::ScoutSubscribed {
+                        scout: scout.clone(),
+                        tier: SubscriptionTier::Pro,
+                        fee_paid: default_fees().pro_sub_stroops,
+                    };
+                    (
+                        contract_id.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
+                    )
+                }
             ]
         );
     }
@@ -6109,13 +7100,15 @@ mod tests {
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let xlm = create_token(&env, &admin);
-        let contract_id = env.register(ScoutAccessContract, ());
-        let client = ScoutAccessContractClient::new(&env, &contract_id);
         let fees = FeeConfig {
             pro_contact_limit: 1,
             ..default_fees()
         };
-        client.initialize(&admin, &xlm, &fees);
+        let contract_id = env.register(
+            ScoutAccessContract,
+            (admin.clone(), xlm.clone(), fees.clone()),
+        );
+        let client = ScoutAccessContractClient::new(&env, &contract_id);
         client.set_registration_contract(&env.register(RegistrationStub, ()));
 
         let scout = Address::generate(&env);
@@ -6536,18 +7529,17 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::AutoRenewSet {
+                    scout: scout.clone(),
+                    enabled: true,
+                };
                 (
                     contract_id.clone(),
-                    (
-                        Symbol::new(&env, crate::events::AUTO_RENEW_SET),
-                        scout.clone()
-                    )
-                        .into_val(&env),
-                    true.into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
         assert!(client.get_auto_renew(&scout));
 
@@ -6729,6 +7721,427 @@ mod tests {
                     .persistent()
                     .has(&DataKey::TrialEscrow(1u64, index)),
                 "TrialEscrow must still be present after advancing past the old default TTL"
+            );
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // #1689: fee-configuration proposal cancellation regression coverage
+    // -------------------------------------------------------------------------
+    fn increased_fee_proposal() -> FeeConfig {
+        let mut proposed = default_fees();
+        proposed.contact_fee_stroops += 100_000;
+        proposed
+    }
+
+    #[test]
+    fn cancel_fee_config_existing_proposal_clears_pending_and_blocks_activation() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        client.propose_fee_config(&increased_fee_proposal());
+        env.as_contract(&client.address, || {
+            assert!(env.storage().persistent().has(&DataKey::PendingFeeConfig));
+        });
+        client.cancel_fee_config_proposal();
+        env.as_contract(&client.address, || {
+            assert!(!env.storage().persistent().has(&DataKey::PendingFeeConfig));
+        });
+        assert_eq!(
+            client.try_activate_fee_config(),
+            Err(Ok(ScoutAccessError::NoPendingFeeConfig))
+        );
+    }
+
+    #[test]
+    fn cancel_fee_config_without_proposal_returns_no_pending() {
+        let (_env, _admin, _xlm, _contract_id, client) = setup();
+        assert_eq!(
+            client.try_cancel_fee_config_proposal(),
+            Err(Ok(ScoutAccessError::NoPendingFeeConfig))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn cancel_fee_config_non_admin_cannot_authorize() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        client.propose_fee_config(&increased_fee_proposal());
+        // No matching admin authorization is available for this invocation.
+        env.mock_auths(&[]);
+        client.cancel_fee_config_proposal();
+    }
+
+    #[test]
+    fn cancel_fee_config_emits_admin_attributed_event() {
+        let (env, admin, _xlm, contract_id, client) = setup();
+        client.propose_fee_config(&increased_fee_proposal());
+        client.cancel_fee_config_proposal();
+        assert_eq!(
+            env.events().all().filter_by_contract(&contract_id),
+            soroban_sdk::vec![
+                &env,
+                (
+                    contract_id,
+                    (Symbol::new(&env, "fee_config_proposal_cancelled"), admin).into_val(&env),
+                    ().into_val(&env),
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_fee_config_allows_a_new_proposal() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        client.propose_fee_config(&increased_fee_proposal());
+        client.cancel_fee_config_proposal();
+        client.propose_fee_config(&increased_fee_proposal());
+        env.as_contract(&client.address, || {
+            assert!(env.storage().persistent().has(&DataKey::PendingFeeConfig));
+        });
+    }
+
+    #[test]
+    fn cancel_fee_config_does_not_change_active_fees() {
+        let (_env, _admin, _xlm, _contract_id, client) = setup();
+        let original = client.get_fee_config();
+        client.propose_fee_config(&increased_fee_proposal());
+        client.cancel_fee_config_proposal();
+        assert_eq!(
+            client.get_fee_config().contact_fee_stroops,
+            original.contact_fee_stroops
+        );
+        assert_eq!(
+            client.get_fee_config().basic_sub_stroops,
+            original.basic_sub_stroops
+        );
+        assert_eq!(
+            client.get_fee_config().pro_sub_stroops,
+            original.pro_sub_stroops
+        );
+        assert_eq!(
+            client.get_fee_config().elite_sub_stroops,
+            original.elite_sub_stroops
+        );
+    }
+
+    // ── #1784 / #1785 regression tests ───────────────────────────────────────
+
+    /// Seed `count` trial offers for `player_id` with no escrow so the purge
+    /// escrow-guard does not fire.  Uses the migration window (no subscription
+    /// or escrow funds needed).
+    fn seed_trial_offers_no_escrow(
+        env: &Env,
+        client: &ScoutAccessContractClient<'static>,
+        player_id: u64,
+        count: u32,
+    ) {
+        client.open_migration_window();
+        for i in 1..=count {
+            let offer = TrialOffer {
+                player_id,
+                scout: Address::generate(env),
+                details_hash: String::from_str(
+                    env,
+                    "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB",
+                ),
+                logged_at: 1_000 + u64::from(i),
+            };
+            client.admin_seed_trial_offer(&player_id, &i, &offer, &None);
+        }
+        client.close_migration_window();
+    }
+
+    /// #1784: TrialCounter must survive until the final purge page so that
+    /// offers beyond index 50 are actually removed.
+    #[test]
+    fn test_purge_trial_counter_preserved_across_pages() {
+        let (env, _, _, _, client) = setup();
+        let player_id: u64 = 42;
+
+        // Seed 120 trial offers — several pages needed.
+        seed_trial_offers_no_escrow(&env, &client, player_id, 120);
+        assert_eq!(client.get_trial_count(&player_id), 120);
+
+        // Page 1: cursor=0 → processes indices 1..=PURGE_PAGE_SIZE.
+        let (c1, more1) = client.purge_player_data(&player_id, &0u32);
+        assert_eq!(c1, PURGE_PAGE_SIZE);
+        assert!(more1, "page 1 should report more=true");
+
+        // TrialCounter must still be present so the next call knows the range.
+        assert_eq!(
+            client.get_trial_count(&player_id),
+            120,
+            "TrialCounter must survive page 1"
+        );
+
+        // Remaining pages: the cursor advances monotonically until done.
+        let mut cursor = c1;
+        loop {
+            let (next, more) = client.purge_player_data(&player_id, &cursor);
+            assert!(
+                next >= cursor,
+                "cursor must be monotonically non-decreasing"
+            );
+            cursor = next;
+            if !more {
+                break;
+            }
+            assert_eq!(
+                client.get_trial_count(&player_id),
+                120,
+                "TrialCounter must survive every non-final page"
+            );
+        }
+        assert_eq!(cursor, 120);
+
+        // TrialCounter must be gone on the final page.
+        env.as_contract(&client.address, || {
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::TrialCounter(player_id)),
+                "TrialCounter must be removed on the final page"
+            );
+        });
+
+        // All TrialOffer keys for indices 1..=120 must be gone.
+        // Reading every purged key in one frame exceeds the per-invocation
+        // footprint limit; that limit applies to contract calls, not to this
+        // test-side verification.
+        let _ = env.host().set_invocation_resource_limits(None);
+        env.as_contract(&client.address, || {
+            for idx in 1u32..=120 {
+                assert!(
+                    !env.storage()
+                        .persistent()
+                        .has(&DataKey::TrialOffer(player_id, idx)),
+                    "TrialOffer({player_id}, {idx}) must be removed"
+                );
+            }
+        });
+    }
+
+    /// #1784: cursor is monotonically non-decreasing across all calls.
+    #[test]
+    fn test_purge_cursor_monotonic_no_offers() {
+        let (_, _, _, _, client) = setup();
+        let player_id: u64 = 99;
+
+        // Player with no offers at all — single call must complete.
+        let (c, more) = client.purge_player_data(&player_id, &0u32);
+        assert!(!more);
+        assert_eq!(c, 0);
+    }
+
+    /// #1785: EvidenceAccessGrant and EvidenceAccessGrantPage keys must be
+    /// removed by purge_player_data, and has_evidence_access must return false.
+    #[test]
+    fn test_purge_removes_evidence_access_grants() {
+        let (env, _, xlm, _, client) = setup();
+        let player_id: u64 = 7;
+
+        // Create 3 scouts, each paying to contact the player (which writes
+        // EvidenceAccessGrant and EvidenceAccessGrantPage records).
+        let scouts: soroban_sdk::Vec<Address> = (0..3)
+            .map(|_| {
+                let scout = Address::generate(&env);
+                mint_token(&env, &xlm, &Address::generate(&env), &scout, 50_000_000);
+                client.subscribe(&scout, &SubscriptionTier::Elite);
+                client.pay_to_contact(&scout, &player_id);
+                scout
+            })
+            .collect::<std::vec::Vec<_>>()
+            .into_iter()
+            .fold(soroban_sdk::Vec::new(&env), |mut acc, s| {
+                acc.push_back(s);
+                acc
+            });
+
+        // Confirm grants were written.
+        for i in 0..scouts.len() {
+            let scout = scouts.get(i).unwrap();
+            assert!(
+                client.has_evidence_access(&player_id, &scout),
+                "grant must exist before purge"
+            );
+        }
+
+        // Run purge to completion.
+        let mut cursor: u32 = 0;
+        loop {
+            let (next, more) = client.purge_player_data(&player_id, &cursor);
+            assert!(next >= cursor, "cursor must not decrease");
+            cursor = next;
+            if !more {
+                break;
+            }
+        }
+
+        // All grants must be gone.
+        for i in 0..scouts.len() {
+            let scout = scouts.get(i).unwrap();
+            assert!(
+                !client.has_evidence_access(&player_id, &scout),
+                "has_evidence_access must be false after purge"
+            );
+            env.as_contract(&client.address, || {
+                assert!(
+                    !env.storage()
+                        .persistent()
+                        .has(&DataKey::EvidenceAccessGrant(player_id, scout.clone())),
+                    "EvidenceAccessGrant key must be removed"
+                );
+            });
+        }
+
+        // EvidenceAccessGrantCount must be gone.
+        env.as_contract(&client.address, || {
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::EvidenceAccessGrantCount(player_id)),
+                "EvidenceAccessGrantCount must be removed on final page"
+            );
+            // EvidenceAccessGrantPage(player_id, 0) must be gone.
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::EvidenceAccessGrantPage(player_id, 0)),
+                "EvidenceAccessGrantPage must be removed"
+            );
+        });
+    }
+
+    /// #1785 + #1784 combined: player with 120 trial offers AND multiple
+    /// evidence access grants — full multi-page purge removes everything.
+    #[test]
+    fn test_purge_full_multi_page_offers_and_grants() {
+        let (env, _, xlm, _, client) = setup();
+        let player_id: u64 = 11;
+
+        // Seed 120 trial offers (no escrow).
+        seed_trial_offers_no_escrow(&env, &client, player_id, 120);
+
+        // Create 2 scouts with grants.
+        let mut scouts_with_grants = soroban_sdk::Vec::<Address>::new(&env);
+        for _ in 0..2u32 {
+            let scout = Address::generate(&env);
+            mint_token(&env, &xlm, &Address::generate(&env), &scout, 50_000_000);
+            client.subscribe(&scout, &SubscriptionTier::Elite);
+            client.pay_to_contact(&scout, &player_id);
+            scouts_with_grants.push_back(scout);
+        }
+
+        // Drive purge to completion, checking cursor monotonicity.
+        let mut cursor: u32 = 0;
+        let mut calls: u32 = 0;
+        loop {
+            let (next, more) = client.purge_player_data(&player_id, &cursor);
+            assert!(
+                next >= cursor,
+                "cursor must be monotonically non-decreasing"
+            );
+            cursor = next;
+            calls += 1;
+            if !more {
+                break;
+            }
+            assert!(calls < 20, "purge took unexpectedly many calls");
+        }
+
+        // All TrialOffer keys gone.
+        // Reading every purged key in one frame exceeds the per-invocation
+        // footprint limit; that limit applies to contract calls, not to this
+        // test-side verification.
+        let _ = env.host().set_invocation_resource_limits(None);
+        env.as_contract(&client.address, || {
+            for idx in 1u32..=120 {
+                assert!(
+                    !env.storage()
+                        .persistent()
+                        .has(&DataKey::TrialOffer(player_id, idx)),
+                    "TrialOffer({player_id}, {idx}) must be removed"
+                );
+            }
+            assert!(
+                !env.storage()
+                    .persistent()
+                    .has(&DataKey::TrialCounter(player_id)),
+                "TrialCounter must be removed"
+            );
+        });
+
+        // All grant keys gone.
+        for i in 0..scouts_with_grants.len() {
+            let scout = scouts_with_grants.get(i).unwrap();
+            assert!(!client.has_evidence_access(&player_id, &scout));
+        }
+        env.as_contract(&client.address, || {
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::EvidenceAccessGrantCount(player_id)),);
+        });
+    }
+
+    /// #1785: ScoutTrialOffers back-references are cleaned during purge.
+    #[test]
+    fn test_purge_cleans_scout_trial_offers_backreference() {
+        let (env, _, _, _, client) = setup();
+        let player_id: u64 = 55;
+
+        // Seed 2 offers, each from a distinct scout.
+        client.open_migration_window();
+        let scout_a = Address::generate(&env);
+        let scout_b = Address::generate(&env);
+        for (i, scout) in [(1u32, &scout_a), (2u32, &scout_b)] {
+            let offer = TrialOffer {
+                player_id,
+                scout: scout.clone(),
+                details_hash: String::from_str(
+                    &env,
+                    "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB",
+                ),
+                logged_at: 1_000 + u64::from(i),
+            };
+            client.admin_seed_trial_offer(&player_id, &i, &offer, &None);
+        }
+        client.close_migration_window();
+
+        // Purge to completion.
+        let mut cursor = 0u32;
+        loop {
+            let (next, more) = client.purge_player_data(&player_id, &cursor);
+            cursor = next;
+            if !more {
+                break;
+            }
+        }
+
+        // ScoutTrialOffers back-reference for both scouts must be gone.
+        env.as_contract(&client.address, || {
+            let sto_a: Option<soroban_sdk::Vec<(u64, u32)>> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::ScoutTrialOffers(scout_a.clone()));
+            let sto_b: Option<soroban_sdk::Vec<(u64, u32)>> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::ScoutTrialOffers(scout_b.clone()));
+
+            let a_has_ref = sto_a
+                .map(|v| v.iter().any(|(pid, _)| pid == player_id))
+                .unwrap_or(false);
+            let b_has_ref = sto_b
+                .map(|v| v.iter().any(|(pid, _)| pid == player_id))
+                .unwrap_or(false);
+
+            assert!(
+                !a_has_ref,
+                "ScoutTrialOffers for scout_a must not reference purged player"
+            );
+            assert!(
+                !b_has_ref,
+                "ScoutTrialOffers for scout_b must not reference purged player"
             );
         });
     }

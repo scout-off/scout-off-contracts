@@ -21,7 +21,7 @@
  *   npx vitest run examples/updateProfile.integration.test.ts
  */
 import { describe, it, expect } from "vitest";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-base";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { Client as RegistrationClient, networks } from "@scoutchain/bindings-registration";
 import { updateProfile } from "./updateProfile";
 
@@ -64,6 +64,7 @@ describe.skipIf(!hasLiveConfig)("updateProfile (live contract)", () => {
     const readClient = new RegistrationClient({
       ...networks[network],
       rpcUrl: INTEGRATION_RPC_URL as string,
+      allowHttp: (INTEGRATION_RPC_URL as string).startsWith("http://"),
     });
     const assembled = await readClient.get_player({ player_id: playerId });
     const player =

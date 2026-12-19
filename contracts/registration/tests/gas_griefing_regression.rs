@@ -20,10 +20,9 @@ fn setup() -> (Env, RegistrationContractClient<'static>) {
     // ledger entries) would reject that much state, so disable them. The CPU
     // cost budget is asserted separately per test below.
     env.host().set_invocation_resource_limits(None).unwrap();
-    let contract_id = env.register(RegistrationContract, ());
-    let client = RegistrationContractClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
-    client.initialize(&admin);
+    let contract_id = env.register(RegistrationContract, (admin.clone(),));
+    let client = RegistrationContractClient::new(&env, &contract_id);
     (env, client)
 }
 
@@ -134,7 +133,7 @@ fn test_filter_players_pagination_retrieves_all() {
         "page 2 must return the remaining 10 results"
     );
     assert_eq!(page2.next_cursor, 0, "page 2 must indicate no more results");
-    assert_eq!(page2.has_more, false, "page 2 must have has_more=false");
+    assert!(!page2.has_more, "page 2 must have has_more=false");
 
     // Total across both pages = 60.
     let total = page1.profiles.len() + page2.profiles.len();
@@ -142,13 +141,13 @@ fn test_filter_players_pagination_retrieves_all() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: limit=0 returns InvalidInput (no infinite paging)
+// Test 4: limit=0 is clamped to 1 (no infinite paging)
 // ---------------------------------------------------------------------------
 
-/// Regression test for Issue #1407: `limit=0` must return `InvalidInput`
-/// rather than producing a non-advancing cursor that causes infinite paging.
+/// Regression test for Issues #1407 / #1720: `limit=0` is clamped to 1, so
+/// the cursor always advances and paging cannot loop forever.
 #[test]
-fn test_filter_players_limit_zero_rejected() {
+fn test_filter_players_limit_zero_clamped_to_one() {
     let (env, client) = setup();
 
     for _ in 0..5 {
@@ -160,7 +159,7 @@ fn test_filter_players_limit_zero_rejected() {
         );
     }
 
-    let result = client.try_filter_players(
+    let result = client.filter_players(
         &String::from_str(&env, "NG"),
         &String::from_str(&env, "ST"),
         &ProgressLevel::Unverified,
@@ -168,10 +167,8 @@ fn test_filter_players_limit_zero_rejected() {
         &0u32,
     );
 
-    assert!(
-        result.is_err(),
-        "filter_players with limit=0 must return InvalidInput"
-    );
+    assert_eq!(result.profiles.len(), 1, "limit=0 must be clamped to 1");
+    assert!(result.has_more);
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +211,7 @@ fn test_filter_players_has_more_flag() {
         &50u32,
     );
     assert_eq!(page2.profiles.len(), 10);
-    assert_eq!(page2.has_more, false, "last page must have has_more=false");
+    assert!(!page2.has_more, "last page must have has_more=false");
 }
 
 // ---------------------------------------------------------------------------

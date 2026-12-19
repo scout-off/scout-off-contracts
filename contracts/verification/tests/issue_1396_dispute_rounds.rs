@@ -21,6 +21,33 @@ struct RegStub;
 
 #[contractimpl]
 impl RegStub {
+    /// The owner wallet owns player 1, the only player these tests dispute.
+    pub fn get_player_id_by_wallet(env: Env, wallet: Address) -> u64 {
+        let owner: Address = env.storage().persistent().get(&RegStubKey::Owner).unwrap();
+        if wallet == owner {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Every player counts as active for verification's #1622 check.
+    pub fn get_player_status(
+        _env: Env,
+        _player_id: u64,
+    ) -> scoutchain_verification::RegPlayerStatus {
+        scoutchain_verification::RegPlayerStatus::Active
+    }
+
+    /// Wiring handshake (#1610): report the kind of contract this stub stands in for.
+    pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+        soroban_sdk::Symbol::new(&env, "registration")
+    }
+
+    pub fn version(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, "2.0.0")
+    }
+
     pub fn initialize(env: Env, owner: Address) {
         env.storage().persistent().set(&RegStubKey::Owner, &owner);
     }
@@ -61,11 +88,10 @@ const CIDS: [&str; 6] = [
 fn setup() -> (Env, VerificationContractClient<'static>, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(VerificationContract, ());
-    let client = VerificationContractClient::new(&env, &id);
     let admin = Address::generate(&env);
     let player = Address::generate(&env);
-    client.initialize(&admin);
+    let id = env.register(VerificationContract, (admin.clone(),));
+    let client = VerificationContractClient::new(&env, &id);
     let reg_id = env.register(RegStub, ());
     RegStubClient::new(&env, &reg_id).initialize(&player);
     client.set_registration_contract(&reg_id);
@@ -141,7 +167,7 @@ fn open_dispute_cap_enforced() {
     let (env, client, player_wallet, _validator) = setup();
     // Use distinct validators so we do not hit the per-(validator, player)
     // milestone cap of 5 while opening MAX_OPEN_DISPUTES_PER_PLAYER disputes.
-    for i in 0..5usize {
+    for cid in CIDS.iter().take(5) {
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -152,8 +178,8 @@ fn open_dispute_cap_enforced() {
         let idx = client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m"),
-            &String::from_str(&env, CIDS[i]),
+            &String::from_str(&env, "Milestone m"),
+            &String::from_str(&env, cid),
             &None,
         );
         client.dispute_milestone(
@@ -175,7 +201,7 @@ fn open_dispute_cap_enforced() {
     let idx6 = client.approve_milestone(
         &validator,
         &1u64,
-        &String::from_str(&env, "m"),
+        &String::from_str(&env, "Milestone m"),
         &String::from_str(&env, CIDS[5]),
         &None,
     );
