@@ -18,6 +18,20 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 
 ## Unreleased
 
+### Partial fee withdrawal
+
+- **scout_access**: new admin-only `withdraw_fees_amount(to, amount)` withdraws
+  exactly `amount` stroops (`1..=AccumulatedFees`) and leaves the rest in the
+  contract. `amount <= 0` returns `InvalidInput`; `amount > AccumulatedFees`
+  returns `NoFeesToWithdraw`. `withdraw_fees(to)` keeps its "withdraw all"
+  behaviour and now shares the same implementation.
+- **scout_access**: `withdraw_fees` and `withdraw_fees_amount` reject the
+  contract's own address as `to` with `InvalidInput`.
+- **scout_access**: the `fees_withdrawn` event data gains a `remaining: i128`
+  field (the `AccumulatedFees` balance after the withdrawal). Indexers that
+  decode the event data map by field name are unaffected; decoders that expect
+  exactly three fields must accept the new one.
+
 ### Bug fixes (#1784, #1785)
 
 - **scout_access** (#1784): `purge_player_data` now preserves `TrialCounter` until the final

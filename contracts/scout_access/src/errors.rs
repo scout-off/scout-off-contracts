@@ -42,7 +42,8 @@ pub enum ScoutAccessError {
     InsufficientFee = 5,
     /// A fee field is zero or negative, or sub_duration_secs is zero.
     InvalidInput = 15,
-    /// No accumulated fees available to withdraw.
+    /// No accumulated fees available to withdraw, or a partial withdrawal
+    /// (`withdraw_fees_amount`) asked for more than `AccumulatedFees`.
     NoFeesToWithdraw = 16,
 
     // ── Contact & trial offers ──
