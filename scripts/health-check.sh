@@ -58,7 +58,9 @@ try:
     
     init = d.get("initialized", False)
     paused = d.get("paused", False)
-    pay_paused = d.get("pay_to_contact_paused", False)
+    # pay_to_contact_paused is meaningful only for scout_access and is
+    # informational (not an alert). migration_window_open is always false for
+    # registration (N/A), so it can only alert on contracts that have a window.
     mig_open = d.get("migration_window_open", False)
     
     if not init:

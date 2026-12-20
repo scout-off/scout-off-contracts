@@ -674,12 +674,9 @@ impl VerificationContract {
             .get(&DataKey::ValidatorVector)
             .unwrap_or_else(|| Vec::new(env));
         let mut new_vector: Vec<Address> = Vec::new(env);
-        'keep: for i in 0..validator_vector.len() {
-            let addr = validator_vector.get(i).unwrap();
-            for j in 0..wallets.len() {
-                if wallets.get(j).unwrap() == addr {
-                    continue 'keep;
-                }
+        for addr in validator_vector.iter() {
+            if wallets.contains(&addr) {
+                continue;
             }
             new_vector.push_back(addr);
         }
@@ -1057,18 +1054,15 @@ impl VerificationContract {
         // second set of revocation events, leaving the post-batch accounting
         // impossible to reason about. Rejecting up front keeps the batch atomic
         // and its counter exact.
-        for i in 0..wallets.len() {
-            for j in (i + 1)..wallets.len() {
-                if wallets.get(i).unwrap() == wallets.get(j).unwrap() {
-                    return Err(VerificationError::InvalidInput);
-                }
+        for (i, w) in wallets.iter().enumerate() {
+            if wallets.slice(i as u32 + 1..).contains(&w) {
+                return Err(VerificationError::InvalidInput);
             }
         }
 
         // Every wallet must already be registered, so an unknown wallet fails
         // the batch before any state is touched.
-        for i in 0..wallets.len() {
-            let wallet = wallets.get(i).unwrap();
+        for wallet in wallets.iter() {
             if !env.storage().persistent().has(&DataKey::Validator(wallet)) {
                 return Err(VerificationError::ValidatorNotFound);
             }
@@ -1077,8 +1071,7 @@ impl VerificationContract {
         // One load and one store for the whole batch.
         Self::remove_from_validator_vector(&env, &wallets);
 
-        for i in 0..wallets.len() {
-            let wallet = wallets.get(i).unwrap();
+        for wallet in wallets.iter() {
             Self::revoke_one(&env, &admin, &wallet, &severity, &reason_str)?;
         }
 
@@ -3136,6 +3129,11 @@ impl VerificationContract {
         Ok(())
     }
 
+    /// Returns the contract health status.
+    ///
+    /// Meaningful fields: `initialized`, `paused`, `migration_window_open`.
+    /// N/A fields: `pay_to_contact_paused` is always `false` here; only
+    /// scout_access has that breaker.
     pub fn health(env: Env) -> ContractHealth {
         let initialized = env
             .storage()

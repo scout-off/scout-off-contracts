@@ -1162,6 +1162,11 @@ impl ProgressContract {
         Ok(())
     }
 
+    /// Returns the contract health status.
+    ///
+    /// Meaningful fields: `initialized`, `paused`, `migration_window_open`.
+    /// N/A fields: `pay_to_contact_paused` is always `false` here; only
+    /// scout_access has that breaker.
     pub fn health(env: Env) -> ContractHealth {
         Self::bump_instance_ttl(&env);
         let initialized = env

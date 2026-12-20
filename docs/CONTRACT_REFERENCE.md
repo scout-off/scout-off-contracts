@@ -3349,7 +3349,7 @@ greater than zero; either function returns `InvalidInput` otherwise.
 | `pro_sub_stroops` | `i128` | stroops | > 0 | `3000000` (0.3 XLM) |
 | `elite_sub_stroops` | `i128` | stroops | > 0 | `7000000` (0.7 XLM) |
 | `sub_duration_secs` | `u64` | duration in seconds (not a Unix timestamp) | > 0 | `2592000` (30 days = 30 × 24 × 3600) |
-| `pro_contact_limit` | `u32` | count | > 0 | `10` (10 contacts/period) |
+| `pro_contact_limit` | `u32` | count | > 0 | `10` (10 contacts per 30-day quota bucket; buckets are epoch-aligned, not anniversary-aligned) |
 | `trial_offer_escrow_stroops` | `i128` | stroops | >= 0 (0 disables trial offers) | `500000` (0.05 XLM) |
 | `trial_offer_expiry_secs` | `u64` | duration in seconds | > 0 | `3600` (1 hour) |
 
@@ -5161,8 +5161,22 @@ pub struct ContractHealth {
     /// Always `false` for contracts that have no `pay_to_contact` function
     /// (`registration`, `verification`, `progress`).
     pub pay_to_contact_paused: bool,
+    /// Whether the one-time migration window is open.
+    pub migration_window_open: bool,
 }
 ```
+
+Which fields are meaningful per contract (N/A fields are always `false`):
+
+| Field | registration | verification | progress | scout_access |
+|---|---|---|---|---|
+| `initialized` | Meaningful | Meaningful | Meaningful | Meaningful |
+| `paused` | Meaningful | Meaningful | Meaningful | Meaningful |
+| `pay_to_contact_paused` | N/A | N/A | N/A | Meaningful |
+| `migration_window_open` | N/A | Meaningful | Meaningful | Meaningful |
+
+`scripts/health-check.sh` only alerts on `initialized`, `paused` and (on mainnet)
+`migration_window_open`, so N/A fields, which are always `false`, never alert.
 
 ### `PlayerVitals`
 
@@ -5560,7 +5574,7 @@ pub struct TrialOffer {
 | 17 | `UpgradeTooSoon` | Subscribe called before minimum interval elapsed |
 | 18 | `ContactQuotaExceeded` | **DEPRECATED** — slot reserved; callers should use `ProContactLimitReached` (20) for the Pro-tier monthly contact limit condition |
 | 19 | `TrialOfferRateLimited` | Elite scout sent a trial offer to the same player within the cooldown window — the offer was already logged; retry after the cooldown expires |
-| 20 | `ProContactLimitReached` | Pro-tier scout has reached the `pro_contact_limit` contacts for the current subscription period (Elite scouts are exempt from this limit) |
+| 20 | `ProContactLimitReached` | Pro-tier scout has reached the `pro_contact_limit` contacts for the current 30-day quota bucket (`timestamp / (30 * 86400)`, aligned to the Unix epoch rather than the subscription start, so up to 2× the limit can be used across a bucket boundary) (Elite scouts are exempt from this limit) |
 | 21 | `PendingAdminNotSet` | `accept_admin` called before an admin transfer was proposed via `propose_admin` |
 | 22 | `TrialOfferAlreadyConfirmed` | `confirm_trial_offer` called twice for the same trial offer |
 | 23 | `TrialOfferExpired` | Legacy compatibility code; expiry confirmation now commits the refund and returns success |
