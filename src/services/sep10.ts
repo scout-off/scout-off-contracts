@@ -6,6 +6,12 @@ import { prisma } from "../db";
 import { config } from "../config";
 import type { SigningKeys } from "../keys";
 import { AuthError, wrapSdkAuth } from "./errors";
+import {
+  CHALLENGE_TTL_SECONDS,
+  DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+  DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS,
+  MAX_ACCESS_TOKEN_TTL_SECONDS,
+} from "../constants";
 
 interface Sep10TokenPayload {
   sub: string;
@@ -14,17 +20,6 @@ interface Sep10TokenPayload {
   scope?: string;
 }
 
-/** Challenge validity window; also used as the WebAuth `timeout`. */
-const CHALLENGE_TTL_SECONDS = 300;
-/** Hard ceiling on access-token lifetime (#1606). */
-const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
-const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
-/**
- * Refresh lifetime for unregistered wallets (#1821). Short-lived so an
- * `unknown` session cannot be kept alive indefinitely; the wallet must
- * register (or re-authenticate) to obtain a normal session.
- */
-const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60;
 /** Scope claim carried by tokens issued to unregistered wallets. */
 export const ONBOARDING_SCOPE = "onboarding";
 
@@ -316,36 +311,37 @@ export async function deriveRole(wallet: string): Promise<string> {
     return "admin";
   }
 
-  const admin = await prisma.admin.findUnique({
-    where: { address: wallet },
-  });
+  // Check validators table, scouts table and players table concurrently;
+  // role priority is applied below (admin > validator > scout > player).
+  const [admin, validator, scout, player] = await Promise.all([
+    prisma.admin.findUnique({
+      where: { address: wallet },
+      select: { address: true },
+    }),
+    prisma.validator.findUnique({
+      where: { wallet },
+      select: { active: true },
+    }),
+    prisma.scout.findUnique({
+      where: { wallet },
+      select: { wallet: true },
+    }),
+    prisma.player.findUnique({
+      where: { wallet },
+      select: { wallet: true },
+    }),
+  ]);
   if (admin) {
     return "admin";
   }
-
-  // Check validators table (must be active).
-  const validator = await prisma.validator.findUnique({
-    where: { wallet },
-  });
-  if (validator && validator.active) {
+  if (validator?.active) {
     return "validator";
   }
-
-  // Check scouts table.
-  const scout = await prisma.scout.findUnique({
-    where: { wallet },
-  });
   if (scout) {
     return "scout";
   }
-
-  // Check players table.
-  const player = await prisma.player.findUnique({
-    where: { wallet },
-  });
   if (player) {
     return "player";
   }
-
   return "unknown";
 }

@@ -1,5 +1,9 @@
 import { Networks, StrKey } from "@stellar/stellar-sdk";
 import { loadSigningKeys, SigningKeys } from "./keys";
+import {
+  DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS,
+  MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS,
+} from "./constants";
 
 export const SUPPORTED_NETWORKS = ["testnet", "mainnet", "local", "custom"] as const;
 export type StellarNetwork = (typeof SUPPORTED_NETWORKS)[number];
@@ -54,9 +58,6 @@ export interface JwtPayload {
 }
 
 const MIN_JWT_SECRET_BYTES = 32;
-
-const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
-const MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 
 /**
  * Validate and parse the backend's environment variables.

@@ -87,3 +87,6 @@ budget-drift.json
 
 # Session change summaries
 changes.md
+
+# Session change summaries (numbered)
+changes-*.md

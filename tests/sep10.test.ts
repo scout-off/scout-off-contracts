@@ -86,4 +86,40 @@ describe("deriveRole", () => {
     db.player.findUnique.mockResolvedValue({ wallet: "GSCOUT123" });
     expect(await deriveRole("GSCOUT123")).toBe("scout");
   });
+
+  it("prefers admin over every other role", async () => {
+    db.admin.findUnique.mockResolvedValue({ address: "GALL123" });
+    db.validator.findUnique.mockResolvedValue({ active: true });
+    db.scout.findUnique.mockResolvedValue({ wallet: "GALL123" });
+    db.player.findUnique.mockResolvedValue({ wallet: "GALL123" });
+    expect(await deriveRole("GALL123")).toBe("admin");
+  });
+
+  it("queries all role tables even when an admin row exists", async () => {
+    db.admin.findUnique.mockResolvedValue({ address: "GADMIN123" });
+    await deriveRole("GADMIN123");
+    for (const table of ["admin", "validator", "scout", "player"]) {
+      expect(db[table].findUnique).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("selects only the columns needed for each lookup", async () => {
+    await deriveRole("GANY123");
+    expect(db.admin.findUnique).toHaveBeenCalledWith({
+      where: { address: "GANY123" },
+      select: { address: true },
+    });
+    expect(db.validator.findUnique).toHaveBeenCalledWith({
+      where: { wallet: "GANY123" },
+      select: { active: true },
+    });
+    expect(db.scout.findUnique).toHaveBeenCalledWith({
+      where: { wallet: "GANY123" },
+      select: { wallet: true },
+    });
+    expect(db.player.findUnique).toHaveBeenCalledWith({
+      where: { wallet: "GANY123" },
+      select: { wallet: true },
+    });
+  });
 });
