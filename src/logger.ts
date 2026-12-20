@@ -32,16 +32,25 @@ const options: pino.LoggerOptions = {
 export const logger: Logger = pino(options);
 
 /**
- * Generate a unique request ID. If the incoming request already has an
- * x-request-id header, reuse it for correlation.
+ * Client-supplied request ids are only reused when they match this pattern.
+ * Anything else (too long, control characters, ANSI escapes, duplicated
+ * headers) is discarded so it is never echoed back or written to the logs.
+ */
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * Generate a unique request ID. If the incoming request already has a
+ * well-formed x-request-id header, reuse it for correlation; otherwise
+ * generate a fresh one.
  */
 export function generateRequestId(req?: Request): string {
   const existing = req?.headers["x-request-id"];
-  if (typeof existing === "string" && existing.length > 0) {
+  // A duplicated header arrives as string[]; it is ignored like any other
+  // malformed value.
+  if (typeof existing === "string" && REQUEST_ID_PATTERN.test(existing)) {
     return existing;
   }
-  // Use a short, URL-safe ID (8 chars gives ~2^48 combinations)
-  return randomUUID().split("-")[0];
+  return randomUUID();
 }
 
 /**
