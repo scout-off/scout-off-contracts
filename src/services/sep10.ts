@@ -6,16 +6,15 @@ import { prisma } from "../db";
 import { config } from "../config";
 import type { SigningKeys } from "../keys";
 import { AuthError, wrapSdkAuth } from "./errors";
+import { Role, UNKNOWN_ROLE } from "../roles";
 
-interface Sep10TokenPayload {
+export interface Sep10TokenPayload {
   sub: string;
-  role: string;
+  role: Role;
   /** Optional OAuth-style scope, e.g. `onboarding` for unknown-role wallets. */
   scope?: string;
 }
 
-/** Challenge validity window; also used as the WebAuth `timeout`. */
-const CHALLENGE_TTL_SECONDS = 300;
 /** Hard ceiling on access-token lifetime (#1606). */
 const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -50,7 +49,7 @@ export function accessTokenTtlSeconds(): number {
   return Math.min(Math.floor(configured), MAX_ACCESS_TOKEN_TTL_SECONDS);
 }
 
-export function refreshTokenTtlSeconds(role?: string): number {
+export function refreshTokenTtlSeconds(role?: Role): number {
   if (role === "unknown") {
     const configured = Number(process.env.UNKNOWN_REFRESH_TOKEN_TTL_SECONDS);
     return Number.isFinite(configured) && configured > 0
@@ -73,7 +72,7 @@ export async function issueSep10Token(
 ): Promise<string> {
   const jti = uuidv4();
   const { signingKeys, allowHs256Migration, jwtSecret } = cfg;
-  const claims: { sub: string; role: string; scope?: string } = {
+  const claims: { sub: string; role: Role; scope?: string } = {
     sub: payload.sub,
     role: payload.role,
     ...(payload.scope ? { scope: payload.scope } : {}),
@@ -149,7 +148,7 @@ export function decodeTokenExpiry(token: string): number | null {
  * record it in `sep10_challenges` so it can be consumed exactly once.
  *
  * The SDK derives the time bounds from the current server time
- * (`minTime = now`, `maxTime = now + CHALLENGE_TTL_SECONDS`).
+ * (`minTime = now`, `maxTime = now + config.sep10ChallengeTtlSeconds`).
  */
 export async function buildChallengeTx(account: string): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
@@ -159,7 +158,7 @@ export async function buildChallengeTx(account: string): Promise<string> {
     serverKeypair,
     account,
     homeDomain,
-    CHALLENGE_TTL_SECONDS,
+    config.sep10ChallengeTtlSeconds,
     networkPassphrase,
     webAuthDomain
   );
@@ -170,7 +169,7 @@ export async function buildChallengeTx(account: string): Promise<string> {
     data: {
       hash: challengeHash(challengeTx),
       account,
-      expiresAt: new Date(Date.now() + CHALLENGE_TTL_SECONDS * 1000),
+      expiresAt: new Date(Date.now() + config.sep10ChallengeTtlSeconds * 1000),
     },
   });
 
@@ -309,7 +308,7 @@ export async function refreshSession(refreshToken: string) {
  * state.  The priority order is admin > validator > scout > player >
  * unknown.
  */
-export async function deriveRole(wallet: string): Promise<string> {
+export async function deriveRole(wallet: string): Promise<Role> {
   // Check admin addresses first (from env and on-chain admin registry).
   const { adminAddress } = config;
   if (adminAddress && wallet === adminAddress) {

@@ -1,5 +1,6 @@
 import { Networks, StrKey } from "@stellar/stellar-sdk";
 import { loadSigningKeys, SigningKeys } from "./keys";
+import type { Role } from "./roles";
 
 export const SUPPORTED_NETWORKS = ["testnet", "mainnet", "local", "custom"] as const;
 export type StellarNetwork = (typeof SUPPORTED_NETWORKS)[number];
@@ -33,6 +34,8 @@ export interface Config {
    * complete onboarding.
    */
   unknownRefreshTokenTtlSeconds: number;
+  /** SEP-10 challenge lifetime in seconds (time bounds and DB expiry). */
+  sep10ChallengeTtlSeconds: number;
   trustProxy: boolean;
   getAuthIpLimit: number;
   getAuthAccountLimit: number;
@@ -45,7 +48,7 @@ export interface Config {
 
 export interface JwtPayload {
   sub: string;
-  role: string;
+  role: Role;
   iat?: number;
   exp?: number;
   jti?: string;
@@ -57,6 +60,10 @@ const MIN_JWT_SECRET_BYTES = 32;
 
 const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
+
+export const DEFAULT_SEP10_CHALLENGE_TTL_SECONDS = 300;
+export const MIN_SEP10_CHALLENGE_TTL_SECONDS = 60;
+export const MAX_SEP10_CHALLENGE_TTL_SECONDS = 900;
 
 /**
  * Validate and parse the backend's environment variables.
@@ -151,6 +158,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
   }
 
+  const challengeTtlRaw = env.SEP10_CHALLENGE_TTL_SECONDS?.trim();
+  let sep10ChallengeTtlSeconds = DEFAULT_SEP10_CHALLENGE_TTL_SECONDS;
+  if (challengeTtlRaw) {
+    const parsed = Number(challengeTtlRaw);
+    if (
+      !/^\d+$/.test(challengeTtlRaw) ||
+      parsed < MIN_SEP10_CHALLENGE_TTL_SECONDS ||
+      parsed > MAX_SEP10_CHALLENGE_TTL_SECONDS
+    ) {
+      errors.push(
+        `SEP10_CHALLENGE_TTL_SECONDS must be an integer between ${MIN_SEP10_CHALLENGE_TTL_SECONDS} and ${MAX_SEP10_CHALLENGE_TTL_SECONDS}`,
+      );
+    } else {
+      sep10ChallengeTtlSeconds = parsed;
+    }
+  }
+
   let networkPassphrase = "";
   if (networkIsSupported) {
     const stellarNetwork = network as StellarNetwork;
@@ -169,15 +193,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
   }
 
-  // localhost / host:port are accepted on the development networks only.
-  const isTestnet = network === "testnet" || network === "local";
+  // localhost / host:port are accepted on the development networks only
+  // (testnet and local). `custom` is deliberately excluded: custom networks
+  // may be production-like, so they get the same strict rule as mainnet.
+  const isDevNetwork = network === "testnet" || network === "local";
 
   /**
    * Validate a value as a bare hostname (optionally with a port).
    *
    * Rejects schemes, paths and whitespace. `localhost` and `host:port` are
-   * only allowed on testnet (for local development); on mainnet the value
-   * must be a plain hostname.
+   * only allowed when STELLAR_NETWORK is testnet or local; on mainnet and
+   * custom the value must be a plain hostname.
    */
   const validateHostname = (name: string, value: string): void => {
     if (!value) return;
@@ -201,9 +227,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const port = value.includes(":") ? value.slice(value.indexOf(":") + 1) : undefined;
 
     if (port !== undefined) {
-      if (!isTestnet) {
+      if (!isDevNetwork) {
         errors.push(
-          `${name} must be a hostname like ${example} (no port; ports are only allowed on testnet)`,
+          `${name} must be a hostname like ${example} (no port; ports are only allowed when STELLAR_NETWORK is testnet or local)`,
         );
         return;
       }
@@ -214,9 +240,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
 
     if (host === "localhost") {
-      if (!isTestnet) {
+      if (!isDevNetwork) {
         errors.push(
-          `${name} must be a hostname like ${example} (localhost is only allowed on testnet)`,
+          `${name} must be a hostname like ${example} (localhost is only allowed when STELLAR_NETWORK is testnet or local)`,
         );
       }
       return;
@@ -269,6 +295,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxUnconsumedChallengesPerAccount,
     cleanupIntervalSeconds,
     unknownRefreshTokenTtlSeconds,
+    sep10ChallengeTtlSeconds,
   };
 }
 

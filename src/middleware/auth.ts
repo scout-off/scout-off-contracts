@@ -2,6 +2,10 @@ import { jwtVerify } from "jose";
 import { Request, Response, NextFunction } from "express";
 import { prisma } from "../db";
 import { config } from "../config";
+import { StrKey } from "@stellar/stellar-sdk";
+import { Role, isRole, UNKNOWN_ROLE } from "../roles";
+
+export { UNKNOWN_ROLE };
 
 // Extend the Express Request type so downstream handlers can access req.user
 // without casting.
@@ -10,7 +14,7 @@ declare global {
     interface Request {
       user?: {
         sub: string;
-        role: string;
+        role: Role;
         jti: string;
         /** Session id (#1978) when the token was minted by a session. */
         sid?: string;
@@ -21,10 +25,6 @@ declare global {
   }
 }
 
-// Sentinel role assigned to wallets that have not registered as any known role.
-// Tokens carrying this role are only accepted by routes that explicitly opt in
-// via `requireAuth({ allowUnknown: true })`.
-export const UNKNOWN_ROLE = "unknown";
 
 export interface RequireAuthOptions {
   /**
@@ -94,9 +94,24 @@ const BEARER_JWT_PATTERN =
  * - `alg: none` and cross-algorithm confusion are prevented by pinning
  *   the allowed algorithms list.
  */
+/**
+ * Check that a verified payload carries a Stellar public key in `sub` and a
+ * known role in `role`. Throws otherwise; requireAuth maps that to 401.
+ */
+function assertClaims(payload: { sub?: unknown; role?: unknown }): { sub: string; role: Role } {
+  const { sub, role } = payload;
+  if (typeof sub !== "string" || sub.length === 0 || !StrKey.isValidEd25519PublicKey(sub)) {
+    throw new Error("invalid sub claim");
+  }
+  if (!isRole(role)) {
+    throw new Error("invalid role claim");
+  }
+  return { sub, role };
+}
+
 export async function verifyToken(token: string): Promise<{
   sub: string;
-  role: string;
+  role: Role;
   jti?: string;
   sid?: string;
   scope?: string;
@@ -117,9 +132,10 @@ export async function verifyToken(token: string): Promise<{
       issuer: config.jwtIssuer || undefined,
       audience: config.jwtAudience || undefined,
     });
+    const { sub, role } = assertClaims(payload);
     return {
-      sub: payload.sub as string,
-      role: payload.role as string,
+      sub,
+      role,
       jti: payload.jti as string | undefined,
       sid: typeof payload.sid === "string" ? payload.sid : undefined,
       scope: typeof payload.scope === "string" ? payload.scope : undefined,
@@ -133,8 +149,16 @@ export async function verifyToken(token: string): Promise<{
       algorithms: ["HS256"],
       issuer: config.jwtIssuer || undefined,
       audience: config.jwtAudience || undefined,
-    }) as { sub: string; role: string; jti?: string; sid?: string; scope?: string };
-    return payload;
+    });
+    if (typeof payload !== "object" || payload === null) throw new Error("invalid payload");
+    const { sub, role } = assertClaims(payload);
+    return {
+      sub,
+      role,
+      jti: typeof payload.jti === "string" ? payload.jti : undefined,
+      sid: typeof payload.sid === "string" ? payload.sid : undefined,
+      scope: typeof payload.scope === "string" ? payload.scope : undefined,
+    };
   }
 
   throw new Error("No verification key available");
@@ -221,7 +245,7 @@ export function requireAuthAllowUnknown(
   return requireAuth(req, res, next, { allowUnknown: true });
 }
 
-export function requireRole(allowedRoles: string[]) {
+export function requireRole(allowedRoles: readonly Role[]) {
   return function (req: Request, res: Response, next: NextFunction): void {
     if (!req.user || !req.user.role) {
       res.status(401).json({ error: "Unauthorized - no user role" });

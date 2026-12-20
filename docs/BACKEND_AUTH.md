@@ -197,6 +197,7 @@ Clients should refresh proactively before `expiresIn` elapses.
 | `WEB_AUTH_DOMAIN` | The `web_auth_domain` client domain attribute in the challenge. |
 | `STELLAR_NETWORK` | Target network (`testnet` / `pubnet`); determines the network passphrase. |
 | `ACCESS_TOKEN_TTL_SECONDS` | Access token lifetime in seconds (capped at 900). |
+| `SEP10_CHALLENGE_TTL_SECONDS` | SEP-10 challenge lifetime in seconds, used for both the challenge time bounds and the stored expiry. Integer, 60–900, default 300. Raise it for hardware wallets or mobile deep-link flows. |
 | `ADMIN_ADDRESS` | Stellar account granted the `admin` role. |
 
 ---

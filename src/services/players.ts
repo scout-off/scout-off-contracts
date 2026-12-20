@@ -1,4 +1,5 @@
 import { prisma } from "../db";
+import type { Role } from "../roles";
 
 /**
  * ProgressLevel enum values matching the on-chain definition
@@ -308,7 +309,7 @@ export async function listPlayers(
 export async function getPlayer(
   playerId: bigint,
   requesterWallet: string,
-  requesterRole: string
+  requesterRole: Role
 ): Promise<PlayerSummary | null> {
   const player = await prisma.player.findUnique({
     where: { playerId },
