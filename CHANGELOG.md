@@ -18,6 +18,22 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 
 ## Unreleased
 
+### Player self-service profile visibility
+
+- **registration**: new `set_profile_visibility(player_id, visible)` (player wallet
+  auth), `is_profile_visible(player_id)` and `is_player_hidden(player_id)`. A hidden
+  player (`PlayerHidden(player_id)` flag, present only while hidden) is skipped by
+  `filter_players`. Admin deactivation stays authoritative: un-hiding a deactivated
+  player fails with the new `PlayerDeactivated` error (code 23). `deregister_player`
+  clears the flag. Emits `profile_visibility_changed` (topics `wallet`, data
+  `player_id`, `visible`). Hidden players stay contactable via `pay_to_contact`.
+- **backend / indexer**: migration `020_player_hidden.sql` adds `players.hidden`;
+  `GET /api/players` excludes hidden players, and `GET /api/players/:playerId`
+  shows them only to the player, admins, and scouts with an existing contact record.
+  The reconciler diffs `players.hidden` against `is_player_hidden`.
+- Classification: Non-breaking (MINOR). New `DataKey` variant appended; new error
+  code appended.
+
 ### Bug fixes (#1784, #1785)
 
 - **scout_access** (#1784): `purge_player_data` now preserves `TrialCounter` until the final

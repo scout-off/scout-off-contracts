@@ -277,6 +277,14 @@ pub enum DataKey {
     /// contracts only delete a player's data while this is set (or the player
     /// no longer exists).
     ErasurePending(u64),
+
+    // ── Player self-service visibility ──
+    /// Player-controlled discovery opt-out. Present (value `true`) only while
+    /// the player has hidden themselves via `set_profile_visibility(.., false)`;
+    /// removed when they un-hide and by `deregister_player`. Independent of the
+    /// admin-owned `PlayerDeactivated` flag: `filter_players` skips a player
+    /// when either flag is set.
+    PlayerHidden(u64),
 }
 
 /// Snapshot of the single cross-contract peer address pointer held by the

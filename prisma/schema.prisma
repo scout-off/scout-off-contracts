@@ -81,6 +81,9 @@ model Player {
   ipfsHashes   String[] @default([]) @map("ipfs_hashes")
   level        Int      @default(0) @db.SmallInt
   deactivated  Boolean  @default(false)
+  /// Player-controlled discovery opt-out; mirrors registration
+  /// `is_player_hidden` (migrations/020).
+  hidden       Boolean  @default(false)
   registeredAt BigInt   @map("registered_at")
   updatedAt    BigInt   @map("updated_at")
   createdAt    DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)

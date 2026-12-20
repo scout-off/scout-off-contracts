@@ -79,6 +79,16 @@ pub struct PlayerReactivated {
     pub player_id: u64,
 }
 
+/// Emitted by `set_profile_visibility` when the player's self-service
+/// visibility actually changes (no event on a no-op call).
+#[contractevent]
+pub struct ProfileVisibilityChanged {
+    #[topic]
+    pub wallet: Address,
+    pub player_id: u64,
+    pub visible: bool,
+}
+
 /// Emitted by `set_player_level` (called by the progress contract).
 #[contractevent]
 pub struct PlayerLevelSynced {
@@ -229,6 +239,15 @@ pub fn player_reactivated(env: &Env, player_id: u64, admin: &Address) {
     PlayerReactivated {
         admin: admin.clone(),
         player_id,
+    }
+    .publish(env);
+}
+
+pub fn profile_visibility_changed(env: &Env, player_id: u64, wallet: &Address, visible: bool) {
+    ProfileVisibilityChanged {
+        wallet: wallet.clone(),
+        player_id,
+        visible,
     }
     .publish(env);
 }

@@ -18,7 +18,9 @@ use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
 
 const REGISTER_PLAYER_CPU_BUDGET: u64 = 452_787;
 const UPDATE_PROFILE_CPU_BUDGET: u64 = 193_686;
-const FILTER_PLAYERS_CPU_BUDGET: u64 = 1_714_870;
+// Raised from 1_714_870: one `PlayerHidden` presence check per scanned player
+// (player self-service visibility).
+const FILTER_PLAYERS_CPU_BUDGET: u64 = 1_800_000;
 // Calibrated from the first measurement (~437k / ~1.11M) plus 20% headroom;
 // the original values were set before this test could compile.
 const SET_PLAYER_LEVEL_CPU_BUDGET: u64 = 525_000;
