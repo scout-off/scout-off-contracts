@@ -195,6 +195,7 @@ Clients should refresh proactively before `expiresIn` elapses.
 | `SEP10_SIGNING_SECRET` | Server keypair secret used to build and sign SEP-10 challenge transactions. |
 | `HOME_DOMAIN` | The home domain embedded in the challenge's manage-data operation. |
 | `WEB_AUTH_DOMAIN` | The `web_auth_domain` client domain attribute in the challenge. |
+| `WEB_AUTH_ENDPOINT` | URL published as `WEB_AUTH_ENDPOINT` in `stellar.toml` (default `https://<WEB_AUTH_DOMAIN>/auth`). See [stellar.toml](DEPLOYMENT.md#stellartoml-sep-1). |
 | `STELLAR_NETWORK` | Target network (`testnet` / `pubnet`); determines the network passphrase. |
 | `ACCESS_TOKEN_TTL_SECONDS` | Access token lifetime in seconds (capped at 900). |
 | `ADMIN_ADDRESS` | Stellar account granted the `admin` role. |

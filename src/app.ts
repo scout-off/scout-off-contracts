@@ -29,6 +29,7 @@ import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
 import { applyHttpHardening } from "./httpHardening";
 import { AccountQuery } from "./requestValidation";
+import { buildStellarToml, STELLAR_TOML_PATH } from "./stellarToml";
 
 const app = express();
 
@@ -68,6 +69,17 @@ app.get("/readyz", async (_req: Request, res: Response) => {
   } finally {
     if (timer) clearTimeout(timer);
   }
+});
+
+// SEP-1 stellar.toml — how SEP-10 wallets discover WEB_AUTH_ENDPOINT and the
+// SIGNING_KEY that signs challenges. Public and unauthenticated; the CORS
+// middleware answers it with a wildcard origin as SEP-1 requires.
+const stellarToml = buildStellarToml(config);
+app.get(STELLAR_TOML_PATH, (_req: Request, res: Response) => {
+  res
+    .set("Content-Type", "text/plain; charset=utf-8")
+    .set("Cache-Control", "public, max-age=300")
+    .send(stellarToml);
 });
 
 // Pino HTTP middleware for automatic request/response logging

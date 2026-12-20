@@ -10,7 +10,24 @@ export function corsOrigins(): string[] {
 
 export const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || "16kb";
 
+/**
+ * Public documents that any origin may read. SEP-1 requires stellar.toml to be
+ * served with `Access-Control-Allow-Origin: *` so browser wallets can fetch it.
+ */
+const PUBLIC_CORS_PATHS = new Set(["/.well-known/stellar.toml"]);
+
 function cors(req: Request, res: Response, next: NextFunction) {
+  if (PUBLIC_CORS_PATHS.has(req.path)) {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    // Let cross-origin no-cors loads through too (CORP defaults to same-origin).
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    if (req.method === "OPTIONS") {
+      res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
+      res.setHeader("Access-Control-Max-Age", "600");
+      return res.status(204).end();
+    }
+    return next();
+  }
   const origin = req.headers.origin;
   if (!origin) return next();
   if (!corsOrigins().includes(origin)) {

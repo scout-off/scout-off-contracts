@@ -12,6 +12,7 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "dev": "ts-node src/server.ts",
+    "stellar-toml": "npm run -s build && node dist/stellarToml.js",
     "reconcile-indexer": "node scripts/reconcile-indexer.js",
     "test": "jest",
     "typecheck": "tsc --noEmit",
