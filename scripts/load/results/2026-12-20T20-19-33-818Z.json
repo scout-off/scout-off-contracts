@@ -1,0 +1,45 @@
+{
+  "recordedAt": "2026-12-20T20:19:33.818Z",
+  "commit": "f16b9ca",
+  "hardware": {
+    "cpuModel": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "logicalCpus": 2,
+    "memoryGiB": 7.8,
+    "os": "Linux 6.8.0-1073-azure x64",
+    "node": "v24.22.2",
+    "docker": "2 CPUs, 8327012352 bytes, 29.9.2-2",
+    "note": "Load generator, backend and Postgres share this host."
+  },
+  "settings": {
+    "connections": 10,
+    "duration": 10,
+    "warmup": 2,
+    "dataset": {
+      "players": 10000,
+      "scouts": 10
+    },
+    "baseUrl": "http://127.0.0.1:3200"
+  },
+  "scenarios": {
+    "players": {
+      "title": "GET /api/players (Pro scout, filters + keyset pages)",
+      "connections": 10,
+      "durationS": 10.02,
+      "requests": 3772,
+      "throughputRps": 376.4,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 3772
+      },
+      "connectionErrors": 0,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 3772,
+        "p50": 23.99,
+        "p95": 44.33,
+        "p99": 63.85,
+        "max": 96.17
+      }
+    }
+  }
+}
