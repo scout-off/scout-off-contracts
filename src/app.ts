@@ -7,6 +7,7 @@ import {
   verifyChallengeTx,
   issueSession,
   refreshSession,
+  revokeRefreshToken,
 } from "./services/sep10";
 import { AuthError } from "./services/errors";
 import { validate, RevokeBody } from "./requestValidation";
@@ -15,6 +16,7 @@ import { initRateLimiting, checkChallengeLimit } from "./middleware/rateLimit";
 import { prisma } from "./db";
 import { logger, generateRequestId, attachRequestIdToResponse } from "./logger";
 import pinoHttp from "pino-http";
+import { LOG_REDACT_PATHS } from "./logRedaction";
 import { metricsAuthMiddleware } from "./middleware/metricsAuth";
 import {
   httpRequestDuration,
@@ -29,6 +31,13 @@ import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
 import { applyHttpHardening } from "./httpHardening";
 import { AccountQuery } from "./requestValidation";
+import {
+  checkCookieCsrf,
+  clearRefreshCookie,
+  cookieModeEnabled,
+  readRefreshCookie,
+  sendSession,
+} from "./refreshCookie";
 
 const app = express();
 
@@ -102,14 +111,7 @@ const pinoMiddleware = pinoHttp({
   },
   // Redact sensitive fields from request/response
   redact: {
-    paths: [
-      "req.headers.authorization",
-      "*.transaction",
-      "*.refreshToken",
-      "*.token",
-      "error",
-      "*.error",
-    ],
+    paths: [...LOG_REDACT_PATHS, "error", "*.error"],
     censor: "[REDACTED]",
   },
 });
@@ -246,7 +248,7 @@ app.post(
       "POST /auth: session issued"
     );
     authVerifications.labels("ok").inc();
-    res.json(session);
+    sendSession(res, session);
   } catch (error) {
     const code = classifyAuthError(error);
     if (code === null) {
@@ -262,12 +264,45 @@ app.post(
   }
 });
 
+/**
+ * Find the refresh token a request presents. In cookie mode the sc_rt cookie
+ * wins when present, and a cookie-authenticated request must pass the CSRF
+ * checks; otherwise the token comes from the JSON body (`refreshToken`).
+ */
+function presentedRefreshToken(
+  req: Request
+): { token?: string; fromCookie: boolean; csrfError?: string } {
+  if (cookieModeEnabled()) {
+    const cookieToken = readRefreshCookie(req);
+    if (cookieToken) {
+      const csrfError = checkCookieCsrf(req);
+      return csrfError
+        ? { fromCookie: true, csrfError }
+        : { token: cookieToken, fromCookie: true };
+    }
+  }
+  const { refreshToken } = (req.body ?? {}) as { refreshToken?: unknown };
+  return {
+    token: typeof refreshToken === "string" && refreshToken ? refreshToken : undefined,
+    fromCookie: false,
+  };
+}
+
 // Refresh endpoint — rotates the refresh token and re-derives the role.
 app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Request, res: Response) => {
   const requestId = (req as Request & { requestId?: string }).requestId;
-  const { refreshToken } = req.body as { refreshToken?: string };
+  const presented = presentedRefreshToken(req);
 
-  if (!refreshToken || typeof refreshToken !== "string") {
+  if (presented.csrfError) {
+    logger.warn(
+      { requestId, code: presented.csrfError },
+      "POST /auth/refresh: cookie request failed CSRF checks"
+    );
+    authRefreshes.labels("csrf").inc();
+    return res.status(403).json({ error: presented.csrfError });
+  }
+  const refreshToken = presented.token;
+  if (!refreshToken) {
     logger.warn({ requestId }, "POST /auth/refresh: missing refreshToken");
     return res.status(400).json({ error: "refreshToken is required" });
   }
@@ -279,11 +314,13 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Reque
       "POST /auth/refresh: session refreshed"
     );
     authRefreshes.labels("ok").inc();
-    res.json(session);
+    sendSession(res, session);
   } catch (error) {
     if (error instanceof Error && error.message === "Invalid refresh token") {
       logger.warn({ requestId }, "POST /auth/refresh: invalid refresh token");
       authRefreshes.labels("invalid").inc();
+      // A dead cookie is useless to the browser; drop it.
+      if (presented.fromCookie) clearRefreshCookie(res);
       return res.status(401).json({ error: "invalid_refresh_token" });
     }
     logger.error(
@@ -293,6 +330,38 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Reque
     authRefreshes.labels("error").inc();
     return res.status(500).json({ error: "Internal server error" });
   }
+});
+
+// Logout endpoint — revokes the presented refresh token (cookie or body) and,
+// in cookie mode, clears the sc_rt cookie. Idempotent: an unknown or already
+// revoked token still yields 204 so clients can always finish logging out.
+app.post("/auth/logout", rateLimitMiddleware.postAuthRefresh, async (req: Request, res: Response) => {
+  const requestId = (req as Request & { requestId?: string }).requestId;
+  const presented = presentedRefreshToken(req);
+
+  if (presented.csrfError) {
+    logger.warn(
+      { requestId, code: presented.csrfError },
+      "POST /auth/logout: cookie request failed CSRF checks"
+    );
+    return res.status(403).json({ error: presented.csrfError });
+  }
+
+  try {
+    if (presented.token) {
+      await revokeRefreshToken(presented.token);
+    }
+  } catch (error) {
+    logger.error(
+      { requestId, error: error instanceof Error ? error.message : String(error) },
+      "POST /auth/logout: unexpected error"
+    );
+    return res.status(500).json({ error: "Internal server error" });
+  }
+
+  if (cookieModeEnabled()) clearRefreshCookie(res);
+  logger.info({ requestId }, "POST /auth/logout: logged out");
+  return res.status(204).end();
 });
 
 // Revoke token endpoint (admin only) — requireAuth must precede requireRole

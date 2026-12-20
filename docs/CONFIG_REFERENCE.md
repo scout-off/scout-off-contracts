@@ -63,6 +63,8 @@ Read by the TypeScript application server and the Node.js reconciler script.
 | `JWT_SECRET` | `src/middleware/auth.ts` | **Required** | Secret used to sign and verify JWT bearer tokens. Use a cryptographically random value (`openssl rand -hex 32`). Never commit the real value. |
 | `ACCESS_TOKEN_TTL_SECONDS` | `src/services/sep10.ts` | Optional (default `900`) | Lifetime of SEP-10 access tokens in seconds. Values above 900 (15 minutes) are capped. |
 | `REFRESH_TOKEN_TTL_SECONDS` | `src/services/sep10.ts` | Optional (default `604800`) | Lifetime of rotating SEP-10 refresh tokens. Refreshing via `POST /auth/refresh` re-derives the role. |
+| `REFRESH_TOKEN_TRANSPORT` | `src/refreshCookie.ts` | Optional (default `body`) | `body` returns refresh tokens in JSON (wallets/native clients). `cookie` moves them into an `HttpOnly; Secure; SameSite=Strict` cookie scoped to `/auth` for browser frontends; see `docs/BACKEND_AUTH.md`. |
+| `CORS_ORIGINS` | `src/httpHardening.ts` | Optional; **required** when `REFRESH_TOKEN_TRANSPORT=cookie` | Comma-separated allowed browser origins. In cookie mode, cookie-authenticated refreshes must come from one of them. |
 
 ---
 

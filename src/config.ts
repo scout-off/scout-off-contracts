@@ -132,6 +132,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     errors.push(`STELLAR_NETWORK must be one of: ${SUPPORTED_NETWORKS.join(", ")}`);
   }
 
+  const refreshTransport = env.REFRESH_TOKEN_TRANSPORT?.trim().toLowerCase() || "body";
+  if (refreshTransport !== "body" && refreshTransport !== "cookie") {
+    errors.push("REFRESH_TOKEN_TRANSPORT must be one of: body, cookie");
+  } else if (refreshTransport === "cookie" && !env.CORS_ORIGINS?.trim()) {
+    // Cookie-authenticated refresh requires an allowed Origin, so an empty
+    // allow-list would reject every refresh.
+    errors.push("CORS_ORIGINS is required when REFRESH_TOKEN_TRANSPORT=cookie");
+  }
+
   const unknownTtlRaw = env.UNKNOWN_REFRESH_TOKEN_TTL_SECONDS?.trim();
   let unknownRefreshTokenTtlSeconds = DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS;
   if (unknownTtlRaw) {

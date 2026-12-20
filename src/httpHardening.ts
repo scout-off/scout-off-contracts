@@ -1,4 +1,7 @@
 import express, { Express, NextFunction, Request, Response } from "express";
+// Circular with ./refreshCookie, which is safe: both only call each other at
+// request time, never while the modules are loading.
+import { cookieModeEnabled } from "./refreshCookie";
 
 /** Parse the comma-separated CORS_ORIGINS allow-list (read at request time). */
 export function corsOrigins(): string[] {
@@ -18,11 +21,16 @@ function cors(req: Request, res: Response, next: NextFunction) {
   }
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
+  // Cookie mode: browsers only send/accept the HttpOnly refresh cookie on
+  // cross-origin requests when the allowed origin opts into credentials.
+  if (cookieModeEnabled()) {
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+  }
   if (req.method === "OPTIONS") {
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
     res.setHeader(
       "Access-Control-Allow-Headers",
-      req.headers["access-control-request-headers"] ?? "Content-Type, Authorization"
+      req.headers["access-control-request-headers"] ?? "Content-Type, Authorization, X-Requested-With"
     );
     res.setHeader("Access-Control-Max-Age", "600");
     return res.status(204).end();

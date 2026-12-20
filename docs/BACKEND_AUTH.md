@@ -163,6 +163,85 @@ curl -s -X POST "https://api.example.com/auth/refresh" \
 
 ---
 
+## Refresh-token transport: body vs cookie
+
+`REFRESH_TOKEN_TRANSPORT` chooses how the refresh token travels between the
+backend and its clients. The access token is always returned in the JSON body
+and sent as `Authorization: Bearer <token>`.
+
+### Body mode (default, `REFRESH_TOKEN_TRANSPORT=body`)
+
+The behaviour described above: `POST /auth` and `POST /auth/refresh` return
+`refreshToken` in the JSON body, and the client sends it back as
+`{ "refreshToken": "..." }`. Use this for wallets, native apps and
+server-to-server clients, which can keep the token in OS-protected storage.
+
+**Trade-off:** a browser app has to keep the token in JavaScript-reachable
+storage (`localStorage` / `sessionStorage` / memory), so any XSS on the
+frontend can steal a credential that is valid for up to 7 days.
+
+### Cookie mode (`REFRESH_TOKEN_TRANSPORT=cookie`)
+
+For browser frontends. On `POST /auth` and `POST /auth/refresh` the server
+sends:
+
+```
+Set-Cookie: sc_rt=<token>; HttpOnly; Secure; SameSite=Strict; Path=/auth; Max-Age=<refreshExpiresIn>
+Cache-Control: no-store
+```
+
+and **omits `refreshToken` from the JSON body** (`token`, `expiresIn` and
+`refreshExpiresIn` are still returned).
+
+- `POST /auth/refresh` reads the `sc_rt` cookie when present. Without a cookie
+  it falls back to a body `refreshToken`, so non-browser clients keep working
+  (they receive their next token in the cookie, not the body).
+- `POST /auth/logout` revokes the presented refresh token (cookie or body) and
+  clears the cookie (`Max-Age=0`). It always answers `204`, even for an unknown
+  or already-revoked token.
+- Requests authenticated by the cookie (`/auth/refresh`, `/auth/logout`) must
+  pass CSRF checks, or they get `403`:
+  - header `X-Requested-With: scoutchain`, else `csrf_header_required`;
+  - an `Origin` header listed in `CORS_ORIGINS`, else `origin_not_allowed`.
+- CORS responses to allowed origins carry
+  `Access-Control-Allow-Credentials: true`, and preflights allow the
+  `X-Requested-With` header by default.
+- `CORS_ORIGINS` is required in this mode (startup fails without it), because
+  every cookie-authenticated refresh needs an allowed `Origin`.
+
+Browser usage (the cookie is invisible to JavaScript; the browser attaches it):
+
+```js
+const res = await fetch("https://api.example.com/auth/refresh", {
+  method: "POST",
+  credentials: "include",
+  headers: { "X-Requested-With": "scoutchain" },
+});
+const { token, expiresIn } = await res.json();
+```
+
+`POST /auth` also needs `credentials: "include"` so the browser stores the
+cookie.
+
+**Trade-offs:**
+
+- *XSS:* script cannot read the refresh token, so it cannot be stolen and used
+  elsewhere. Injected script can still call `/auth/refresh` from the page while
+  it is open, so XSS remains serious, but the damage ends when the tab closes
+  or the user logs out.
+- *CSRF:* a browser credential sent automatically opens CSRF. `SameSite=Strict`
+  keeps the cookie off cross-site requests; the custom header forces a CORS
+  preflight that only `CORS_ORIGINS` can pass; the `Origin` check rejects
+  anything else. A request that fails these checks is not processed.
+- *Deployment:* `Secure` cookies need HTTPS (browsers make an exception for
+  `localhost`). `SameSite=Strict` treats the API and frontend as one site only
+  when they share a registrable domain (e.g. `app.example.com` and
+  `api.example.com`); an API on a different site never receives the cookie.
+  `Path=/auth` keeps the cookie off every other API route.
+- *Logging:* `Cookie` and `Set-Cookie` headers are redacted from logs.
+
+---
+
 ## Error Code Summary
 
 | Error code | HTTP status | Endpoint | Meaning |
@@ -176,7 +255,9 @@ curl -s -X POST "https://api.example.com/auth/refresh" \
 | `challenge_replayed` | 401 | `POST /auth` | Challenge has already been consumed. |
 | `account_mismatch` | 401 | `POST /auth` | Challenge source account does not match `account`. |
 | `bad_signature` | 401 | `POST /auth` | Signature verification failed. |
-| `invalid_refresh_token` | 401 | `POST /auth/refresh` | Refresh token is malformed or expired. |
+| `invalid_refresh_token` | 401 | `POST /auth/refresh` | Refresh token is malformed or expired. In cookie mode the cookie is also cleared. |
+| `csrf_header_required` | 403 | `POST /auth/refresh`, `POST /auth/logout` | Cookie mode: cookie sent without `X-Requested-With: scoutchain`. |
+| `origin_not_allowed` | 403 | any (CORS); `POST /auth/refresh`, `POST /auth/logout` | `Origin` not in `CORS_ORIGINS`, or, in cookie mode, missing on a cookie-authenticated request. |
 
 ---
 
@@ -198,6 +279,8 @@ Clients should refresh proactively before `expiresIn` elapses.
 | `STELLAR_NETWORK` | Target network (`testnet` / `pubnet`); determines the network passphrase. |
 | `ACCESS_TOKEN_TTL_SECONDS` | Access token lifetime in seconds (capped at 900). |
 | `ADMIN_ADDRESS` | Stellar account granted the `admin` role. |
+| `REFRESH_TOKEN_TRANSPORT` | `body` (default) or `cookie`. See [Refresh-token transport](#refresh-token-transport-body-vs-cookie). |
+| `CORS_ORIGINS` | Comma-separated browser origins allowed to call the API. Required in cookie mode. |
 
 ---
 
