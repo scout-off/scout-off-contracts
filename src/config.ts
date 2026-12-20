@@ -41,6 +41,8 @@ export interface Config {
   adminIpLimit: number;
   maxUnconsumedChallengesPerAccount: number;
   cleanupIntervalSeconds: number;
+  /** Timeout (ms) for the database check in GET /readyz. */
+  readinessTimeoutMs: number;
 }
 
 export interface JwtPayload {
@@ -57,6 +59,10 @@ const MIN_JWT_SECRET_BYTES = 32;
 
 const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
+
+export const DEFAULT_READINESS_TIMEOUT_MS = 2000;
+export const MIN_READINESS_TIMEOUT_MS = 100;
+export const MAX_READINESS_TIMEOUT_MS = 30000;
 
 /**
  * Validate and parse the backend's environment variables.
@@ -148,6 +154,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       } else {
         unknownRefreshTokenTtlSeconds = parsed;
       }
+    }
+  }
+
+  const readinessTimeoutRaw = env.READINESS_TIMEOUT_MS?.trim();
+  let readinessTimeoutMs = DEFAULT_READINESS_TIMEOUT_MS;
+  if (readinessTimeoutRaw) {
+    const parsed = Number(readinessTimeoutRaw);
+    if (
+      !/^\d+$/.test(readinessTimeoutRaw) ||
+      !Number.isSafeInteger(parsed) ||
+      parsed < MIN_READINESS_TIMEOUT_MS ||
+      parsed > MAX_READINESS_TIMEOUT_MS
+    ) {
+      errors.push(
+        `READINESS_TIMEOUT_MS must be an integer between ${MIN_READINESS_TIMEOUT_MS} and ${MAX_READINESS_TIMEOUT_MS} (milliseconds)`,
+      );
+    } else {
+      readinessTimeoutMs = parsed;
     }
   }
 
@@ -269,6 +293,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxUnconsumedChallengesPerAccount,
     cleanupIntervalSeconds,
     unknownRefreshTokenTtlSeconds,
+    readinessTimeoutMs,
   };
 }
 

@@ -50,7 +50,7 @@ app.get("/healthz", (_req: Request, res: Response) => {
 });
 
 app.get("/readyz", async (_req: Request, res: Response) => {
-  const timeoutMs = 2000;
+  const timeoutMs = config.readinessTimeoutMs;
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error("readiness timeout")), timeoutMs);
