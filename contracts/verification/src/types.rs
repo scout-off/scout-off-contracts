@@ -7,7 +7,7 @@ use soroban_sdk::{contracttype, Address, BytesN, String, Vec};
 /// - `get_validator`               → credentials, registered_at, active
 /// - `get_validator_status`        → status
 /// - `get_validator_milestone_count` → milestone_count
-/// - `get_validator_players`       → distinct_players (and distinct_player_count)
+/// - `ValidatorPlayerCount`        → distinct_player_count (list: `get_validator_players_page`)
 ///
 /// This is a pure read-only aggregate — no new storage or business logic.
 #[contracttype]
@@ -27,8 +27,6 @@ pub struct ValidatorActivityReport {
     pub milestone_count: u32,
     /// Number of distinct players for whom this validator has approved at least one milestone.
     pub distinct_player_count: u32,
-    /// List of distinct player IDs (same data as `get_validator_players`).
-    pub distinct_players: Vec<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +476,14 @@ pub enum DataKey {
     ValidatorRegLastSent(Address),
     /// Platform-wide validator registration cooldown in seconds.
     /// 0 disables the cooldown. Configurable by admin via `set_reg_cooldown`.
-    /// The `u64` payload is unused (always written as `RegCooldownSecs(0)`).
+    ///
+    /// The `u64` payload is a dummy discriminator: it is always `0` and carries
+    /// no meaning. Do NOT "clean it up" into a unit variant or change the `0`.
+    /// The serialized storage key is the variant tuple
+    /// `[Symbol("RegCooldownSecs"), U64(0)]`, so any change to the shape or
+    /// value produces a different key and orphans the cooldown already stored
+    /// on deployed contracts (reads would silently fall back to the default).
+    /// Pinned by the `reg_cooldown_storage_key_is_pinned` test.
     RegCooldownSecs(u64),
     /// Minimum distinct validator regions required for Level-2/3 advances.
     MinRegionQuorum,
@@ -590,6 +595,22 @@ pub enum DataKey {
     /// under `RevocationRecord(wallet)`; this list holds superseded ones so
     /// the original reason/timestamp are never silently lost.
     RevocationHistory(Address),
+    /// Start timestamp of the current per-(validator, player) cap window
+    /// (issue #1615). Absent for counts written before windows existed.
+    ValidatorPlayerWindowStart(Address, u64),
+    /// The next accepted cursor for a player's paged erasure. Absent before
+    /// erasure starts and after it completes.
+    PurgeCursor(u64),
+
+    /// Tombstone flag set by `registration.deregister_player` via
+    /// `mark_player_erased`. Once set, all player-scoped writes are permanently
+    /// blocked for this player_id. This is the push-model erasure guard —
+    /// registration pushes the tombstone to each contract rather than each
+    /// contract pulling from registration on every write (issue #1622).
+    Erased(u64),
+    /// O(1) distinct-player counter for a validator, mirroring the length of
+    /// `ValidatorPlayers(validator)`. Read by `get_validator_activity_report`.
+    ValidatorPlayerCount(Address),
 }
 
 /// Snapshot of both cross-contract peer address pointers held by the
@@ -619,4 +640,33 @@ impl VerificationWiringState {
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured() && self.registration_contract.is_configured()
     }
+}
+
+/// Compile-time protocol limits exposed to clients by
+/// [`VerificationContract::get_limits`] so UIs can pre-validate input
+/// instead of copying constants from source.
+///
+/// Strictly compile-time constants: configurable values (milestone
+/// threshold, voting window, jury config) have their own getters and are
+/// deliberately not included here.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerificationLimits {
+    pub max_validators: u32,
+    pub max_milestones_per_player_val: u32,
+    pub max_global_milestone_index: u32,
+    pub min_credentials_len: u32,
+    pub max_credentials_len: u32,
+    pub max_description_len: u32,
+    pub max_specializations: u32,
+    pub max_specialization_tag_len: u32,
+    pub max_pending_votes_per_val: u32,
+    pub max_dispute_rounds: u32,
+    pub dispute_reopen_cooldown_secs: u64,
+    pub max_open_disputes_per_player: u32,
+    pub min_voting_window_secs: u64,
+    pub max_voting_window_secs: u64,
+    pub min_jury_window_secs: u64,
+    pub max_jury_window_secs: u64,
+    pub max_attest_future_skew_secs: u64,
 }

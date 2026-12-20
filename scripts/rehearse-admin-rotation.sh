@@ -90,8 +90,8 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 log "Step 1: Generating ephemeral OLD_ADMIN and NEW_ADMIN identities..."
 
-stellar keys generate "$OLD_ADMIN_KEY" --network "$NETWORK" --no-fund
-stellar keys generate "$NEW_ADMIN_KEY" --network "$NETWORK" --no-fund
+stellar keys generate "$OLD_ADMIN_KEY" --network "$NETWORK"
+stellar keys generate "$NEW_ADMIN_KEY" --network "$NETWORK"
 KEYS_CREATED=1
 
 OLD_ADMIN_ADDR=$(stellar keys address "$OLD_ADMIN_KEY")
@@ -127,7 +127,7 @@ ok "Both identities funded."
 # Step 3 — Build WASM (only if not already built for this Rust revision)
 # ---------------------------------------------------------------------------
 log "Step 3: Building WASM contracts..."
-cargo build --workspace --target wasm32v1-none --release \
+cargo build --workspace --target wasm32v1-none --release --locked \
   --manifest-path "$REPO_ROOT/Cargo.toml" \
   > /dev/null 2>&1
 ok "WASM build complete."

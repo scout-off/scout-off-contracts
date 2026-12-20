@@ -21,7 +21,8 @@ pub use types::{
     GlobalMilestoneIndexPage, JuryConfig, Milestone, MilestoneAttestation, MilestoneDispute,
     MilestoneRef, MilestoneRefPage, MilestoneThresholdStatus, MilestoneWithValidatorStatus,
     PendingMilestoneClaim, PendingVoteRef, RevocationRecord, RevocationSeverity, Validator,
-    ValidatorActivityReport, ValidatorPlayersPage, ValidatorStatus, VerificationWiringState,
+    ValidatorActivityReport, ValidatorPlayersPage, ValidatorStatus, VerificationLimits,
+    VerificationWiringState,
 };
 
 use soroban_sdk::xdr::ToXdr;
@@ -33,10 +34,12 @@ use soroban_sdk::{
 use scoutchain_shared_types::{
     read_wiring_link, require_admin,
     safe_math::{safe_add_u32, safe_add_u64, safe_sub_u32},
-    validate_cid, write_wiring_link,
+    validate_cid, write_wiring_link, MAX_REG_COOLDOWN_SECS,
 };
 
 const MAX_CREDENTIALS_LEN: u32 = 256;
+/// Maximum UTF-8 byte length of an optional validator revocation reason.
+const MAX_REVOCATION_REASON_LEN: u32 = 128;
 /// Minimum credentials length for validator registration.
 /// Credentials must contain at least a short certification identifier
 /// (e.g. "UEFA B Licence" = 14 chars) to prevent empty or trivially short strings.
@@ -47,9 +50,17 @@ const MAX_GLOBAL_MILESTONE_INDEX: u32 = 500;
 /// Increase requires a contract upgrade because the ValidatorVector entry
 /// is bounded by Soroban's 64 KB per-entry limit.
 const MAX_VALIDATORS: u32 = 100;
+/// Maximum number of wallets accepted by `get_validator_statuses`.
+const VALIDATOR_STATUS_BATCH_CAP: u32 = 20;
 
-/// Maximum milestones a single validator may approve for one player.
+/// Maximum milestones a single validator may commit for one player within
+/// one `PLAYER_VALIDATOR_WINDOW_SECS` window (issue #1615).
 const MAX_MILESTONES_PER_PLAYER_PER_VALIDATOR: u32 = 5;
+
+/// Cap window: the per-(validator, player) counter resets once this many
+/// seconds have passed since the window opened, so the cap limits collusion
+/// rate without imposing a permanent liveness ceiling. 90 days.
+const PLAYER_VALIDATOR_WINDOW_SECS: u64 = 90 * 24 * 60 * 60;
 
 /// Maximum number of milestones flagged per call in a for-cause revocation
 /// cascade sweep.  Keeps per-call CPU cost proportional to this limit rather
@@ -60,6 +71,8 @@ const MAX_MILESTONES_PER_PLAYER_PER_VALIDATOR: u32 = 5;
 /// 50 matches the pagination cap used throughout the codebase (e.g.
 /// `get_validator_milestones_page`, `expire_trial_offers`).
 const CASCADE_LIMIT: u32 = 50;
+/// Maximum wallets accepted by `batch_revoke_validators` (#1605).
+const MAX_BATCH_REVOKE: u32 = 10;
 const MILESTONE_FLAG_PAGE_SIZE: u32 = 50;
 
 // Core identity TTL: 30 days at ~5s/ledger ≈ 518_400 ledgers.
@@ -75,6 +88,8 @@ const ADMIN_BUMP_LEDGERS: u32 = 518_400;
 
 /// Maximum length for milestone description in bytes.
 const MAX_DESCRIPTION_LEN: u32 = 256;
+/// Minimum description length in bytes for every milestone approval path.
+const MIN_DESCRIPTION_LEN: u32 = 3;
 
 /// Maximum number of specialization tags per validator.
 const MAX_SPECIALIZATIONS: u32 = 10;
@@ -185,8 +200,28 @@ pub enum RegPlayerStatus {
     Deactivated,
 }
 
+/// Milestones removed per `purge_player_data` call. Each milestone can touch
+/// ~10 entries (record, attestors, re-review flag, dispute rounds and the
+/// validator-player links), so 8 keeps a call under Soroban's 50 write-entry /
+/// 100 footprint-entry transaction limits.
+pub const PURGE_PAGE_SIZE: u32 = 8;
+
 #[contract]
 pub struct VerificationContract;
+
+/// Emit `diversity_gate_unreachable` when `required` exceeds the number of
+/// active validators — no set of distinct regions/affiliations among them can
+/// reach it, so advancement past the gate would be blocked (issue #1632).
+fn warn_if_gate_unreachable(env: &Env, admin: &Address, gate: &str, required: u32) {
+    let active_count: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ActiveValidatorCount)
+        .unwrap_or(0u32);
+    if required > active_count {
+        events::diversity_gate_unreachable(env, admin, gate, required, active_count);
+    }
+}
 
 #[contractimpl]
 impl VerificationContract {
@@ -194,12 +229,31 @@ impl VerificationContract {
     // Admin
     // -------------------------------------------------------------------------
 
+    // -------------------------------------------------------------------------
+    // Constructor (atomic deployment + initialization — issue #1369)
+    // -------------------------------------------------------------------------
+
+    /// Soroban constructor: called atomically during `stellar contract deploy`.
+    /// Eliminates the front-running window between deploy and initialize.
+    /// See `docs/DEPLOYMENT.md` and `docs/VERSIONING.md`.
+    pub fn __constructor(env: Env, admin: Address) {
+        Self::init_state(&env, &admin);
+    }
+
+    /// One-time contract initialisation. Kept for backward compatibility with
+    /// already-deployed contracts. Returns `AlreadyInitialized` if the
+    /// constructor already ran. New deployments should rely on the constructor.
     pub fn initialize(env: Env, admin: Address) -> Result<(), VerificationError> {
         if env.storage().instance().has(&DataKey::Initialized) {
             return Err(VerificationError::AlreadyInitialized);
         }
         admin.require_auth();
-        env.storage().persistent().set(&DataKey::Admin, &admin);
+        Self::init_state(&env, &admin);
+        Ok(())
+    }
+
+    fn init_state(env: &Env, admin: &Address) {
+        env.storage().persistent().set(&DataKey::Admin, admin);
         env.storage().persistent().extend_ttl(
             &DataKey::Admin,
             ADMIN_BUMP_LEDGERS,
@@ -219,8 +273,7 @@ impl VerificationContract {
         env.storage()
             .instance()
             .set(&DataKey::ActiveDisputesCount, &0u32);
-        events::contract_initialized(&env, &admin);
-        Ok(())
+        events::contract_initialized(env, admin);
     }
 
     /// Propose a replacement administrator. The current admin remains active
@@ -269,8 +322,19 @@ impl VerificationContract {
         Self::propose_admin(env, new_admin)
     }
 
+    /// Read the diversity gate. Extends the entry's TTL on every successful
+    /// read so the gate cannot silently archive during idle periods (#1632).
     pub fn get_diversity_config(env: Env) -> Option<DiversityConfig> {
-        env.storage().persistent().get(&DataKey::DiversityConfig)
+        let config: Option<DiversityConfig> =
+            env.storage().persistent().get(&DataKey::DiversityConfig);
+        if config.is_some() {
+            env.storage().persistent().extend_ttl(
+                &DataKey::DiversityConfig,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+        config
     }
 
     pub fn get_player_affiliation_count(env: Env, player_id: u64) -> u32 {
@@ -281,12 +345,25 @@ impl VerificationContract {
             .len()
     }
 
+    /// Configure the affiliation-diversity gate (admin only).
+    ///
+    /// Bounds (issue #1632): `required_distinct_affiliations` must be in
+    /// `[1, MAX_VALIDATORS]` and `starting_milestone_index` must be `>= 1`
+    /// (milestone indices start at 1). Otherwise `InvalidDiversityConfig`.
+    /// If `required_distinct_affiliations` exceeds the current
+    /// `ActiveValidatorCount`, the config is still stored and a
+    /// `diversity_gate_unreachable` warning event is emitted.
     pub fn set_diversity_config(
         env: Env,
         required_distinct_affiliations: u32,
         starting_milestone_index: u32,
     ) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !(1..=MAX_VALIDATORS).contains(&required_distinct_affiliations)
+            || starting_milestone_index == 0
+        {
+            return Err(VerificationError::InvalidDiversityConfig);
+        }
         let old = Self::get_diversity_config(env.clone());
         let config = DiversityConfig {
             required_distinct_affiliations,
@@ -295,7 +372,18 @@ impl VerificationContract {
         env.storage()
             .persistent()
             .set(&DataKey::DiversityConfig, &config);
+        env.storage().persistent().extend_ttl(
+            &DataKey::DiversityConfig,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         events::diversity_config_updated(&env, &admin, &old, &config);
+        warn_if_gate_unreachable(
+            &env,
+            &admin,
+            "diversity_config",
+            required_distinct_affiliations,
+        );
         Ok(())
     }
 
@@ -306,6 +394,9 @@ impl VerificationContract {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         if env.storage().instance().has(&DataKey::ProgressContractSet) {
             return Err(VerificationError::AlreadyConfigured);
+        }
+        if !scoutchain_shared_types::verify_peer(&env, &progress_contract, "progress", 0) {
+            return Err(VerificationError::InvalidPeerContract);
         }
         let epoch = write_wiring_link(
             &env,
@@ -328,6 +419,9 @@ impl VerificationContract {
         progress_contract: Address,
     ) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &progress_contract, "progress", 0) {
+            return Err(VerificationError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::ProgressContract,
@@ -361,6 +455,9 @@ impl VerificationContract {
         {
             return Err(VerificationError::AlreadyConfigured);
         }
+        if !scoutchain_shared_types::verify_peer(&env, &reg_contract, "registration", 0) {
+            return Err(VerificationError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::RegistrationContract,
@@ -381,6 +478,9 @@ impl VerificationContract {
         reg_contract: Address,
     ) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !scoutchain_shared_types::verify_peer(&env, &reg_contract, "registration", 0) {
+            return Err(VerificationError::InvalidPeerContract);
+        }
         let epoch = write_wiring_link(
             &env,
             &DataKey::RegistrationContract,
@@ -426,13 +526,23 @@ impl VerificationContract {
     ///
     /// The check applies only to Level-2 and Level-3 advances; Level-0 → 1
     /// (identity verification) is not gated by region diversity.
+    ///
+    /// Bounds (issue #1632): must be `<= MAX_VALIDATORS`, otherwise
+    /// `InvalidRegionQuorum`. A non-zero value above the current
+    /// `ActiveValidatorCount` is stored but emits `diversity_gate_unreachable`.
     pub fn set_min_region_quorum(env: Env, min_regions: u32) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if min_regions > MAX_VALIDATORS {
+            return Err(VerificationError::InvalidRegionQuorum);
+        }
         let old = Self::get_min_region_quorum(env.clone());
         env.storage()
             .instance()
             .set(&DataKey::MinRegionQuorum, &min_regions);
         events::min_region_quorum_updated(&env, &admin, old, min_regions);
+        if min_regions > 0 {
+            warn_if_gate_unreachable(&env, &admin, "min_region_quorum", min_regions);
+        }
         Ok(())
     }
 
@@ -617,11 +727,16 @@ impl VerificationContract {
 
     /// Set the per-wallet validator registration cooldown in seconds (admin only).
     /// Pass `0` to disable the cooldown entirely.
+    /// Bounds: `0..=604_800` (7 days); larger values return `InvalidCooldown`.
     pub fn set_reg_cooldown(env: Env, cooldown_secs: u64) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if cooldown_secs > MAX_REG_COOLDOWN_SECS {
+            return Err(VerificationError::InvalidCooldown);
+        }
         let old = Self::get_reg_cooldown(env.clone());
         env.storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .set(&DataKey::RegCooldownSecs(0), &cooldown_secs);
         events::reg_cooldown_updated(&env, &admin, old, cooldown_secs);
         Ok(())
@@ -632,6 +747,7 @@ impl VerificationContract {
     pub fn get_reg_cooldown(env: Env) -> u64 {
         env.storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .get(&DataKey::RegCooldownSecs(0))
             .unwrap_or(DEFAULT_REG_COOLDOWN_SECS)
     }
@@ -706,6 +822,7 @@ impl VerificationContract {
         wallet: &Address,
         severity: &RevocationSeverity,
         reason: &String,
+        defer_cascade: bool,
     ) -> Result<(), VerificationError> {
         let mut validator: Validator = env
             .storage()
@@ -755,7 +872,8 @@ impl VerificationContract {
 
         // Retroactively invalidate this validator's contribution to every
         // still-open (sub-threshold) pending attestation claim.
-        let invalidated = Self::invalidate_pending_votes_for_validator(env, wallet);
+        let invalidated =
+            Self::invalidate_pending_votes_for_validator(env, wallet, new_active_count);
         if invalidated > 0 {
             events::validator_pending_votes_invalidated(env, admin, wallet, invalidated);
         }
@@ -790,8 +908,20 @@ impl VerificationContract {
                 // #1375: for-cause revocation removes the validator's votes from every
                 // open dispute to prevent a revoked bad actor's votes from still counting.
                 Self::remove_dispute_votes_for_validator(env, wallet);
-                // Start (or complete) the bounded cascade sweep.
-                Self::run_cascade_sweep(env, wallet, 0)?;
+                if defer_cascade {
+                    // #1605: batch mode only marks the cascade as pending
+                    // (cursor 0); `continue_revocation_cascade` drives it.
+                    let cursor_key = DataKey::RevocationCascadeCursor(wallet.clone());
+                    env.storage().persistent().set(&cursor_key, &0u32);
+                    env.storage().persistent().extend_ttl(
+                        &cursor_key,
+                        PERSISTENT_TTL_MIN,
+                        PERSISTENT_TTL_MAX,
+                    );
+                } else {
+                    // Start (or complete) the bounded cascade sweep.
+                    Self::run_cascade_sweep(env, wallet, 0)?;
+                }
             }
         }
 
@@ -819,7 +949,7 @@ impl VerificationContract {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
 
         if let Some(ref r) = reason {
-            if r.len() > 128 {
+            if r.len() > MAX_REVOCATION_REASON_LEN {
                 return Err(VerificationError::ReasonTooLong);
             }
         }
@@ -839,7 +969,7 @@ impl VerificationContract {
         targets.push_back(wallet.clone());
         Self::remove_from_validator_vector(&env, &targets);
 
-        Self::revoke_one(&env, &admin, &wallet, &severity, &reason_str)
+        Self::revoke_one(&env, &admin, &wallet, &severity, &reason_str, false)
     }
 
     /// Continue a for-cause revocation cascade sweep that was interrupted
@@ -1030,9 +1160,13 @@ impl VerificationContract {
     /// exceeds 128 bytes.
     ///
     /// All wallets in the batch receive the same `severity` and `reason`.
-    /// For `RevocationSeverity::ForCause`, each validator's cascade sweep is
-    /// started inline; use `continue_revocation_cascade` for any validator
-    /// whose prior approval history exceeds `CASCADE_LIMIT`.
+    /// At most `MAX_BATCH_REVOKE` wallets are accepted; larger batches fail
+    /// with `BatchTooLarge` before any state change.
+    ///
+    /// For `RevocationSeverity::ForCause`, validators are deactivated and their
+    /// dispute votes removed immediately, but the cascade sweep is *not* run
+    /// inline: a pending cursor is recorded and `continue_revocation_cascade`
+    /// must be called per wallet until it emits `revocation_cascade_complete`.
     pub fn batch_revoke_validators(
         env: Env,
         wallets: Vec<Address>,
@@ -1041,8 +1175,11 @@ impl VerificationContract {
     ) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
 
+        if wallets.len() > MAX_BATCH_REVOKE {
+            return Err(VerificationError::BatchTooLarge);
+        }
         if let Some(ref r) = reason {
-            if r.len() > 128 {
+            if r.len() > MAX_REVOCATION_REASON_LEN {
                 return Err(VerificationError::ReasonTooLong);
             }
         }
@@ -1072,8 +1209,14 @@ impl VerificationContract {
         Self::remove_from_validator_vector(&env, &wallets);
 
         for wallet in wallets.iter() {
-            Self::revoke_one(&env, &admin, &wallet, &severity, &reason_str)?;
+            Self::revoke_one(&env, &admin, &wallet, &severity, &reason_str, true)?;
         }
+        events::batch_revoked(
+            &env,
+            &admin,
+            wallets.len(),
+            matches!(severity, RevocationSeverity::ForCause),
+        );
 
         Ok(())
     }
@@ -1310,6 +1453,7 @@ impl VerificationContract {
         player_id: u64,
         index: u32,
     ) -> Result<(), VerificationError> {
+        Self::require_player_not_erased(&env, player_id)?;
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         let _milestone: Milestone = env
             .storage()
@@ -1336,20 +1480,11 @@ impl VerificationContract {
         wallet: Address,
         specializations: Vec<String>,
     ) -> Result<(), VerificationError> {
-        require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
 
-        // Validate specializations
-        if specializations.len() > MAX_SPECIALIZATIONS {
-            return Err(VerificationError::InvalidInput);
-        }
-        for i in 0..specializations.len() {
-            let tag = specializations.get(i).unwrap();
-            if tag.is_empty() || tag.len() > MAX_SPECIALIZATION_TAG_LEN {
-                return Err(VerificationError::InvalidInput);
-            }
-        }
+        Self::validate_specializations(&specializations)?;
 
         let mut validator: Validator = env
             .storage()
@@ -1357,7 +1492,8 @@ impl VerificationContract {
             .get(&DataKey::Validator(wallet.clone()))
             .ok_or(VerificationError::ValidatorNotFound)?;
 
-        validator.specializations = specializations;
+        let old = validator.specializations.clone();
+        validator.specializations = specializations.clone();
         env.storage()
             .persistent()
             .set(&DataKey::Validator(wallet.clone()), &validator);
@@ -1367,6 +1503,7 @@ impl VerificationContract {
             PERSISTENT_TTL_MAX,
         );
 
+        events::validator_specialization_updated(&env, &admin, &wallet, &old, &specializations);
         Ok(())
     }
 
@@ -1463,6 +1600,14 @@ impl VerificationContract {
 
     pub fn pause_contract(env: Env) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &true);
         events::contract_paused(&env, &admin);
         Ok(())
@@ -1470,6 +1615,14 @@ impl VerificationContract {
 
     pub fn unpause_contract(env: Env) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage().instance().set(&DataKey::Paused, &false);
         events::contract_unpaused(&env, &admin);
         Ok(())
@@ -1488,6 +1641,14 @@ impl VerificationContract {
             .get(&DataKey::Admin)
             .ok_or(VerificationError::NotInitialized)?;
 
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::PausedApproveMilestone)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage()
             .instance()
             .set(&DataKey::PausedApproveMilestone, &true);
@@ -1505,6 +1666,14 @@ impl VerificationContract {
             .get(&DataKey::Admin)
             .ok_or(VerificationError::NotInitialized)?;
 
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::PausedApproveMilestone)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         env.storage()
             .instance()
             .set(&DataKey::PausedApproveMilestone, &false);
@@ -1552,6 +1721,7 @@ impl VerificationContract {
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
         Self::require_approve_milestone_not_paused(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
         validator_wallet.require_auth();
 
         // Once an operator has opted into k-of-n threshold mode there is no
@@ -1561,7 +1731,7 @@ impl VerificationContract {
             return Err(VerificationError::ThresholdModeRequiresAttestation);
         }
 
-        if description.len() > MAX_DESCRIPTION_LEN {
+        if description.len() < MIN_DESCRIPTION_LEN || description.len() > MAX_DESCRIPTION_LEN {
             return Err(VerificationError::InvalidInput);
         }
 
@@ -1572,6 +1742,9 @@ impl VerificationContract {
             }
         }
 
+        // Execution order is intentional: auth -> format -> state -> write.
+        // Reject malformed evidence before paying for persistent validator storage,
+        // then reuse the loaded Validator throughout the shared commit path.
         validate_cid(&evidence_hash).map_err(|_| VerificationError::InvalidInput)?;
 
         // Verify the caller is an active validator
@@ -1604,6 +1777,7 @@ impl VerificationContract {
         Self::commit_approved_milestone(
             &env,
             &validator_wallet,
+            &validator,
             player_id,
             description,
             evidence_hash,
@@ -1640,9 +1814,10 @@ impl VerificationContract {
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
         Self::require_approve_milestone_not_paused(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
         validator_wallet.require_auth();
 
-        if description.len() > MAX_DESCRIPTION_LEN {
+        if description.len() < MIN_DESCRIPTION_LEN || description.len() > MAX_DESCRIPTION_LEN {
             return Err(VerificationError::InvalidInput);
         }
         validate_cid(&evidence_hash).map_err(|_| VerificationError::InvalidInput)?;
@@ -1789,6 +1964,7 @@ impl VerificationContract {
             let index = Self::commit_approved_milestone(
                 &env,
                 &validator_wallet,
+                &validator,
                 player_id,
                 claim.description.clone(),
                 evidence_hash.clone(),
@@ -1823,6 +1999,24 @@ impl VerificationContract {
         env.storage()
             .persistent()
             .get(&DataKey::PendingMilestoneClaim(player_id, evidence_hash))
+    }
+
+    /// Whether an open claim can still reach its snapshotted threshold given
+    /// the current active validator count (issue #1613). `false` when no claim
+    /// is open. Revocation aborts claims that become unreachable, so an open
+    /// claim is normally reachable; this also covers a claim whose validators
+    /// were removed by other means.
+    pub fn is_pending_claim_reachable(env: Env, player_id: u64, evidence_hash: String) -> bool {
+        let claim: Option<PendingMilestoneClaim> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingMilestoneClaim(player_id, evidence_hash));
+        let active: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveValidatorCount)
+            .unwrap_or(0u32);
+        matches!(claim, Some(c) if c.threshold <= active)
     }
 
     /// Whether `validator_wallet` has an active (not-yet-expired,
@@ -2024,6 +2218,7 @@ impl VerificationContract {
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
         Self::require_approve_milestone_not_paused(&env)?;
+        Self::require_player_not_erased(&env, attestation.player_id)?;
         // Relayer authorizes fee payment only — holds no special privilege.
         relayer.require_auth();
 
@@ -2047,7 +2242,9 @@ impl VerificationContract {
             return Err(VerificationError::InvalidAttestation);
         }
 
-        if attestation.description.len() > MAX_DESCRIPTION_LEN {
+        if attestation.description.len() < MIN_DESCRIPTION_LEN
+            || attestation.description.len() > MAX_DESCRIPTION_LEN
+        {
             return Err(VerificationError::InvalidInput);
         }
         validate_cid(&attestation.evidence_hash).map_err(|_| VerificationError::InvalidInput)?;
@@ -2146,6 +2343,7 @@ impl VerificationContract {
         let index = Self::commit_approved_milestone(
             &env,
             &validator_wallet,
+            &validator,
             attestation.player_id,
             attestation.description.clone(),
             attestation.evidence_hash.clone(),
@@ -2709,18 +2907,20 @@ impl VerificationContract {
     /// "skipped".
     ///
     /// **Batch-size cap**: `wallets` is capped at 20 entries, consistent with
-    /// `registration.get_players`. If more than 20 wallets are supplied the
-    /// first 20 are processed and the rest are silently ignored — call again
-    /// with the remainder if needed.
-    pub fn get_validator_statuses(env: Env, wallets: Vec<Address>) -> Vec<ValidatorStatus> {
-        const BATCH_CAP: u32 = 20;
-        let count = wallets.len().min(BATCH_CAP);
+    /// `registration.get_players`. Supplying more than 20 wallets returns
+    /// `InvalidInput` instead of silently truncating.
+    pub fn get_validator_statuses(
+        env: Env,
+        wallets: Vec<Address>,
+    ) -> Result<Vec<ValidatorStatus>, VerificationError> {
+        if wallets.len() > VALIDATOR_STATUS_BATCH_CAP {
+            return Err(VerificationError::InvalidInput);
+        }
         let mut result = Vec::new(&env);
-        for i in 0..count {
-            let wallet = wallets.get(i).unwrap();
+        for wallet in wallets.iter() {
             result.push_back(Self::get_validator_status(env.clone(), wallet));
         }
-        result
+        Ok(result)
     }
 
     /// Deprecated: use `get_validator_status` instead.
@@ -2736,7 +2936,8 @@ impl VerificationContract {
     /// 1. `get_validator(wallet)`          → credentials, registered_at, active
     /// 2. `get_validator_status(wallet)`   → ValidatorStatus
     /// 3. `get_validator_milestone_count(wallet)` → milestone_count
-    /// 4. `get_validator_players(wallet)`  → distinct_players list
+    /// 4. `ValidatorPlayerCount(wallet)`   → distinct_player_count (bounded; use
+    ///    `get_validator_players_page` for the list)
     ///
     /// Returns `ValidatorNotFound` if the wallet has never been registered.
     /// This is a pure read-only aggregation — no new storage or business logic.
@@ -2767,14 +2968,22 @@ impl VerificationContract {
             .get(&DataKey::ValidatorMilestoneCount(wallet.clone()))
             .unwrap_or(0u32);
 
-        // 4. Distinct players (same logic as get_validator_players)
-        let distinct_players: Vec<u64> = env
+        // 4. Distinct player count: read the O(1) counter. Legacy validators
+        //    (pre-counter) fall back to the stored index length. The list itself
+        //    is not returned; use `get_validator_players_page`.
+        let distinct_player_count: u32 = match env
             .storage()
             .persistent()
-            .get(&DataKey::ValidatorPlayers(wallet.clone()))
-            .unwrap_or_else(|| Vec::new(&env));
-
-        let distinct_player_count = distinct_players.len();
+            .get::<DataKey, u32>(&DataKey::ValidatorPlayerCount(wallet.clone()))
+        {
+            Some(c) => c,
+            None => env
+                .storage()
+                .persistent()
+                .get::<DataKey, Vec<u64>>(&DataKey::ValidatorPlayers(wallet.clone()))
+                .map(|v| v.len())
+                .unwrap_or(0),
+        };
 
         Ok(ValidatorActivityReport {
             wallet,
@@ -2784,7 +2993,6 @@ impl VerificationContract {
             status,
             milestone_count,
             distinct_player_count,
-            distinct_players,
         })
     }
 
@@ -2819,6 +3027,7 @@ impl VerificationContract {
     pub fn close_migration_window(env: Env) -> Result<(), VerificationError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
+        Self::require_migration_active(&env)?;
         env.storage()
             .instance()
             .set(&DataKey::MigrationActive, &false);
@@ -2883,6 +3092,7 @@ impl VerificationContract {
         require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
 
         let ms_key = DataKey::Milestone(player_id, milestone_index);
 
@@ -3008,6 +3218,7 @@ impl VerificationContract {
         if !vp.iter().any(|id| id == player_id) {
             vp.push_back(player_id);
             env.storage().persistent().set(&vp_key, &vp);
+            Self::set_validator_player_count(&env, &validator, vp.len());
             env.storage()
                 .persistent()
                 .extend_ttl(&vp_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
@@ -3040,6 +3251,7 @@ impl VerificationContract {
         require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
 
         let round = dispute.round;
         let dispute_key = DataKey::MilestoneDispute(player_id, milestone_index, round);
@@ -3129,6 +3341,159 @@ impl VerificationContract {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // GDPR right-to-erasure (issue #1373)
+    // -------------------------------------------------------------------------
+
+    /// Paged erasure of a player's verification state (admin only).
+    ///
+    /// Removes `Milestone`, `MilestoneCounter`, `PlayerAffiliations`,
+    /// `PlayerDisputes`, and `MilestoneDispute` records for the player in
+    /// pages of `PURGE_PAGE_SIZE`. Start with `cursor=0` and pass the returned cursor to the
+    /// next call; any other cursor is rejected. Scalar keys are removed on
+    /// the final page.
+    ///
+    /// **Note:** Ledger history is immutable — this only removes current-state
+    /// entries. See `docs/PLAYER_ERASURE.md` for the legal/product sign-off.
+    pub fn purge_player_data(
+        env: Env,
+        player_id: u64,
+        cursor: u32,
+    ) -> Result<(u32, bool), VerificationError> {
+        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        // Erasure is a compliance operation and stays available while paused (#1823).
+        Self::require_initialized(&env)?;
+        Self::bump_instance_ttl(&env);
+
+        // #1807: refuse unless registration says erasure is pending (fails closed).
+        let reg_addr: Address = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::RegistrationContract)
+            .ok_or(VerificationError::ErasureNotAuthorized)?;
+        let args: Vec<Val> = (player_id,).into_val(&env);
+        match env.try_invoke_contract::<bool, soroban_sdk::Error>(
+            &reg_addr,
+            &Symbol::new(&env, "is_erasure_authorized"),
+            args,
+        ) {
+            Ok(Ok(true)) => {}
+            _ => return Err(VerificationError::ErasureNotAuthorized),
+        }
+
+        let mut removed: u32 = 0;
+
+        let total: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MilestoneCounter(player_id))
+            .unwrap_or(0u32);
+        let expected_cursor: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PurgeCursor(player_id))
+            .unwrap_or(0u32);
+        if cursor != expected_cursor || cursor > total {
+            return Err(VerificationError::InvalidPurgeCursor);
+        }
+
+        let start = cursor;
+        let end = start.saturating_add(PURGE_PAGE_SIZE).min(total);
+
+        for idx in start..end {
+            // Remove milestone record, dropping the player from its
+            // validator's distinct-player index first.
+            let mk = DataKey::Milestone(player_id, idx);
+            if let Some(milestone) = env.storage().persistent().get::<DataKey, Milestone>(&mk) {
+                removed +=
+                    Self::purge_validator_player_links(&env, &milestone.validator, player_id);
+                env.storage().persistent().remove(&mk);
+                removed += 1;
+            }
+            // Remove attestation and re-review flags for this milestone.
+            for key in [
+                DataKey::MilestoneAttestors(player_id, idx),
+                DataKey::MilestonePendingReReview(player_id, idx),
+            ] {
+                if env.storage().persistent().has(&key) {
+                    env.storage().persistent().remove(&key);
+                    removed += 1;
+                }
+            }
+            // Remove any associated dispute.
+            let rk = DataKey::DisputeRound(player_id, idx);
+            let last_round: u32 = env.storage().persistent().get(&rk).unwrap_or(0);
+            for round in 1..=last_round {
+                let dk = DataKey::MilestoneDispute(player_id, idx, round);
+                if env.storage().persistent().has(&dk) {
+                    env.storage().persistent().remove(&dk);
+                    removed += 1;
+                }
+            }
+            env.storage().persistent().remove(&rk);
+        }
+
+        let next_cursor = end;
+        let more = next_cursor < total;
+
+        if more {
+            let key = DataKey::PurgeCursor(player_id);
+            env.storage().persistent().set(&key, &next_cursor);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        } else {
+            for key in [
+                DataKey::PlayerAffiliations(player_id),
+                DataKey::PlayerDisputes(player_id),
+                DataKey::MilestoneCounter(player_id),
+            ] {
+                if env.storage().persistent().has(&key) {
+                    env.storage().persistent().remove(&key);
+                    removed += 1;
+                }
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PurgeCursor(player_id));
+        }
+
+        events::player_data_purged(&env, &admin, player_id, removed, more);
+        Ok((next_cursor, more))
+    }
+
+    /// Remove every `(validator, player)` link written by `approve_milestone`:
+    /// the player's entry in `ValidatorPlayers(validator)` (keeping
+    /// `ValidatorPlayerCount` in step), `ValidatorPlayerMilestoneCount` and
+    /// `ValidatorPlayerWindowStart`. Idempotent. Returns entries changed.
+    fn purge_validator_player_links(env: &Env, validator: &Address, player_id: u64) -> u32 {
+        let mut removed: u32 = 0;
+        let vp_key = DataKey::ValidatorPlayers(validator.clone());
+        if let Some(mut players) = env.storage().persistent().get::<DataKey, Vec<u64>>(&vp_key) {
+            if let Some(pos) = players.first_index_of(player_id) {
+                players.remove(pos);
+                env.storage().persistent().set(&vp_key, &players);
+                env.storage().persistent().extend_ttl(
+                    &vp_key,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                );
+                Self::set_validator_player_count(env, validator, players.len());
+                removed += 1;
+            }
+        }
+        for key in [
+            DataKey::ValidatorPlayerMilestoneCount(validator.clone(), player_id),
+            DataKey::ValidatorPlayerWindowStart(validator.clone(), player_id),
+        ] {
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().remove(&key);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Returns the contract health status.
     ///
     /// Meaningful fields: `initialized`, `paused`, `migration_window_open`.
@@ -3163,6 +3528,36 @@ impl VerificationContract {
         String::from_str(&env, CONTRACT_VERSION)
     }
 
+    /// Stable contract identifier used by the on-chain wiring handshake (#1610).
+    pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+        soroban_sdk::Symbol::new(&env, "verification")
+    }
+
+    /// Returns the compile-time protocol limits clients need to pre-validate
+    /// input. Configurable values (threshold, voting window, jury config) are
+    /// not included; use their dedicated getters.
+    pub fn get_limits(_env: Env) -> VerificationLimits {
+        VerificationLimits {
+            max_validators: MAX_VALIDATORS,
+            max_milestones_per_player_val: MAX_MILESTONES_PER_PLAYER_PER_VALIDATOR,
+            max_global_milestone_index: MAX_GLOBAL_MILESTONE_INDEX,
+            min_credentials_len: MIN_CREDENTIALS_LEN,
+            max_credentials_len: MAX_CREDENTIALS_LEN,
+            max_description_len: MAX_DESCRIPTION_LEN,
+            max_specializations: MAX_SPECIALIZATIONS,
+            max_specialization_tag_len: MAX_SPECIALIZATION_TAG_LEN,
+            max_pending_votes_per_val: MAX_PENDING_VOTES_PER_VALIDATOR,
+            max_dispute_rounds: MAX_DISPUTE_ROUNDS,
+            dispute_reopen_cooldown_secs: DISPUTE_REOPEN_COOLDOWN_SECS,
+            max_open_disputes_per_player: MAX_OPEN_DISPUTES_PER_PLAYER,
+            min_voting_window_secs: MIN_VOTING_WINDOW_SECS,
+            max_voting_window_secs: MAX_VOTING_WINDOW_SECS,
+            min_jury_window_secs: MIN_JURY_WINDOW_SECS,
+            max_jury_window_secs: MAX_JURY_WINDOW_SECS,
+            max_attest_future_skew_secs: MAX_ATTESTATION_FUTURE_TOLERANCE_SECS,
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Milestone dispute (issue #471)
     // -------------------------------------------------------------------------
@@ -3185,6 +3580,7 @@ impl VerificationContract {
         Self::bump_instance_ttl(&env);
         Self::require_not_paused(&env)?;
         Self::require_initialized(&env)?;
+        Self::require_player_not_erased(&env, player_id)?;
 
         player_wallet.require_auth();
 
@@ -3199,16 +3595,16 @@ impl VerificationContract {
             .instance()
             .get::<DataKey, Address>(&DataKey::RegistrationContract)
             .ok_or(VerificationError::RegistrationCallFailed)?;
-        let args: Vec<Val> = (player_id,).into_val(&env);
-        let profile: RegPlayerProfile = env
-            .try_invoke_contract::<RegPlayerProfile, VerificationError>(
+        let args: Vec<Val> = (player_wallet.clone(),).into_val(&env);
+        let owner_player_id: u64 = env
+            .try_invoke_contract::<u64, VerificationError>(
                 &reg_addr,
-                &Symbol::new(&env, "get_player"),
+                &Symbol::new(&env, "get_player_id_by_wallet"),
                 args,
             )
             .map_err(|_| VerificationError::RegistrationCallFailed)?
             .map_err(|_| VerificationError::RegistrationCallFailed)?;
-        if profile.wallet != player_wallet {
+        if owner_player_id != player_id {
             return Err(VerificationError::Unauthorized);
         }
 
@@ -3383,7 +3779,7 @@ impl VerificationContract {
             .get(&DataKey::DisputeRound(player_id, milestone_index))
             .ok_or(VerificationError::MilestoneNotFound)?;
         let dispute_key = DataKey::MilestoneDispute(player_id, milestone_index, round);
-        let mut dispute: MilestoneDispute = env
+        let dispute: MilestoneDispute = env
             .storage()
             .persistent()
             .get(&dispute_key)
@@ -3398,11 +3794,31 @@ impl VerificationContract {
         }
 
         let now = env.ledger().timestamp();
+        Self::close_dispute(&env, player_id, milestone_index, round, upheld, now)?;
+        events::dispute_resolved(&env, &admin, player_id, milestone_index, upheld);
+        Ok(())
+    }
+
+    /// Shared admin/jury dispute close-out. Keep events in the individual callers.
+    /// Persists the final record with audit TTL before updating open-dispute indexes.
+    fn close_dispute(
+        env: &Env,
+        player_id: u64,
+        milestone_index: u32,
+        round: u32,
+        upheld: bool,
+        now: u64,
+    ) -> Result<(), VerificationError> {
+        let dispute_key = DataKey::MilestoneDispute(player_id, milestone_index, round);
+        let mut dispute: MilestoneDispute = env
+            .storage()
+            .persistent()
+            .get(&dispute_key)
+            .ok_or(VerificationError::MilestoneNotFound)?;
         dispute.resolved = true;
         dispute.upheld = upheld;
         dispute.resolved_at = now;
         env.storage().persistent().set(&dispute_key, &dispute);
-        // Fix #1451: keep the resolved dispute record alive for auditability.
         env.storage()
             .persistent()
             .extend_ttl(&dispute_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
@@ -3416,7 +3832,6 @@ impl VerificationContract {
             &DataKey::ActiveDisputesCount,
             &safe_sub_u32(count, 1).map_err(|_| VerificationError::Overflow)?,
         );
-
         let poc_key = DataKey::PlayerOpenDisputeCount(player_id);
         let poc: u32 = env.storage().persistent().get(&poc_key).unwrap_or(0u32);
         if poc > 0 {
@@ -3425,14 +3840,13 @@ impl VerificationContract {
                 &safe_sub_u32(poc, 1).map_err(|_| VerificationError::Overflow)?,
             );
         }
-
         let open_index_key = DataKey::OpenDisputeIndex;
         let open_index: Vec<(u64, u32, u32)> = env
             .storage()
             .persistent()
             .get(&open_index_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut new_index: Vec<(u64, u32, u32)> = Vec::new(&env);
+            .unwrap_or_else(|| Vec::new(env));
+        let mut new_index: Vec<(u64, u32, u32)> = Vec::new(env);
         for i in 0..open_index.len() {
             let entry = open_index.get(i).unwrap();
             if entry != (player_id, milestone_index, round) {
@@ -3447,8 +3861,6 @@ impl VerificationContract {
                 PERSISTENT_TTL_MAX,
             );
         }
-
-        events::dispute_resolved(&env, &admin, player_id, milestone_index, upheld);
         Ok(())
     }
 
@@ -3694,7 +4106,7 @@ impl VerificationContract {
             .get(&DataKey::DisputeRound(player_id, milestone_index))
             .ok_or(VerificationError::MilestoneNotFound)?;
         let dispute_key = DataKey::MilestoneDispute(player_id, milestone_index, round);
-        let mut dispute: MilestoneDispute = env
+        let dispute: MilestoneDispute = env
             .storage()
             .persistent()
             .get(&dispute_key)
@@ -3743,54 +4155,7 @@ impl VerificationContract {
             false
         };
 
-        dispute.resolved = true;
-        dispute.upheld = upheld;
-        dispute.resolved_at = now;
-        env.storage().persistent().set(&dispute_key, &dispute);
-
-        // Decrement active disputes counter.
-        let count: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ActiveDisputesCount)
-            .unwrap_or(0u32);
-        env.storage().instance().set(
-            &DataKey::ActiveDisputesCount,
-            &safe_sub_u32(count, 1).map_err(|_| VerificationError::Overflow)?,
-        );
-
-        let poc_key = DataKey::PlayerOpenDisputeCount(player_id);
-        let poc: u32 = env.storage().persistent().get(&poc_key).unwrap_or(0u32);
-        if poc > 0 {
-            env.storage().persistent().set(
-                &poc_key,
-                &safe_sub_u32(poc, 1).map_err(|_| VerificationError::Overflow)?,
-            );
-        }
-
-        // Remove from the global open-dispute index.
-        let open_index_key = DataKey::OpenDisputeIndex;
-        let open_index: Vec<(u64, u32, u32)> = env
-            .storage()
-            .persistent()
-            .get(&open_index_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        let mut new_index: Vec<(u64, u32, u32)> = Vec::new(&env);
-        for i in 0..open_index.len() {
-            let entry = open_index.get(i).unwrap();
-            if entry != (player_id, milestone_index, round) {
-                new_index.push_back(entry);
-            }
-        }
-        env.storage().persistent().set(&open_index_key, &new_index);
-        if !new_index.is_empty() {
-            env.storage().persistent().extend_ttl(
-                &open_index_key,
-                PERSISTENT_TTL_MIN,
-                PERSISTENT_TTL_MAX,
-            );
-        }
-
+        Self::close_dispute(&env, player_id, milestone_index, round, upheld, now)?;
         events::dispute_tallied(
             &env,
             player_id,
@@ -4088,11 +4453,8 @@ impl VerificationContract {
         offset: u32,
         limit: u32,
     ) -> Vec<MilestoneDispute> {
-        let cap = limit.min(50);
+        let cap = limit.clamp(1, 50);
         let mut results = Vec::new(env);
-        if cap == 0 {
-            return results;
-        }
 
         let disputes_key = DataKey::PlayerDisputes(player_id);
         let indices: Vec<u32> = if let Some(stored) = env
@@ -4176,6 +4538,15 @@ impl VerificationContract {
                     .get::<DataKey, u32>(&DataKey::TotalMilestoneCount)
                     .unwrap_or(0u32) as u64
             })
+    }
+
+    /// Persist the O(1) distinct-player counter used by the activity report.
+    fn set_validator_player_count(env: &Env, validator: &Address, count: u32) {
+        let key = DataKey::ValidatorPlayerCount(validator.clone());
+        env.storage().persistent().set(&key, &count);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
     }
 
     /// Increment both milestone totals. Neither can fail: the u64 count cannot
@@ -4269,6 +4640,50 @@ impl VerificationContract {
         Ok(())
     }
 
+    /// Require that the player has not been erased via `registration.deregister_player`.
+    /// This is the push-model erasure guard — registration pushes a tombstone to each
+    /// contract rather than each contract pulling from registration on every write.
+    fn require_player_not_erased(env: &Env, player_id: u64) -> Result<(), VerificationError> {
+        if env
+            .storage()
+            .persistent()
+            .get::<DataKey, bool>(&DataKey::Erased(player_id))
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::PlayerErased);
+        }
+        Ok(())
+    }
+
+    /// Mark a player as erased. Called by `registration.deregister_player` after
+    /// purging the player's data from all contracts. Once set, all player-scoped
+    /// writes are permanently blocked for this player_id.
+    ///
+    /// Only the registration contract may call this function (enforced via auth).
+    pub fn mark_player_erased(env: Env, player_id: u64) -> Result<(), VerificationError> {
+        // Verify the caller is the registration contract
+        let registration_addr = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::RegistrationContract);
+        let registration_addr =
+            registration_addr.ok_or(VerificationError::RegistrationNotConfigured)?;
+
+        registration_addr.require_auth();
+
+        // Write the tombstone flag with long TTL (same as core identity data)
+        env.storage()
+            .persistent()
+            .set(&DataKey::Erased(player_id), &true);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Erased(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+
+        Ok(())
+    }
+
     /// Enforce the per-wallet validator registration cooldown.
     ///
     /// Reads the last-sent timestamp stored under `last_sent_key`.  If a
@@ -4279,6 +4694,7 @@ impl VerificationContract {
         let cooldown_secs: u64 = env
             .storage()
             .instance()
+            // Dummy `0` discriminator is part of the stored key; see `DataKey::RegCooldownSecs`.
             .get(&DataKey::RegCooldownSecs(0))
             .unwrap_or(DEFAULT_REG_COOLDOWN_SECS);
 
@@ -4302,6 +4718,24 @@ impl VerificationContract {
     }
 
     /// Shared input validation for `register_validator` / `batch_register_validators`.
+    /// Validate both tag bounds and pairwise uniqueness (bounded at 10 tags).
+    fn validate_specializations(tags: &Vec<String>) -> Result<(), VerificationError> {
+        if tags.len() > MAX_SPECIALIZATIONS {
+            return Err(VerificationError::InvalidInput);
+        }
+        for i in 0..tags.len() {
+            let tag = tags.get(i).unwrap();
+            if tag.is_empty() || tag.len() > MAX_SPECIALIZATION_TAG_LEN {
+                return Err(VerificationError::InvalidInput);
+            }
+            for j in 0..i {
+                if tags.get(j).unwrap() == tag {
+                    return Err(VerificationError::InvalidInput);
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate_validator_input(
         env: &Env,
         wallet: &Address,
@@ -4317,15 +4751,7 @@ impl VerificationContract {
         if affiliation.len() > MAX_CREDENTIALS_LEN {
             return Err(VerificationError::InvalidInput);
         }
-        if specializations.len() > MAX_SPECIALIZATIONS {
-            return Err(VerificationError::InvalidInput);
-        }
-        for i in 0..specializations.len() {
-            let tag = specializations.get(i).unwrap();
-            if tag.is_empty() || tag.len() > MAX_SPECIALIZATION_TAG_LEN {
-                return Err(VerificationError::InvalidInput);
-            }
-        }
+        Self::validate_specializations(specializations)?;
         if env
             .storage()
             .persistent()
@@ -4527,7 +4953,17 @@ impl VerificationContract {
     /// small constant number of entries regardless of how many claims exist
     /// contract-wide or how long the validator has been registered. Returns
     /// the number of claims actually decremented, for the emitted event.
-    fn invalidate_pending_votes_for_validator(env: &Env, wallet: &Address) -> u32 {
+    ///
+    /// #1613: after retracting the vote, a claim whose snapshotted threshold
+    /// exceeds `active_count` can never commit, so its round is aborted: the
+    /// remaining votes are deleted, the claim is removed (the evidence may be
+    /// re-attested under the then-current threshold) and
+    /// `attestation_round_aborted` is emitted.
+    fn invalidate_pending_votes_for_validator(
+        env: &Env,
+        wallet: &Address,
+        active_count: u32,
+    ) -> u32 {
         let pending_votes_key = DataKey::ValidatorPendingVotes(wallet.clone());
         let refs: Vec<PendingVoteRef> = env
             .storage()
@@ -4570,6 +5006,19 @@ impl VerificationContract {
                     );
                     env.storage().persistent().remove(&vote_key);
                     invalidated += 1;
+
+                    if claim.threshold > active_count {
+                        Self::delete_claim_round_votes(env, &claim);
+                        env.storage().persistent().remove(&claim_key);
+                        events::attestation_round_aborted(
+                            env,
+                            claim.player_id,
+                            &claim.evidence_hash,
+                            claim.round,
+                            claim.threshold,
+                            active_count,
+                        );
+                    }
                 }
             }
         }
@@ -4650,54 +5099,35 @@ impl VerificationContract {
     /// Gate milestone commitment on the player being currently active in
     /// the registration contract (issue #1399).
     ///
-    /// **Documented permissive fallback**: if `DataKey::RegistrationContract`
-    /// has never been wired (`set_registration_contract`), this check is
-    /// skipped entirely and the call is allowed through unchanged — this
-    /// preserves today's behavior for any deployment/test that has not yet
-    /// wired the registration contract. Production deployments MUST call
-    /// `set_registration_contract` for this gate to have any effect; an
-    /// unwired contract is not a bypass mechanism, it is the pre-#1399
-    /// default.
+    /// Fails closed: if `DataKey::RegistrationContract` has never been wired
+    /// (`set_registration_contract`) the call is rejected with
+    /// `RegistrationNotConfigured` (issue #1622), matching progress's
+    /// `RegistrationNotConfigured` behaviour (#1409).
     ///
-    /// Once wired:
-    /// 1. `get_player(player_id)` must succeed — any failure (unknown
-    ///    `player_id`, or a minimal stub that does not implement this
-    ///    method at all) is treated uniformly as `PlayerNotRegistered`.
-    /// 2. `is_player_deactivated(player_id)` is then consulted on a
-    ///    best-effort basis: `true` → `PlayerDeactivated`. If the callee
-    ///    does not implement this method (an older/minimal registration
-    ///    stub), the call fails at the host level and is treated as "not
-    ///    deactivated" rather than failing closed, since this method is a
-    ///    newer addition to the registration contract surface than
-    ///    `get_player` itself.
+    /// Once wired, a single `get_player_status(player_id)` call decides:
+    /// any failure (unknown `player_id`) → `PlayerNotRegistered`;
+    /// `Deactivated` → `PlayerDeactivated`; `Active` → allowed.
     fn require_active_player(env: &Env, player_id: u64) -> Result<(), VerificationError> {
         let Some(reg_addr) = env
             .storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::RegistrationContract)
         else {
-            return Ok(());
+            return Err(VerificationError::RegistrationNotConfigured);
         };
 
         let args: Vec<Val> = (player_id,).into_val(env);
-
-        let exists = env.try_invoke_contract::<RegPlayerProfile, VerificationError>(
+        let status = env.try_invoke_contract::<RegPlayerStatus, soroban_sdk::Error>(
             &reg_addr,
-            &Symbol::new(env, "get_player"),
-            args.clone(),
-        );
-        match exists {
-            Ok(Ok(_)) => {}
-            _ => return Err(VerificationError::PlayerNotRegistered),
-        }
-
-        let deactivated = env.try_invoke_contract::<bool, VerificationError>(
-            &reg_addr,
-            &Symbol::new(env, "is_player_deactivated"),
+            &Symbol::new(env, "get_player_status"),
             args,
         );
-        if let Ok(Ok(true)) = deactivated {
-            return Err(VerificationError::PlayerDeactivated);
+        match status {
+            Ok(Ok(RegPlayerStatus::Active)) => {}
+            Ok(Ok(RegPlayerStatus::Deactivated)) => {
+                return Err(VerificationError::PlayerDeactivated)
+            }
+            _ => return Err(VerificationError::PlayerNotRegistered),
         }
 
         Ok(())
@@ -4710,6 +5140,7 @@ impl VerificationContract {
     fn commit_approved_milestone(
         env: &Env,
         validator_wallet: &Address,
+        validator: &Validator,
         player_id: u64,
         description: String,
         evidence_hash: String,
@@ -4732,16 +5163,22 @@ impl VerificationContract {
             }
         }
 
-        // Check per-validator limit for every attestor before any
-        // storage is mutated. If any attestor is at the cap the whole
-        // commit is rejected atomically.
-        for i in 0..unique_attestors.len() {
-            let attestor = unique_attestors.get(i).unwrap();
-            let vp_key = DataKey::ValidatorPlayerMilestoneCount(attestor.clone(), player_id);
-            let vp_count: u32 = env.storage().persistent().get(&vp_key).unwrap_or(0u32);
-            if vp_count >= MAX_MILESTONES_PER_PLAYER_PER_VALIDATOR {
-                return Err(VerificationError::MilestoneLimitExceeded);
-            }
+        // #1615: only the committing validator counts toward the cap. In
+        // k-of-n mode co-attestors cannot commit alone, so charging them as
+        // well made `floor(5n/k)` a permanent ceiling on a player's milestones.
+        // The count is also windowed, so the ceiling is a rate, not a total.
+        let now = env.ledger().timestamp();
+        let vp_key = DataKey::ValidatorPlayerMilestoneCount(validator_wallet.clone(), player_id);
+        let vw_key = DataKey::ValidatorPlayerWindowStart(validator_wallet.clone(), player_id);
+        let window_start: u64 = env.storage().persistent().get(&vw_key).unwrap_or(0u64);
+        let window_open = now < window_start.saturating_add(PLAYER_VALIDATOR_WINDOW_SECS);
+        let vp_count: u32 = if window_open {
+            env.storage().persistent().get(&vp_key).unwrap_or(0u32)
+        } else {
+            0
+        };
+        if vp_count >= MAX_MILESTONES_PER_PLAYER_PER_VALIDATOR {
+            return Err(VerificationError::MilestoneLimitExceeded);
         }
 
         let counter_key = DataKey::MilestoneCounter(player_id);
@@ -4801,19 +5238,18 @@ impl VerificationContract {
             .persistent()
             .extend_ttl(&val_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
-        // Every attestor counts toward its own per-player cap, matching the
-        // pre-commit check above.
-        for i in 0..unique_attestors.len() {
-            let attestor = unique_attestors.get(i).unwrap();
-            let vp_key = DataKey::ValidatorPlayerMilestoneCount(attestor, player_id);
-            let vp_count: u32 = env.storage().persistent().get(&vp_key).unwrap_or(0u32);
-            env.storage().persistent().set(
-                &vp_key,
-                &(safe_add_u32(vp_count, 1).map_err(|_| VerificationError::Overflow)?),
-            );
+        env.storage().persistent().set(
+            &vp_key,
+            &(safe_add_u32(vp_count, 1).map_err(|_| VerificationError::Overflow)?),
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&vp_key, PERSISTENT_TTL_MAX, PERSISTENT_TTL_MAX);
+        if !window_open || vp_count == 0 {
+            env.storage().persistent().set(&vw_key, &now);
             env.storage()
                 .persistent()
-                .extend_ttl(&vp_key, PERSISTENT_TTL_MAX, PERSISTENT_TTL_MAX);
+                .extend_ttl(&vw_key, PERSISTENT_TTL_MAX, PERSISTENT_TTL_MAX);
         }
 
         let vp_index_key = DataKey::ValidatorPlayers(validator_wallet.clone());
@@ -4825,6 +5261,7 @@ impl VerificationContract {
         if !vp_players.contains(player_id) {
             vp_players.push_back(player_id);
             env.storage().persistent().set(&vp_index_key, &vp_players);
+            Self::set_validator_player_count(env, validator_wallet, vp_players.len());
             env.storage().persistent().extend_ttl(
                 &vp_index_key,
                 PERSISTENT_TTL_MAX,
@@ -4870,12 +5307,6 @@ impl VerificationContract {
 
         // Diversity check uses the primary validator (the one whose vote
         // crossed the threshold) — this preserves the existing behaviour.
-        let validator: Validator = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Validator(validator_wallet.clone()))
-            .unwrap();
-
         let mut player_affiliations: Vec<String> = env
             .storage()
             .persistent()
@@ -4988,6 +5419,177 @@ impl VerificationContract {
 // =============================================================================
 #[cfg(test)]
 mod tests {
+
+    // #1686: validator specialization changes must be indexable and deduplicated.
+    #[test]
+    fn test_specialization_update_emits_old_and_new_lists() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        let validator = Address::generate(&env);
+        let old = soroban_sdk::vec![&env, String::from_str(&env, "physical-stats")];
+        let new = soroban_sdk::vec![&env, String::from_str(&env, "identity-kyc")];
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA-B-License"),
+            &String::from_str(&env, "Default Academy"),
+            &old,
+        );
+        client.set_validator_specializations(&validator, &new);
+        assert_eq!(
+            env.events().all(),
+            soroban_sdk::vec![
+                &env,
+                (
+                    client.address.clone(),
+                    (Symbol::new(&env, "validator_specialization_updated"), admin,).into_val(&env),
+                    (validator.clone(), old, new.clone()).into_val(&env),
+                )
+            ]
+        );
+        assert_eq!(client.get_validator(&validator).specializations, new);
+    }
+
+    #[test]
+    fn test_set_specializations_rejects_duplicate_tags_and_keeps_original() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let validator = Address::generate(&env);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA-B-License"),
+            &String::from_str(&env, "Default Academy"),
+            &Vec::new(&env),
+        );
+        let tag = String::from_str(&env, "physical-stats");
+        let duplicate = soroban_sdk::vec![&env, tag.clone(), tag];
+        assert_eq!(
+            client.try_set_validator_specializations(&validator, &duplicate),
+            Err(Ok(VerificationError::InvalidInput))
+        );
+        assert_eq!(client.get_validator(&validator).specializations.len(), 0);
+    }
+
+    #[test]
+    fn test_register_validator_rejects_duplicate_specializations() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let wallet = Address::generate(&env);
+        let tag = String::from_str(&env, "physical-stats");
+        let duplicate = soroban_sdk::vec![&env, tag.clone(), tag];
+        assert_eq!(
+            client.try_register_validator(
+                &wallet,
+                &String::from_str(&env, "UEFA-B-License"),
+                &String::from_str(&env, "Default Academy"),
+                &duplicate,
+            ),
+            Err(Ok(VerificationError::InvalidInput))
+        );
+        assert!(client.try_get_validator(&wallet).is_err());
+    }
+
+    #[test]
+    fn test_batch_register_validators_rejects_duplicate_specializations() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let wallet = Address::generate(&env);
+        let tag = String::from_str(&env, "physical-stats");
+        let entries = soroban_sdk::vec![
+            &env,
+            (
+                wallet.clone(),
+                String::from_str(&env, "UEFA-B-License"),
+                String::from_str(&env, "Default Academy"),
+                soroban_sdk::vec![&env, tag.clone(), tag],
+            )
+        ];
+        assert_eq!(
+            client.try_batch_register_validators(&entries),
+            Err(Ok(VerificationError::InvalidInput))
+        );
+        assert!(client.try_get_validator(&wallet).is_err());
+    }
+
+    // #1687: reject empty and 1/2-byte descriptions in all three entrypoints.
+    #[test]
+    fn test_approve_milestone_rejects_short_descriptions() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let validator = Address::generate(&env);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA-B-License"),
+            &String::from_str(&env, "Default Academy"),
+            &Vec::new(&env),
+        );
+        for short in ["", "x", "xy"] {
+            assert_eq!(
+                client.try_approve_milestone(
+                    &validator,
+                    &1u64,
+                    &String::from_str(&env, short),
+                    &String::from_str(&env, VALID_CID_V0),
+                    &None,
+                ),
+                Err(Ok(VerificationError::InvalidInput))
+            );
+        }
+        assert_eq!(client.get_milestone_count(&1u64), 0);
+    }
+
+    #[test]
+    fn test_attest_milestone_rejects_short_descriptions() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let validator = Address::generate(&env);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA-B-License"),
+            &String::from_str(&env, "Default Academy"),
+            &Vec::new(&env),
+        );
+        for short in ["", "x", "xy"] {
+            assert_eq!(
+                client.try_attest_milestone(
+                    &validator,
+                    &1u64,
+                    &String::from_str(&env, short),
+                    &String::from_str(&env, VALID_CID_V0),
+                ),
+                Err(Ok(VerificationError::InvalidInput))
+            );
+        }
+    }
+
+    #[test]
+    fn test_submit_attested_milestone_rejects_short_descriptions() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let validator = Address::generate(&env);
+        let relayer = Address::generate(&env);
+        for short in ["", "x", "xy"] {
+            let attestation = MilestoneAttestation {
+                validator_wallet: validator.clone(),
+                player_id: 1,
+                description: String::from_str(&env, short),
+                evidence_hash: String::from_str(&env, VALID_CID_V0),
+                nonce: 1,
+                expires_at: env.ledger().timestamp() + 100,
+                contract_id: client.address.clone(),
+                network_id: env.ledger().network_id(),
+            };
+            assert_eq!(
+                client.try_submit_attested_milestone(
+                    &relayer,
+                    &attestation,
+                    &BytesN::<64>::from_array(&env, &[0u8; 64]),
+                ),
+                Err(Ok(VerificationError::InvalidInput))
+            );
+        }
+    }
+
     use super::*;
     use scoutchain_shared_types::ProgressLevel;
     use soroban_sdk::{
@@ -4995,14 +5597,64 @@ mod tests {
         Env, IntoVal, String, Symbol,
     };
 
-    fn setup() -> (Env, VerificationContractClient<'static>) {
+    #[test]
+    fn get_limits_returns_protocol_constants() {
+        let (_env, client) = setup();
+        assert_eq!(
+            client.get_limits(),
+            VerificationLimits {
+                max_validators: MAX_VALIDATORS,
+                max_milestones_per_player_val: MAX_MILESTONES_PER_PLAYER_PER_VALIDATOR,
+                max_global_milestone_index: MAX_GLOBAL_MILESTONE_INDEX,
+                min_credentials_len: MIN_CREDENTIALS_LEN,
+                max_credentials_len: MAX_CREDENTIALS_LEN,
+                max_description_len: MAX_DESCRIPTION_LEN,
+                max_specializations: MAX_SPECIALIZATIONS,
+                max_specialization_tag_len: MAX_SPECIALIZATION_TAG_LEN,
+                max_pending_votes_per_val: MAX_PENDING_VOTES_PER_VALIDATOR,
+                max_dispute_rounds: MAX_DISPUTE_ROUNDS,
+                dispute_reopen_cooldown_secs: DISPUTE_REOPEN_COOLDOWN_SECS,
+                max_open_disputes_per_player: MAX_OPEN_DISPUTES_PER_PLAYER,
+                min_voting_window_secs: MIN_VOTING_WINDOW_SECS,
+                max_voting_window_secs: MAX_VOTING_WINDOW_SECS,
+                min_jury_window_secs: MIN_JURY_WINDOW_SECS,
+                max_jury_window_secs: MAX_JURY_WINDOW_SECS,
+                max_attest_future_skew_secs: MAX_ATTESTATION_FUTURE_TOLERANCE_SECS,
+            }
+        );
+    }
+
+    fn setup_env() -> Env {
         let env = Env::default();
         env.mock_all_auths();
         env.ledger().with_mut(|l| {
             l.sequence_number = 1;
         });
-        let id = env.register(VerificationContract, ());
-        let client = VerificationContractClient::new(&env, &id);
+        env
+    }
+
+    /// Deploy with `admin` passed to the constructor (initialization is atomic
+    /// with deployment, #1369).
+    fn deploy(env: &Env, admin: &Address) -> VerificationContractClient<'static> {
+        let id = env.register(VerificationContract, (admin.clone(),));
+        VerificationContractClient::new(env, &id)
+    }
+
+    /// `deploy` plus an always-`Active` registration peer, for tests that
+    /// commit milestones but are not about registration (#1622 fails closed
+    /// when no registration contract is wired).
+    fn deploy_active(env: &Env, admin: &Address) -> VerificationContractClient<'static> {
+        let client = deploy(env, admin);
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(env),
+        );
+        client
+    }
+
+    /// An already-initialized contract with a throwaway admin.
+    fn setup() -> (Env, VerificationContractClient<'static>) {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
         (env, client)
     }
 
@@ -5015,10 +5667,20 @@ mod tests {
     #[contracttype]
     enum StubKey {
         Owner,
+        PlayerId,
     }
 
     #[contractimpl]
     impl RegStub {
+        /// Wiring handshake (#1610): report the kind of contract this stub stands in for.
+        pub fn contract_kind(env: Env) -> soroban_sdk::Symbol {
+            soroban_sdk::Symbol::new(&env, "registration")
+        }
+
+        pub fn version(env: Env) -> soroban_sdk::String {
+            soroban_sdk::String::from_str(&env, "2.0.0")
+        }
+
         pub fn initialize(env: Env, owner: Address) {
             env.storage().persistent().set(&StubKey::Owner, &owner);
         }
@@ -5041,8 +5703,23 @@ mod tests {
             }
         }
 
-        pub fn is_player_deactivated(_env: Env, _player_id: u64) -> bool {
-            false
+        pub fn get_player_id_by_wallet(env: Env, wallet: Address) -> u64 {
+            let owner: Address = env.storage().persistent().get(&StubKey::Owner).unwrap();
+            if wallet != owner {
+                return 0u64;
+            }
+            env.storage()
+                .persistent()
+                .get(&StubKey::PlayerId)
+                .unwrap_or(1u64)
+        }
+        pub fn set_player_id(env: Env, player_id: u64) {
+            env.storage()
+                .persistent()
+                .set(&StubKey::PlayerId, &player_id);
+        }
+        pub fn get_player_status(_env: Env, _player_id: u64) -> RegPlayerStatus {
+            RegPlayerStatus::Active
         }
     }
 
@@ -5053,11 +5730,12 @@ mod tests {
         env: &Env,
         client: &VerificationContractClient<'static>,
         owner: &Address,
-    ) {
+    ) -> Address {
         let reg_id = env.register(RegStub, ());
         let reg_client = RegStubClient::new(env, &reg_id);
         reg_client.initialize(owner);
         client.set_registration_contract(&reg_id);
+        reg_id
     }
 
     // A valid 46-character CIDv0 for use in tests.
@@ -5086,29 +5764,135 @@ mod tests {
         String::from_str(env, &s)
     }
 
+    // #1695 — historical unique milestone count, not active count or rounds.
+    fn setup_dispute_count_scenario() -> (Env, VerificationContractClient<'static>, Address) {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        setup_with_registration(&env, &client, &wallet);
+        let validator = Address::generate(&env);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "Coach A License"),
+            &String::from_str(&env, "Default Academy"),
+            &Vec::new(&env),
+        );
+        client.approve_milestone(
+            &validator,
+            &1u64,
+            &String::from_str(&env, "Milestone A"),
+            &String::from_str(&env, VALID_CID_V0),
+            &None,
+        );
+        client.approve_milestone(
+            &validator,
+            &1u64,
+            &String::from_str(&env, "Milestone B"),
+            &String::from_str(&env, VALID_CID_V0_2),
+            &None,
+        );
+        (env, client, wallet)
+    }
+
+    #[test]
+    fn test_get_player_dispute_count_zero_before_any_disputes() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        assert_eq!(client.get_player_dispute_count(&1u64), 0);
+    }
+
+    #[test]
+    fn test_get_player_dispute_count_unknown_player_is_zero() {
+        let (_env, client, _) = setup_dispute_count_scenario();
+        assert_eq!(client.get_player_dispute_count(&9_999u64), 0);
+        assert_eq!(client.get_player_dispute_count(&1u64), 0);
+    }
+
+    #[test]
+    fn test_get_player_dispute_count_two_open_milestones_is_two() {
+        let (env, client, wallet) = setup_dispute_count_scenario();
+        for i in 1..=2u32 {
+            client.dispute_milestone(
+                &wallet,
+                &1u64,
+                &i,
+                &String::from_str(&env, "Ownership"),
+                &0u32,
+            );
+        }
+        assert_eq!(client.get_player_dispute_count(&1u64), 2);
+        assert_eq!(client.get_active_disputes_count(), 2);
+        assert_eq!(client.get_player_disputes(&1u64, &0u32, &10u32).len(), 2);
+    }
+
+    #[test]
+    fn test_get_player_dispute_count_resolve_one_keeps_historical_two() {
+        let (env, client, wallet) = setup_dispute_count_scenario();
+        for i in 1..=2u32 {
+            client.dispute_milestone(
+                &wallet,
+                &1u64,
+                &i,
+                &String::from_str(&env, "Ownership"),
+                &0u32,
+            );
+        }
+        client.resolve_dispute(&1u64, &1u32, &false);
+        assert_eq!(client.get_player_dispute_count(&1u64), 2);
+        assert_eq!(client.get_active_disputes_count(), 1);
+        assert!(client.get_dispute(&1u64, &1u32).resolved);
+    }
+
+    #[test]
+    fn test_get_player_dispute_count_reopen_round_does_not_add_milestone() {
+        let (env, client, wallet) = setup_dispute_count_scenario();
+        client.dispute_milestone(
+            &wallet,
+            &1u64,
+            &1u32,
+            &String::from_str(&env, "First"),
+            &0u32,
+        );
+        client.resolve_dispute(&1u64, &1u32, &false);
+        let resolved_at = client.get_dispute(&1u64, &1u32).resolved_at;
+        env.ledger().with_mut(|l| {
+            l.timestamp = resolved_at + DISPUTE_REOPEN_COOLDOWN_SECS + 1;
+        });
+        client.dispute_milestone(
+            &wallet,
+            &1u64,
+            &1u32,
+            &String::from_str(&env, "Again"),
+            &0u32,
+        );
+        assert_eq!(client.get_player_dispute_count(&1u64), 1);
+        assert_eq!(client.get_active_disputes_count(), 1);
+        assert_eq!(client.get_dispute(&1u64, &1u32).round, 1);
+    }
+
     #[test]
     fn test_admin_transfer_propose_replace_and_accept() {
-        let (env, client) = setup();
+        let env = setup_env();
         let old_admin = Address::generate(&env);
         let stale_admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&old_admin);
+        let client = deploy(&env, &old_admin);
 
         client.propose_admin(&stale_admin);
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::AdminTransferProposed {
+                    old_admin: old_admin.clone(),
+                    new_admin: stale_admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, events::ADMIN_TRANSFER_PROPOSED),
-                        old_admin.clone(),
-                    )
-                        .into_val(&env),
-                    stale_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
 
         client.pause_contract();
@@ -5142,18 +5926,17 @@ mod tests {
         client.accept_admin();
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::AdminTransferred {
+                    old_admin: old_admin.clone(),
+                    new_admin: new_admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, events::ADMIN_TRANSFERRED),
-                        old_admin.clone(),
-                    )
-                        .into_val(&env),
-                    new_admin.clone().into_val(&env),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            },]
         );
         env.as_contract(&client.address, || {
             assert_eq!(
@@ -5169,10 +5952,10 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_old_admin_loses_access_after_transfer() {
-        let (env, client) = setup();
+        let env = setup_env();
         let old_admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        client.initialize(&old_admin);
+        let client = deploy(&env, &old_admin);
 
         client.propose_admin(&new_admin);
         env.mock_auths(&[MockAuth {
@@ -5204,11 +5987,11 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_third_party_cannot_accept_admin() {
-        let (env, client) = setup();
+        let env = setup_env();
         let old_admin = Address::generate(&env);
         let pending_admin = Address::generate(&env);
         let third_party = Address::generate(&env);
-        client.initialize(&old_admin);
+        let client = deploy(&env, &old_admin);
         client.propose_admin(&pending_admin);
 
         env.mock_auths(&[MockAuth {
@@ -5223,15 +6006,96 @@ mod tests {
         client.accept_admin();
     }
 
+    // #1683/#1684: a jury close-out must preserve the resolved dispute for
+    // audit/cooldown reads after its initial short test TTL would have elapsed.
+    #[test]
+    fn test_jury_closeout_extends_record_ttl_and_updates_indexes() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number = 10;
+            ledger.timestamp = 100;
+            ledger.min_persistent_entry_ttl = 10;
+        });
+        let player_id = 42u64;
+        let milestone_index = 3u32;
+        let round = 0u32;
+        let dispute_key = DataKey::MilestoneDispute(player_id, milestone_index, round);
+        env.as_contract(&client.address, || {
+            let dispute = MilestoneDispute {
+                player_id,
+                milestone_index,
+                round,
+                reason: String::from_str(&env, "synthetic dispute"),
+                disputed_at: 90,
+                resolved: false,
+                upheld: false,
+                resolved_at: 0,
+                impact_score: 100,
+                jury_required: true,
+                quorum: 1,
+                voting_deadline: 1000,
+                votes_for: 1,
+                votes_against: 0,
+                jury_eligibility_cutoff: 90,
+                approver_affiliation: String::from_str(&env, "synthetic academy"),
+            };
+            env.storage().persistent().set(&dispute_key, &dispute);
+            env.storage()
+                .persistent()
+                .set(&DataKey::DisputeRound(player_id, milestone_index), &round);
+            env.storage()
+                .instance()
+                .set(&DataKey::ActiveDisputesCount, &1u32);
+            env.storage()
+                .persistent()
+                .set(&DataKey::PlayerOpenDisputeCount(player_id), &1u32);
+            env.storage().persistent().set(
+                &DataKey::OpenDisputeIndex,
+                &soroban_sdk::vec![&env, (player_id, milestone_index, round)],
+            );
+        });
+        client.tally_dispute(&player_id, &milestone_index);
+        assert_eq!(client.get_active_disputes_count(), 0);
+        env.as_contract(&client.address, || {
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<DataKey, u32>(&DataKey::PlayerOpenDisputeCount(player_id)),
+                Some(0),
+            );
+            let index: Vec<(u64, u32, u32)> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::OpenDisputeIndex)
+                .unwrap();
+            assert!(index.is_empty());
+            assert!(env.storage().persistent().get_ttl(&dispute_key) >= 500);
+        });
+        env.ledger().with_mut(|ledger| ledger.sequence_number += 50);
+        env.as_contract(&client.address, || {
+            let retained: MilestoneDispute = env
+                .storage()
+                .persistent()
+                .get(&dispute_key)
+                .expect("jury-resolved dispute must survive short TTL");
+            assert!(retained.resolved);
+            assert!(retained.upheld);
+            assert_eq!(retained.resolved_at, 100);
+        });
+    }
+
     // -------------------------------------------------------------------------
     // Issue #659: Validator milestone pagination tests
     // -------------------------------------------------------------------------
 
     #[test]
     fn test_get_validator_milestones_page_reconstructs_full_history() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5288,9 +6152,9 @@ mod tests {
 
     #[test]
     fn test_get_milestones_by_validator_page_returns_full_records() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5338,9 +6202,9 @@ mod tests {
     /// Duplicate player IDs are not added to the index.
     #[test]
     fn test_get_validator_players_index_accuracy() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5359,21 +6223,21 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
         client.approve_milestone(
             &validator,
             &2u64,
-            &String::from_str(&env, "m2"),
+            &String::from_str(&env, "Milestone m2"),
             &String::from_str(&env, VALID_CID_V0_2),
             &None,
         );
         client.approve_milestone(
             &validator,
             &3u64,
-            &String::from_str(&env, "m3"),
+            &String::from_str(&env, "Milestone m3"),
             &String::from_str(&env, VALID_CID_V0_3),
             &None,
         );
@@ -5389,9 +6253,9 @@ mod tests {
     /// player_id to the ValidatorPlayers index.
     #[test]
     fn test_get_validator_players_no_duplicates() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5405,14 +6269,14 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m2"),
+            &String::from_str(&env, "Milestone m2"),
             &String::from_str(&env, VALID_CID_V1),
             &None,
         );
@@ -5427,9 +6291,9 @@ mod tests {
     /// Each validator's index must be independent and accurate.
     #[test]
     fn test_get_validator_players_two_validators_independent() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let v1 = Address::generate(&env);
         let v2 = Address::generate(&env);
@@ -5449,21 +6313,21 @@ mod tests {
         client.approve_milestone(
             &v1,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
         client.approve_milestone(
             &v1,
             &2u64,
-            &String::from_str(&env, "m2"),
+            &String::from_str(&env, "Milestone m2"),
             &String::from_str(&env, VALID_CID_V0_2),
             &None,
         );
         client.approve_milestone(
             &v2,
             &3u64,
-            &String::from_str(&env, "m3"),
+            &String::from_str(&env, "Milestone m3"),
             &String::from_str(&env, VALID_CID_V0_3),
             &None,
         );
@@ -5481,9 +6345,9 @@ mod tests {
 
     #[test]
     fn test_validator_milestone_count() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5519,9 +6383,9 @@ mod tests {
 
     #[test]
     fn test_total_milestone_count() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         // Initialized to 0
         assert_eq!(client.get_total_milestone_count(), 0);
@@ -5544,7 +6408,7 @@ mod tests {
         client.approve_milestone(
             &v1,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
@@ -5552,8 +6416,20 @@ mod tests {
 
         let v0_2 = String::from_str(&env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqC");
         let v0_3 = String::from_str(&env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqD");
-        client.approve_milestone(&v1, &2u64, &String::from_str(&env, "m2"), &v0_2, &None);
-        client.approve_milestone(&v2, &3u64, &String::from_str(&env, "m3"), &v0_3, &None);
+        client.approve_milestone(
+            &v1,
+            &2u64,
+            &String::from_str(&env, "Milestone m2"),
+            &v0_2,
+            &None,
+        );
+        client.approve_milestone(
+            &v2,
+            &3u64,
+            &String::from_str(&env, "Milestone m3"),
+            &v0_3,
+            &None,
+        );
         assert_eq!(client.get_total_milestone_count(), 3);
 
         // per-validator counts still correct
@@ -5561,10 +6437,12 @@ mod tests {
         assert_eq!(client.get_validator_milestone_count(&v2), 1);
     }
 
+    /// The constructor initializes atomically with deployment (#1369), so a
+    /// freshly deployed contract already reports itself as initialized.
     #[test]
-    fn test_health_false_before_initialize() {
+    fn test_health_initialized_after_deploy() {
         let (_env, client) = setup();
-        assert!(!client.health().initialized);
+        assert!(client.health().initialized);
     }
 
     #[test]
@@ -5578,9 +6456,9 @@ mod tests {
 
     #[test]
     fn test_register_and_approve() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5609,9 +6487,9 @@ mod tests {
 
     #[test]
     fn test_multiple_milestones_same_player() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5642,9 +6520,9 @@ mod tests {
 
     #[test]
     fn test_get_milestone_returns_correct_data() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5670,9 +6548,9 @@ mod tests {
 
     #[test]
     fn test_revoke_validator() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5689,9 +6567,9 @@ mod tests {
 
     #[test]
     fn test_register_attestation_key_emits_registration_and_rotation_events() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         client.register_validator(
@@ -5713,7 +6591,7 @@ mod tests {
                 (
                     client.address.clone(),
                     (
-                        Symbol::new(&env, crate::events::ATTESTATION_KEY_REGISTERED),
+                        Symbol::new(&env, "attestation_key_registered"),
                         wallet.clone(),
                     )
                         .into_val(&env),
@@ -5730,7 +6608,7 @@ mod tests {
                 (
                     client.address.clone(),
                     (
-                        Symbol::new(&env, crate::events::ATTESTATION_KEY_REGISTERED),
+                        Symbol::new(&env, "attestation_key_registered"),
                         wallet.clone(),
                     )
                         .into_val(&env),
@@ -5742,9 +6620,9 @@ mod tests {
 
     #[test]
     fn test_register_attestation_key_rejects_inactive_validator() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
         client.register_validator(
@@ -5763,9 +6641,9 @@ mod tests {
 
     #[test]
     fn test_revoke_validator_with_reason() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5783,9 +6661,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #10)")]
     fn test_revoke_validator_reason_too_long() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5803,9 +6681,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_revoked_validator_cannot_approve() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5830,9 +6708,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_unregistered_validator_cannot_approve() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let random = Address::generate(&env);
         // Should panic — not in validator registry
@@ -5847,9 +6725,9 @@ mod tests {
 
     #[test]
     fn test_two_validators_approve_milestones_for_same_player() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator1 = Address::generate(&env);
         let validator2 = Address::generate(&env);
@@ -5892,9 +6770,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #3)")]
     fn test_approve_milestone_blocked_when_paused() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5918,9 +6796,9 @@ mod tests {
 
     #[test]
     fn test_validator_accessible_after_ledger_advancement() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5942,9 +6820,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #13)")]
     fn test_approve_milestone_overflow() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -5973,53 +6851,49 @@ mod tests {
 
     #[test]
     fn test_pause_unpause_events() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         client.pause_contract();
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractPaused {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::CONTRACT_PAUSED),
-                        admin.clone(),
-                    )
-                        .into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
 
         client.unpause_contract();
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractUnpaused {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::CONTRACT_UNPAUSED),
-                        admin.clone(),
-                    )
-                        .into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     #[should_panic]
     fn test_get_validator_not_found() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let unknown = Address::generate(&env);
         client.get_validator(&unknown);
@@ -6027,11 +6901,11 @@ mod tests {
 
     #[test]
     fn test_set_progress_contract_second_call_returns_already_configured() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let addr = Address::generate(&env);
+        let addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&addr);
 
         let result = client.try_set_progress_contract(&addr);
@@ -6040,11 +6914,11 @@ mod tests {
 
     #[test]
     fn test_set_progress_contract_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let addr = Address::generate(&env);
+        let addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&addr);
 
         // set_progress_contract now emits both the legacy
@@ -6055,25 +6929,30 @@ mod tests {
             events,
             soroban_sdk::vec![
                 &env,
-                (
-                    client.address.clone(),
+                {
+                    let e = crate::events::ProgressContractUpdated {
+                        admin: admin.clone(),
+                        progress_contract: addr.clone(),
+                    };
                     (
-                        Symbol::new(&env, crate::events::PROGRESS_CONTRACT_UPDATED),
-                        admin.clone(),
+                        client.address.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    addr.clone().into_val(&env)
-                ),
-                (
-                    client.address.clone(),
+                },
+                {
+                    let e = crate::events::WiringUpdated {
+                        admin: admin.clone(),
+                        link: Symbol::new(&env, "progress_contract"),
+                        new_address: addr,
+                        new_epoch: 1u32,
+                    };
                     (
-                        Symbol::new(&env, crate::events::WIRING_UPDATED),
-                        admin.clone(),
-                        Symbol::new(&env, "progress_contract"),
+                        client.address.clone(),
+                        soroban_sdk::events::Event::topics(&e, &env),
+                        soroban_sdk::events::Event::data(&e, &env),
                     )
-                        .into_val(&env),
-                    (addr, 1u32).into_val(&env)
-                )
+                }
             ]
         );
     }
@@ -6086,12 +6965,12 @@ mod tests {
         // must remain paired with a still-functional update_progress_contract
         // escape hatch for intentional re-wiring (issue #1041 keeps this path
         // deprecated-but-functional, not removed).
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let addr1 = Address::generate(&env);
-        let addr2 = Address::generate(&env);
+        let addr1 = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
+        let addr2 = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&addr1);
         client.update_progress_contract(&addr2);
 
@@ -6105,7 +6984,7 @@ mod tests {
         // The legacy guard itself must still be intact: a further
         // set_progress_contract call is still rejected, only
         // update_progress_contract may re-wire past the first call.
-        let addr3 = Address::generate(&env);
+        let addr3 = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         let result = client.try_set_progress_contract(&addr3);
         assert_eq!(result, Err(Ok(VerificationError::AlreadyConfigured)));
     }
@@ -6116,22 +6995,22 @@ mod tests {
 
     #[test]
     fn test_get_progress_contract_before_and_after_configuration() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         assert_eq!(client.get_progress_contract(), None);
 
-        let progress_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_addr);
         assert_eq!(client.get_progress_contract(), Some(progress_addr));
     }
 
     #[test]
     fn test_get_wiring_state_initially_unconfigured() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let state = client.get_wiring_state();
         assert_eq!(state.progress_contract.address, None);
@@ -6143,12 +7022,12 @@ mod tests {
 
     #[test]
     fn test_get_wiring_state_reflects_both_links() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let progress_addr = Address::generate(&env);
-        let reg_addr = Address::generate(&env);
+        let progress_addr = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
+        let reg_addr = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
         client.set_progress_contract(&progress_addr);
         client.set_registration_contract(&reg_addr);
 
@@ -6165,11 +7044,11 @@ mod tests {
         // registration_contract carries the same first-call-only legacy
         // guard as progress_contract (both predate issue #1041) — verify it
         // is untouched by the wiring-epoch rollout.
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let addr = Address::generate(&env);
+        let addr = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
         client.set_registration_contract(&addr);
 
         let result = client.try_set_registration_contract(&addr);
@@ -6178,12 +7057,12 @@ mod tests {
 
     #[test]
     fn test_update_registration_contract_bumps_epoch() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let addr1 = Address::generate(&env);
-        let addr2 = Address::generate(&env);
+        let addr1 = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
+        let addr2 = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
         client.set_registration_contract(&addr1);
         client.update_registration_contract(&addr2);
 
@@ -6194,28 +7073,28 @@ mod tests {
 
     #[test]
     fn test_set_registration_contract_emits_wiring_updated_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
-        let reg_addr = Address::generate(&env);
+        let reg_addr = scoutchain_shared_types::testutils::peer_stub(&env, "registration");
         client.set_registration_contract(&reg_addr);
 
         assert_eq!(
             env.events().all(),
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::WiringUpdated {
+                    admin: admin.clone(),
+                    link: Symbol::new(&env, "registration_contract"),
+                    new_address: reg_addr,
+                    new_epoch: 1u32,
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::WIRING_UPDATED),
-                        admin.clone(),
-                        Symbol::new(&env, "registration_contract"),
-                    )
-                        .into_val(&env),
-                    (reg_addr, 1u32).into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
@@ -6225,9 +7104,9 @@ mod tests {
 
     #[test]
     fn test_upgrade_preserves_admin() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -6250,9 +7129,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #9)")]
     fn test_register_validator_credentials_257_bytes_fails() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         // 257 ASCII bytes — must exceed the 256-byte limit
@@ -6267,9 +7146,9 @@ mod tests {
 
     #[test]
     fn test_register_validator_credentials_256_bytes_succeeds() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         // Exactly 256 ASCII bytes — must be accepted
@@ -6286,33 +7165,31 @@ mod tests {
 
     #[test]
     fn test_initialize_emits_contract_initialized_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ContractInitialized {
+                    admin: admin.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::CONTRACT_INITIALIZED),
-                        admin.clone(),
-                    )
-                        .into_val(&env),
-                    ().into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     fn test_duplicate_initialize_emits_no_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Clear events after first initialize
         let _ = env.events().all();
@@ -6325,9 +7202,9 @@ mod tests {
 
     #[test]
     fn test_register_validator_cap_boundary() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Register exactly MAX_VALIDATORS (100) validators — all must succeed.
         for _ in 0..100 {
@@ -6353,9 +7230,9 @@ mod tests {
 
     #[test]
     fn test_get_validators_excludes_revoked() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let v1 = Address::generate(&env);
         let v2 = Address::generate(&env);
@@ -6392,9 +7269,9 @@ mod tests {
 
     #[test]
     fn test_get_active_validator_count() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         assert_eq!(client.get_active_validator_count(), 0);
 
@@ -6444,9 +7321,9 @@ mod tests {
 
     #[test]
     fn test_active_validator_count_matches_active_validator_statuses() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let assert_active_count_matches_statuses = || {
             let validators = client.get_validators();
@@ -6509,9 +7386,9 @@ mod tests {
 
     #[test]
     fn test_get_validator_count() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Initial state: 0 total validators
         assert_eq!(client.get_validator_count(), 0);
@@ -6577,9 +7454,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #9)")]
     fn test_cidv0_too_short_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6600,9 +7477,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #9)")]
     fn test_cidv0_too_long_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6623,9 +7500,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #9)")]
     fn test_cidv0_invalid_base58_char_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6645,9 +7522,9 @@ mod tests {
 
     #[test]
     fn test_cidv0_exactly_46_chars_accepted() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6668,9 +7545,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #9)")]
     fn test_cidv1_too_short_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6693,9 +7570,9 @@ mod tests {
 
     #[test]
     fn test_cidv1_exactly_59_chars_accepted() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6716,9 +7593,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "Error(Contract, #9)")]
     fn test_no_prefix_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         let validator = Address::generate(&env);
         client.register_validator(
             &validator,
@@ -6754,9 +7631,9 @@ mod tests {
     /// This failure confirms the bug: reads never extend the TTL.
     #[test]
     fn test_get_milestone_ttl_expires_without_bump() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -6803,9 +7680,9 @@ mod tests {
     /// **Validates: Requirements 3.1**
     #[test]
     fn test_get_milestone_return_value_preserved() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -6842,9 +7719,9 @@ mod tests {
     /// **Validates: Requirements 3.2**
     #[test]
     fn test_get_milestone_not_found_preserved() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let result = client.try_get_milestone(&999u64, &1u32);
         assert!(result.is_err());
@@ -6859,9 +7736,9 @@ mod tests {
     /// **Validates: Requirements 3.3**
     #[test]
     fn test_get_milestone_does_not_alter_counters() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -6905,9 +7782,9 @@ mod tests {
     /// Count starts at 0 before any disputes are filed.
     #[test]
     fn test_active_disputes_count_starts_at_zero() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         assert_eq!(client.get_active_disputes_count(), 0);
     }
@@ -6915,11 +7792,11 @@ mod tests {
     /// Count increases by 1 for each new dispute on the same milestone.
     #[test]
     fn test_active_disputes_count_increments_on_dispute() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -6932,20 +7809,21 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
         client.approve_milestone(
             &validator,
             &2u64,
-            &String::from_str(&env, "m2"),
+            &String::from_str(&env, "Milestone m2"),
             &String::from_str(&env, VALID_CID_V0_2),
             &None,
         );
 
         assert_eq!(client.get_active_disputes_count(), 0);
 
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         client.dispute_milestone(
             &player_wallet,
             &1u64,
@@ -6955,6 +7833,7 @@ mod tests {
         );
         assert_eq!(client.get_active_disputes_count(), 1);
 
+        RegStubClient::new(&env, &reg_id).set_player_id(&2u64);
         client.dispute_milestone(
             &player_wallet,
             &2u64,
@@ -6969,11 +7848,11 @@ mod tests {
     /// the duplicate is rejected before the counter increments.
     #[test]
     fn test_active_disputes_count_not_incremented_on_duplicate_dispute() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -6986,11 +7865,12 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
 
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         client.dispute_milestone(
             &player_wallet,
             &1u64,
@@ -7001,6 +7881,7 @@ mod tests {
         assert_eq!(client.get_active_disputes_count(), 1);
 
         // Second dispute on the same (player, index) should fail
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         let result = client.try_dispute_milestone(
             &player_wallet,
             &1u64,
@@ -7015,11 +7896,11 @@ mod tests {
 
     #[test]
     fn test_resolve_dispute_marks_resolved_and_decrements_active_count() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7032,10 +7913,11 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         client.dispute_milestone(
             &player_wallet,
             &1u64,
@@ -7055,11 +7937,11 @@ mod tests {
 
     #[test]
     fn test_resolve_dispute_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7072,10 +7954,11 @@ mod tests {
         client.approve_milestone(
             &validator,
             &2u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
+        RegStubClient::new(&env, &reg_id).set_player_id(&2u64);
         client.dispute_milestone(
             &player_wallet,
             &2u64,
@@ -7089,28 +7972,29 @@ mod tests {
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::DisputeResolved {
+                    admin: admin.clone(),
+                    player_id: 2u64,
+                    milestone_index: 1u32,
+                    upheld: false,
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, crate::events::DISPUTE_RESOLVED),
-                        admin.clone(),
-                    )
-                        .into_val(&env),
-                    (2u64, 1u32, false).into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     fn test_dispute_milestone_emits_event_with_reason() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7123,37 +8007,39 @@ mod tests {
         client.approve_milestone(
             &validator,
             &2u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
 
         let reason = String::from_str(&env, "Wrong attribution");
+        RegStubClient::new(&env, &reg_id).set_player_id(&2u64);
         client.dispute_milestone(&player_wallet, &2u64, &1u32, &reason, &0u32);
 
         let events = env.events().all();
         assert_eq!(
             events,
-            soroban_sdk::vec![
-                &env,
+            soroban_sdk::vec![&env, {
+                let e = crate::events::MilestoneDisputed {
+                    player_wallet: player_wallet.clone(),
+                    player_id: 2u64,
+                    milestone_index: 1u32,
+                    reason: reason.clone(),
+                };
                 (
                     client.address.clone(),
-                    (
-                        Symbol::new(&env, "milestone_disputed"),
-                        player_wallet.clone()
-                    )
-                        .into_val(&env),
-                    (2u64, 1u32, reason.clone()).into_val(&env)
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
                 )
-            ]
+            }]
         );
     }
 
     #[test]
     fn test_resolve_dispute_missing_returns_milestone_not_found() {
-        let (_env, client) = setup();
+        let _env = setup_env();
         let admin = Address::generate(&_env);
-        client.initialize(&admin);
+        let client = deploy(&_env, &admin);
 
         let result = client.try_resolve_dispute(&99u64, &1u32, &false);
         assert_eq!(result, Err(Ok(VerificationError::MilestoneNotFound)));
@@ -7161,11 +8047,11 @@ mod tests {
 
     #[test]
     fn test_resolve_dispute_already_resolved_returns_error() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7178,10 +8064,11 @@ mod tests {
         client.approve_milestone(
             &validator,
             &3u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
+        RegStubClient::new(&env, &reg_id).set_player_id(&3u64);
         client.dispute_milestone(
             &player_wallet,
             &3u64,
@@ -7208,11 +8095,11 @@ mod tests {
     /// `true` after, mirroring the `is_active_validator` boolean-helper pattern.
     #[test]
     fn test_has_dispute_false_before_and_true_after_dispute() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7238,6 +8125,7 @@ mod tests {
         assert!(!client.has_dispute(&player_id, &milestone_index));
 
         // Submit dispute
+        RegStubClient::new(&env, &reg_id).set_player_id(&player_id);
         client.dispute_milestone(
             &player_wallet,
             &player_id,
@@ -7254,11 +8142,11 @@ mod tests {
     /// that was never disputed, even when other pairs have disputes.
     #[test]
     fn test_has_dispute_false_for_undisputed_milestone() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7285,6 +8173,7 @@ mod tests {
         );
 
         // Dispute only the first milestone
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         client.dispute_milestone(
             &player_wallet,
             &1u64,
@@ -7306,11 +8195,11 @@ mod tests {
     /// when `get_dispute` reports `MilestoneNotFound`.
     #[test]
     fn test_has_dispute_matches_get_dispute_ok_and_milestone_not_found() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7339,6 +8228,7 @@ mod tests {
             &None,
         );
 
+        RegStubClient::new(&env, &reg_id).set_player_id(&disputed_player_id);
         client.dispute_milestone(
             &player_wallet,
             &disputed_player_id,
@@ -7370,12 +8260,12 @@ mod tests {
     /// for every player_id, so `attacker_wallet` should be rejected.
     #[test]
     fn test_dispute_milestone_rejects_wrong_wallet() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
         let attacker_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let _reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7413,11 +8303,11 @@ mod tests {
     /// happy path.
     #[test]
     fn test_dispute_milestone_accepts_correct_wallet() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7440,6 +8330,7 @@ mod tests {
         );
 
         // Correct wallet disputes — must succeed
+        RegStubClient::new(&env, &reg_id).set_player_id(&player_id);
         let result = client.try_dispute_milestone(
             &player_wallet,
             &player_id,
@@ -7459,9 +8350,9 @@ mod tests {
     /// **Validates: Duplicate registration check in register_validator**
     #[test]
     fn test_register_validator_already_registered_wallet_fails() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         let credentials = String::from_str(&env, "UEFA A License");
@@ -7505,9 +8396,9 @@ mod tests {
 
     #[test]
     fn test_transfer_validator_succeeds() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let old_wallet = Address::generate(&env);
         let credentials = String::from_str(&env, "UEFA A License");
@@ -7553,9 +8444,9 @@ mod tests {
 
     #[test]
     fn test_transfer_validator_same_address() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let wallet = Address::generate(&env);
         let credentials = String::from_str(&env, "UEFA B License");
@@ -7601,9 +8492,9 @@ mod tests {
 
     #[test]
     fn test_validator_reputation_mechanism() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let wallet_cause = Address::generate(&env);
         let wallet_routine = Address::generate(&env);
@@ -7624,14 +8515,14 @@ mod tests {
         client.approve_milestone(
             &wallet_cause,
             &1u64,
-            &String::from_str(&env, "M1"),
+            &String::from_str(&env, "Milestone M1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
         client.approve_milestone(
             &wallet_routine,
             &2u64,
-            &String::from_str(&env, "M2"),
+            &String::from_str(&env, "Milestone M2"),
             &String::from_str(&env, VALID_CID_V0_2),
             &None,
         );
@@ -7687,9 +8578,9 @@ mod tests {
 
     #[test]
     fn test_is_milestone_flagged_reads_second_page() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7733,9 +8624,9 @@ mod tests {
     /// revoked, and never-registered wallets must all be reflected correctly.
     #[test]
     fn test_get_validator_statuses_mixed_batch() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let active_wallet = Address::generate(&env);
         let revoked_wallet = Address::generate(&env);
@@ -7779,13 +8670,12 @@ mod tests {
         );
     }
 
-    /// Batch is capped at 20 entries; wallets beyond the cap are silently
-    /// ignored and the result length equals 20, not the input length.
+    /// More than 20 wallets is rejected with `InvalidInput` (#1721).
     #[test]
     fn test_get_validator_statuses_batch_cap_at_20() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         // Build a Vec of 25 distinct wallets (none registered).
         let mut wallets = soroban_sdk::Vec::new(&env);
@@ -7793,25 +8683,19 @@ mod tests {
             wallets.push_back(Address::generate(&env));
         }
 
-        let statuses = client.get_validator_statuses(&wallets);
-
-        // Result must be capped at 20.
-        assert_eq!(statuses.len(), 20);
-        // All entries must be NotRegistered.
-        for i in 0..20 {
-            assert_eq!(
-                statuses.get(i).unwrap(),
-                types::ValidatorStatus::NotRegistered
-            );
-        }
+        // More than 20 wallets must be rejected, not truncated (#1721).
+        assert_eq!(
+            client.try_get_validator_statuses(&wallets),
+            Err(Ok(VerificationError::InvalidInput))
+        );
     }
 
     /// An empty input returns an empty result without error.
     #[test]
     fn test_get_validator_statuses_empty_input() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let wallets: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&env);
         let statuses = client.get_validator_statuses(&wallets);
@@ -7827,9 +8711,9 @@ mod tests {
     /// contract (issue #860).
     #[test]
     fn test_get_milestones_since_filters_by_approved_at() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -7894,9 +8778,9 @@ mod tests {
     /// Player with no milestones returns an empty Vec.
     #[test]
     fn test_get_milestones_since_empty_for_unknown_player() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let result = client.get_milestones_since(&999u64, &0u64);
         assert_eq!(result.len(), 0);
@@ -7910,9 +8794,9 @@ mod tests {
     /// queries return for the same validator.
     #[test]
     fn test_get_validator_activity_report_matches_individual_queries() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         let player_id: u64 = 1;
@@ -7977,10 +8861,6 @@ mod tests {
             individual_players.len(),
             "distinct_player_count mismatch"
         );
-        assert_eq!(
-            report.distinct_players, individual_players,
-            "distinct_players mismatch"
-        );
 
         // Sanity-check expected values
         assert_eq!(report.milestone_count, 2);
@@ -7991,9 +8871,9 @@ mod tests {
     /// Report for an unregistered wallet returns ValidatorNotFound.
     #[test]
     fn test_get_validator_activity_report_unregistered_returns_not_found() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let unknown = Address::generate(&env);
         let result = client.try_get_validator_activity_report(&unknown);
@@ -8003,9 +8883,9 @@ mod tests {
     /// Report for a validator with no milestones has zero counts.
     #[test]
     fn test_get_validator_activity_report_zero_milestones() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -8018,7 +8898,6 @@ mod tests {
         let report = client.get_validator_activity_report(&validator);
         assert_eq!(report.milestone_count, 0);
         assert_eq!(report.distinct_player_count, 0);
-        assert_eq!(report.distinct_players.len(), 0);
         assert_eq!(report.status, types::ValidatorStatus::Active);
     }
 
@@ -8028,9 +8907,9 @@ mod tests {
 
     #[test]
     fn test_specializations_stored_on_validator() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         let mut specs = Vec::new(&env);
@@ -8048,17 +8927,17 @@ mod tests {
 
     #[test]
     fn test_min_region_quorum_default_is_zero() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         assert_eq!(client.get_min_region_quorum(), 0);
     }
 
     #[test]
     fn test_set_and_get_min_region_quorum() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         client.set_min_region_quorum(&2u32);
         assert_eq!(client.get_min_region_quorum(), 2);
     }
@@ -8067,9 +8946,9 @@ mod tests {
     /// milestone (`SpecializationMismatch`).
     #[test]
     fn test_specialization_mismatch_rejected() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let validator = Address::generate(&env);
         let mut specs = Vec::new(&env);
@@ -8095,9 +8974,9 @@ mod tests {
     /// A validator with the matching category can approve a tagged milestone.
     #[test]
     fn test_matching_specialization_allows_advance() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         let mut specs = Vec::new(&env);
@@ -8123,9 +9002,9 @@ mod tests {
     /// skipped entirely — a general-purpose validator can approve.
     #[test]
     fn test_no_category_skips_specialization_check() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -8154,11 +9033,11 @@ mod tests {
     /// return `DisputeAlreadyExists` (code 32), not the generic `InvalidInput`.
     #[test]
     fn test_duplicate_dispute_returns_dispute_already_open() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
         let player_wallet = Address::generate(&env);
-        client.initialize(&admin);
-        setup_with_registration(&env, &client, &player_wallet);
+        let client = deploy(&env, &admin);
+        let reg_id = setup_with_registration(&env, &client, &player_wallet);
 
         let validator = Address::generate(&env);
         client.register_validator(
@@ -8177,6 +9056,7 @@ mod tests {
         );
 
         // First dispute — should succeed.
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         client.dispute_milestone(
             &player_wallet,
             &1u64,
@@ -8187,6 +9067,7 @@ mod tests {
 
         // Second dispute on the same (player_id=1, milestone_index=1) must
         // return the distinct DisputeAlreadyExists error, not InvalidInput.
+        RegStubClient::new(&env, &reg_id).set_player_id(&1u64);
         let result = client.try_dispute_milestone(
             &player_wallet,
             &1u64,
@@ -8203,9 +9084,9 @@ mod tests {
 
     #[test]
     fn test_transfer_admin_success() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let new_admin = Address::generate(&env);
         // Should not panic — current admin auth is satisfied
@@ -8215,9 +9096,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_old_admin_loses_access_after_transfer_admin() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let new_admin = Address::generate(&env);
         client.transfer_admin(&new_admin);
@@ -8231,9 +9112,9 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_transfer_admin_unauthorized() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let attacker = Address::generate(&env);
         // Drop mock_all_auths — only authorize attacker, not the real admin
@@ -8270,9 +9151,9 @@ mod tests {
     /// fills, and the head then stays bounded instead of counting up.
     #[test]
     fn test_ring_buffer_write_head_wraps_at_boundary() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
         let validator = register_test_validator(&env, &client);
 
         // Seed the head just below the cap so the next write fills the ring.
@@ -8314,9 +9195,9 @@ mod tests {
     /// growing; the slot sequence is unchanged.
     #[test]
     fn test_ring_buffer_write_head_never_exceeds_twice_cap() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
         let validator = register_test_validator(&env, &client);
 
         env.as_contract(&client.address, || {
@@ -8328,7 +9209,7 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
@@ -8342,22 +9223,22 @@ mod tests {
     /// The global index reads back in insertion order.
     #[test]
     fn test_global_index_reads_in_insertion_order() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
         let validator = register_test_validator(&env, &client);
 
         client.approve_milestone(
             &validator,
             &10u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
         client.approve_milestone(
             &validator,
             &11u64,
-            &String::from_str(&env, "m2"),
+            &String::from_str(&env, "Milestone m2"),
             &String::from_str(&env, VALID_CID_V1),
             &None,
         );
@@ -8372,9 +9253,9 @@ mod tests {
     /// value on contracts that predate the u64 key.
     #[test]
     fn test_total_milestone_count_u64() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy_active(&env, &admin);
         let validator = register_test_validator(&env, &client);
 
         env.as_contract(&client.address, || {
@@ -8387,7 +9268,7 @@ mod tests {
         client.approve_milestone(
             &validator,
             &1u64,
-            &String::from_str(&env, "m1"),
+            &String::from_str(&env, "Milestone m1"),
             &String::from_str(&env, VALID_CID_V0),
             &None,
         );
@@ -8417,11 +9298,43 @@ mod tests {
             })
     }
 
+    // -------------------------------------------------------------------------
+    // Erasure: purge_player_data guard semantics and cursor safety (#1823, #1825)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn purge_player_data_succeeds_while_paused() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
+        client.pause_contract();
+        // Erasure is a compliance operation and must remain available while
+        // the contract is paused.
+        assert_eq!(client.purge_player_data(&1u64, &0u32), (0u32, false));
+    }
+
+    #[test]
+    fn purge_player_data_rejects_out_of_range_cursor() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
+        assert_eq!(
+            client.try_purge_player_data(&1u64, &u32::MAX),
+            Err(Ok(VerificationError::InvalidPurgeCursor))
+        );
+    }
+
     #[test]
     fn test_set_diversity_config_emits_old_and_new() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         client.set_diversity_config(&2u32, &1u32);
         let data = last_event_data(&env, "diversity_config_updated").unwrap();
@@ -8438,9 +9351,9 @@ mod tests {
 
     #[test]
     fn test_set_min_region_quorum_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         client.set_min_region_quorum(&2u32);
         let data = last_event_data(&env, "min_region_quorum_updated").unwrap();
@@ -8450,9 +9363,9 @@ mod tests {
 
     #[test]
     fn test_set_milestone_threshold_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         register_test_validator(&env, &client);
         register_test_validator(&env, &client);
 
@@ -8464,9 +9377,9 @@ mod tests {
 
     #[test]
     fn test_set_voting_window_secs_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let old_window = client.get_voting_window_secs();
         client.set_voting_window_secs(&86_400u64);
@@ -8477,9 +9390,9 @@ mod tests {
 
     #[test]
     fn test_set_reg_cooldown_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
 
         let old_cooldown = client.get_reg_cooldown();
         client.set_reg_cooldown(&0u64);
@@ -8490,14 +9403,338 @@ mod tests {
 
     #[test]
     fn test_set_jury_config_emits_event() {
-        let (env, client) = setup();
+        let env = setup_env();
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let client = deploy(&env, &admin);
         for _ in 0..3 {
             register_test_validator(&env, &client);
         }
 
         client.set_jury_config(&50u32, &3u32, &(3 * 24 * 60 * 60u64));
         assert!(last_event_data(&env, "jury_config_updated").is_some());
+    }
+
+    // -------------------------------------------------------------------------
+    // #1696: severity-aware validator revocation history regression coverage
+    // -------------------------------------------------------------------------
+    #[test]
+    fn revocation_history_never_revoked_wallet_is_empty() {
+        let (_env, client) = setup();
+        // This is a public, read-only getter and accepts unknown wallets.
+        let wallet = Address::generate(&_env);
+        assert_eq!(client.get_revocation_history(&wallet).len(), 0);
+        assert!(client.get_revocation_record(&wallet).is_none());
+    }
+
+    #[test]
+    fn revocation_history_routine_only_has_current_record_not_history() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.register_validator(
+            &wallet,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        client.revoke_validator(
+            &wallet,
+            &RevocationSeverity::Routine,
+            &Some(String::from_str(&env, "Routine review")),
+        );
+        assert_eq!(client.get_revocation_history(&wallet).len(), 0);
+        let record = client.get_revocation_record(&wallet).unwrap();
+        assert_eq!(record.severity, RevocationSeverity::Routine);
+        assert_eq!(record.reason, String::from_str(&env, "Routine review"));
+        assert_eq!(record.admin, admin);
+    }
+
+    #[test]
+    fn revocation_history_escalation_preserves_original_routine_timestamp() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.register_validator(
+            &wallet,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        env.ledger().with_mut(|l| l.timestamp = 1_000);
+        client.revoke_validator(
+            &wallet,
+            &RevocationSeverity::Routine,
+            &Some(String::from_str(&env, "Initial routine reason")),
+        );
+        let original = client.get_revocation_record(&wallet).unwrap();
+        env.ledger().with_mut(|l| l.timestamp = 2_000);
+        client.revoke_validator(
+            &wallet,
+            &RevocationSeverity::ForCause,
+            &Some(String::from_str(&env, "Escalated cause")),
+        );
+        let history = client.get_revocation_history(&wallet);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.get(0).unwrap(), original);
+        let current = client.get_revocation_record(&wallet).unwrap();
+        assert_eq!(current.severity, RevocationSeverity::ForCause);
+        assert_eq!(current.reason, String::from_str(&env, "Escalated cause"));
+        // Escalation keeps the original routine revocation time.
+        assert_eq!(current.revoked_at, 1_000);
+    }
+
+    #[test]
+    fn revocation_history_for_cause_downgrade_is_rejected_without_mutation() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.register_validator(
+            &wallet,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        client.revoke_validator(
+            &wallet,
+            &RevocationSeverity::ForCause,
+            &Some(String::from_str(&env, "Cause")),
+        );
+        let before = client.get_revocation_record(&wallet);
+        let history_before = client.get_revocation_history(&wallet);
+        assert_eq!(
+            client.try_revoke_validator(&wallet, &RevocationSeverity::Routine, &None),
+            Err(Ok(VerificationError::ValidatorAlreadyRevoked))
+        );
+        assert_eq!(client.get_revocation_history(&wallet), history_before);
+        assert_eq!(client.get_revocation_record(&wallet), before);
+    }
+
+    // -------------------------------------------------------------------------
+    // #1693: administrator-only persistent record restoration and TTL
+    // -------------------------------------------------------------------------
+    #[test]
+    fn restore_milestone_existing_record_emits_event_and_preserves_data() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let validator = Address::generate(&env);
+        let client = deploy_active(&env, &admin);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        client.approve_milestone(
+            &validator,
+            &7u64,
+            &String::from_str(&env, "Training"),
+            &String::from_str(&env, VALID_CID_V0),
+            &None,
+        );
+        let original = client.get_milestone(&7, &1);
+        client.restore_milestone_record(&7, &1);
+        assert_eq!(
+            env.events().all().filter_by_contract(&client.address),
+            soroban_sdk::vec![&env, {
+                let e = crate::events::MilestoneRecordRestored {
+                    admin,
+                    player_id: 7u64,
+                    index: 1u32,
+                };
+                (
+                    client.address.clone(),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
+                )
+            }]
+        );
+        assert_eq!(client.get_milestone(&7, &1), original);
+    }
+
+    #[test]
+    fn restore_milestone_missing_returns_evicted_error() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        assert_eq!(
+            client.try_restore_milestone_record(&999, &1),
+            Err(Ok(VerificationError::MilestoneRecordEvicted))
+        );
+    }
+
+    #[test]
+    fn restore_validator_existing_record_emits_event_and_preserves_data() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.register_validator(
+            &wallet,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        let original = client.get_validator(&wallet);
+        client.restore_validator_record(&wallet);
+        assert_eq!(
+            env.events().all().filter_by_contract(&client.address),
+            soroban_sdk::vec![&env, {
+                let e = crate::events::ValidatorRecordRestored {
+                    admin,
+                    wallet: wallet.clone(),
+                };
+                (
+                    client.address.clone(),
+                    soroban_sdk::events::Event::topics(&e, &env),
+                    soroban_sdk::events::Event::data(&e, &env),
+                )
+            },]
+        );
+        let restored = client.get_validator(&wallet);
+        assert_eq!(restored.wallet, original.wallet);
+        assert_eq!(restored.credentials, original.credentials);
+        assert_eq!(restored.active, original.active);
+    }
+
+    #[test]
+    fn restore_validator_missing_returns_evicted_error() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        assert_eq!(
+            client.try_restore_validator_record(&Address::generate(&env)),
+            Err(Ok(VerificationError::ValidatorRecordEvicted))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn restore_milestone_requires_admin_authorization() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let validator = Address::generate(&env);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        client.approve_milestone(
+            &validator,
+            &1,
+            &String::from_str(&env, "Training"),
+            &String::from_str(&env, VALID_CID_V0),
+            &None,
+        );
+        env.mock_auths(&[]);
+        client.restore_milestone_record(&1, &1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn restore_validator_requires_admin_authorization() {
+        let env = setup_env();
+        let client = deploy(&env, &Address::generate(&env));
+        let wallet = Address::generate(&env);
+        client.register_validator(
+            &wallet,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        env.mock_auths(&[]);
+        client.restore_validator_record(&wallet);
+    }
+
+    #[test]
+    fn restore_milestone_renews_remaining_ledger_ttl() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let validator = Address::generate(&env);
+        let client = deploy_active(&env, &admin);
+        client.register_validator(
+            &validator,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        client.approve_milestone(
+            &validator,
+            &7,
+            &String::from_str(&env, "Training"),
+            &String::from_str(&env, VALID_CID_V0),
+            &None,
+        );
+        // Keep the contract instance executable near the record's TTL threshold.
+        env.as_contract(&client.address, || {
+            env.storage().instance().extend_ttl(0, PERSISTENT_TTL_MAX);
+        });
+        // Move to 100 ledgers before the record's TTL runs out, inside the
+        // PERSISTENT_TTL_MIN (500) threshold where restoration must extend it.
+        let ttl = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Milestone(7, 1))
+        });
+        env.ledger().with_mut(|l| l.sequence_number += ttl - 100);
+        let before = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Milestone(7, 1))
+        });
+        client.restore_milestone_record(&7, &1);
+        let after = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Milestone(7, 1))
+        });
+        assert!(
+            after > before,
+            "restoration must extend ledger TTL (before={before}, after={after})"
+        );
+    }
+
+    #[test]
+    fn restore_validator_renews_remaining_ledger_ttl() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        client.register_validator(
+            &wallet,
+            &String::from_str(&env, "UEFA B Licence"),
+            &String::from_str(&env, "Example Academy"),
+            &Vec::new(&env),
+        );
+        // Keep the contract instance executable near the record's TTL threshold.
+        env.as_contract(&client.address, || {
+            env.storage().instance().extend_ttl(0, PERSISTENT_TTL_MAX);
+        });
+        // Move to 100 ledgers before the record's TTL runs out, inside the
+        // PERSISTENT_TTL_MIN (500) threshold where restoration must extend it.
+        let ttl = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Validator(wallet.clone()))
+        });
+        env.ledger().with_mut(|l| l.sequence_number += ttl - 100);
+        let before = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Validator(wallet.clone()))
+        });
+        client.restore_validator_record(&wallet);
+        let after = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Validator(wallet))
+        });
+        assert!(
+            after > before,
+            "restoration must extend ledger TTL (before={before}, after={after})"
+        );
     }
 }

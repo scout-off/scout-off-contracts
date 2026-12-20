@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # ScoutChain — generate TypeScript bindings for all contracts
-# Usage: ./scripts/generate-bindings.sh [testnet|mainnet]
+# Usage: ./scripts/generate-bindings.sh [testnet|mainnet|local]
 # Requires .env.contracts to exist (written by deploy.sh)
 set -euo pipefail
 
+# shellcheck disable=SC1091
+source "$(dirname "$0")/network.sh" "${1:-}"
 # Reference stellar-cli version the generated bindings were last validated
-# against. Keep in sync with: docs/CONTRIBUTING.md and
-# .github/workflows/contract-ci.yml.
+# against. Single source of truth: ci/stellar-cli-version (also read by
+# scripts/install-stellar-cli.sh, which CI uses to install a checksum-verified
+# release binary).
 #
-# This is advisory, not enforced: the upstream `install.sh` always installs
-# the latest release regardless of the tag it is fetched from, and the
-# "Verify ABI function coverage in generated bindings" CI step structurally
-# checks the output against the WASM ABI. A different CLI version only
-# warns — set STRICT_STELLAR_CLI_VERSION=1 to make it fatal.
-REFERENCE_STELLAR_CLI_VERSION="28.0.0"
+# A different locally installed CLI version only warns — set
+# STRICT_STELLAR_CLI_VERSION=1 to make it fatal. The "Verify ABI function
+# coverage in generated bindings" CI step structurally checks the output.
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/check-stellar-cli.sh"
+REFERENCE_STELLAR_CLI_VERSION="$PINNED_STELLAR_CLI_VERSION"
 
 actual_version=$(stellar --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 if [[ "$actual_version" != "$REFERENCE_STELLAR_CLI_VERSION" ]]; then
@@ -52,50 +55,137 @@ fi
 
 echo "==> Using workspace version $WORKSPACE_VERSION for bindings packages (from Cargo.toml)"
 
-# Rewrite the "version" field of a generated binding package.json to the
-# workspace version. `stellar contract bindings typescript` wipes the output
-# dir (with --overwrite) and regenerates package.json from the CLI's own
-# template, which hardcodes a placeholder version — so this must run after
-# every generation. jq is preferred; python3 is a fallback (both are already
-# used elsewhere in this repo's tooling).
-sync_binding_version() {
+# Canonical repository metadata for the published bindings packages.
+REPO_URL="https://github.com/scout-off/scout-off-contracts"
+REPO_GIT_URL="git+${REPO_URL}.git"
+REPO_ISSUES_URL="${REPO_URL}/issues"
+
+# Rewrite the "version" and repository metadata fields of a generated binding
+# package.json. `stellar contract bindings typescript` wipes the output dir
+# (with --overwrite) and regenerates package.json from the CLI's own template,
+# which hardcodes a placeholder version and (if anything) the wrong homepage —
+# so this must run after every generation. jq is preferred; python3 is a
+# fallback (both are already used elsewhere in this repo's tooling).
+sync_binding_metadata() {
   local name="$1"
   local pkg_json="bindings/${name}/package.json"
+  local homepage="${REPO_URL}/tree/main/bindings/${name}#readme"
+  local directory="bindings/${name}"
 
   if [[ ! -f "$pkg_json" ]]; then
-    echo "    WARNING: $pkg_json not found — cannot sync version"
+    echo "    WARNING: $pkg_json not found — cannot sync metadata"
     return
   fi
 
   if command -v jq >/dev/null 2>&1; then
     local tmpfile
     tmpfile="$(mktemp)"
-    if jq --arg v "$WORKSPACE_VERSION" '.version = $v' "$pkg_json" > "$tmpfile" && mv "$tmpfile" "$pkg_json"; then
-      echo "    Synced version to $WORKSPACE_VERSION in $pkg_json"
+    if jq \
+      --arg v "$WORKSPACE_VERSION" \
+      --arg homepage "$homepage" \
+      --arg giturl "$REPO_GIT_URL" \
+      --arg directory "$directory" \
+      --arg bugs "$REPO_ISSUES_URL" \
+      '.version = $v
+       | .homepage = $homepage
+       | .repository = {type: "git", url: $giturl, directory: $directory}
+       | .bugs = {url: $bugs}' \
+      "$pkg_json" > "$tmpfile" && mv "$tmpfile" "$pkg_json"; then
+      echo "    Synced version and repository metadata in $pkg_json"
     else
-      echo "    WARNING: failed to sync version in $pkg_json"
+      echo "    WARNING: failed to sync metadata in $pkg_json"
       rm -f "$tmpfile"
     fi
   elif command -v python3 >/dev/null 2>&1; then
-    if python3 - "$pkg_json" "$WORKSPACE_VERSION" <<'PYEOF'
+    if python3 - "$pkg_json" "$WORKSPACE_VERSION" "$homepage" "$REPO_GIT_URL" "$directory" "$REPO_ISSUES_URL" <<'PYEOF'
 import json, sys
 
-path, version = sys.argv[1], sys.argv[2]
+path, version, homepage, giturl, directory, bugs = sys.argv[1:7]
 with open(path) as f:
     data = json.load(f)
 data["version"] = version
+data["homepage"] = homepage
+data["repository"] = {"type": "git", "url": giturl, "directory": directory}
+data["bugs"] = {"url": bugs}
 with open(path, "w") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
 PYEOF
     then
-      echo "    Synced version to $WORKSPACE_VERSION in $pkg_json"
+      echo "    Synced version and repository metadata in $pkg_json"
     else
-      echo "    WARNING: failed to sync version in $pkg_json"
+      echo "    WARNING: failed to sync metadata in $pkg_json"
     fi
   else
-    echo "    WARNING: neither jq nor python3 available — could not sync version in $pkg_json"
+    echo "    WARNING: neither jq nor python3 available — could not sync metadata in $pkg_json"
   fi
+}
+
+# `--overwrite` regenerates the package from the CLI's template, dropping the
+# scripts/devDependencies we track (check:package, test:integration, ...) and
+# any tracked files such as examples/. Back the directory up first, then merge
+# the tracked package.json over the generated one and restore missing files.
+BINDINGS_BACKUP="$(mktemp -d)"
+trap 'rm -rf "$BINDINGS_BACKUP"' EXIT
+
+restore_tracked_binding_files() {
+  local name="$1"
+  local backup="${BINDINGS_BACKUP}/${name}"
+  local out="bindings/${name}"
+  [[ -d "$backup" ]] || return 0
+
+  if [[ -f "$backup/package.json" && -f "$out/package.json" ]]; then
+    python3 - "$out/package.json" "$backup/package.json" <<'PYEOF'
+import json, sys
+
+generated_path, tracked_path = sys.argv[1:3]
+with open(generated_path) as f:
+    data = json.load(f)
+with open(tracked_path) as f:
+    tracked = json.load(f)
+DEP_KEYS = ("dependencies", "devDependencies", "peerDependencies")
+generated_deps = {
+    pkg for key in DEP_KEYS for pkg in (data.get(key) or {})
+}
+for key, value in tracked.items():
+    if key in DEP_KEYS and isinstance(value, dict):
+        # The generated code targets the SDK version the CLI chose: keep the
+        # generator's versions and only add tracked packages it doesn't list.
+        extra = {k: v for k, v in value.items() if k not in generated_deps}
+        merged = {**extra, **(data.get(key) or {})}
+        if merged:
+            data[key] = merged
+    elif isinstance(value, dict) and isinstance(data.get(key), dict):
+        data[key] = {**data[key], **value}
+    else:
+        data[key] = value
+# Consumers bring their own SDK: keep the generator's SDK version, but as a
+# peer (and dev, so the package still builds) dependency, never a direct one.
+SDK = "@stellar/stellar-sdk"
+deps = data.get("dependencies") or {}
+if SDK in deps:
+    sdk_version = deps.pop(SDK)
+    data.setdefault("peerDependencies", {})[SDK] = sdk_version
+    data.setdefault("devDependencies", {})[SDK] = sdk_version
+    if deps:
+        data["dependencies"] = deps
+    else:
+        data.pop("dependencies", None)
+with open(generated_path, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+    echo "    Merged tracked package.json fields into $out/package.json"
+  fi
+
+  # Restore tracked files the generator removed (never overwrite generated ones).
+  (cd "$backup" && find . -type f ! -path './node_modules/*' ! -path './dist/*') |
+    while IFS= read -r rel; do
+      if [[ ! -e "$out/$rel" ]]; then
+        mkdir -p "$(dirname "$out/$rel")"
+        cp "$backup/$rel" "$out/$rel"
+      fi
+    done
 }
 
 CONTRACTS=(registration verification progress scout_access)
@@ -112,6 +202,10 @@ for name in "${CONTRACTS[@]}"; do
   out="bindings/${name}"
 
   echo "==> Generating TypeScript bindings for $name ($id)..."
+  if [[ -d "$out" ]]; then
+    mkdir -p "${BINDINGS_BACKUP}/${name}"
+    cp -R "$out/." "${BINDINGS_BACKUP}/${name}/"
+  fi
   stellar contract bindings typescript \
     --contract-id "$id" \
     --network "$NETWORK" \
@@ -119,11 +213,13 @@ for name in "${CONTRACTS[@]}"; do
     --overwrite
 
   echo "    Written to $out/"
+  restore_tracked_binding_files "$name"
 
   # The CLI regenerates package.json from its own template on every run, so
-  # re-apply the workspace version afterwards to keep bindings in lockstep
-  # with the contracts they wrap.
-  sync_binding_version "$name"
+  # re-apply the workspace version and repository metadata afterwards to keep
+  # bindings in lockstep with the contracts they wrap and to point npm users
+  # at the correct repository.
+  sync_binding_metadata "$name"
 done
 
 # Extract function lists from CONTRACT_REFERENCE.md and inject into each bindings README

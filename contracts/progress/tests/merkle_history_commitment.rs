@@ -51,15 +51,13 @@ fn setup() -> Harness {
     env.mock_all_auths();
     let admin = Address::generate(&env);
 
-    let reg_id = env.register(RegistrationContract, ());
+    let reg_id = env.register(RegistrationContract, (admin.clone(),));
     let registration = RegistrationContractClient::new(&env, &reg_id);
-    registration.initialize(&admin);
 
-    let id = env.register(ProgressContract, ());
+    let id = env.register(ProgressContract, (admin.clone(),));
     let client = ProgressContractClient::new(&env, &id);
-    client.initialize(&admin);
 
-    let caller = Address::generate(&env);
+    let caller = scoutchain_shared_types::testutils::peer_stub(&env, "verification");
     client.set_verification_contract(&caller);
     client.set_registration_contract(&reg_id);
     registration.set_progress_contract(&id);
@@ -304,7 +302,7 @@ fn test_property_every_appended_entry_verifies_against_final_root() {
     let h = setup();
     let mut rng = Lcg(0x9E3779B97F4A7C15);
 
-    for offset in 0u64..50 {
+    for _offset in 0u64..50 {
         let player_id = register_player(&h);
         // 1..=3 entries, respecting the real four-tier model's cap on
         // ordinary advance_level sequences (Unverified -> ... -> EliteTier).

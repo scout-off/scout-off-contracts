@@ -28,10 +28,12 @@ const CID_D: &str = "QmwsjoZwgfzgx6xPr3cXEKhzfLt5RQ87yMnWecTp1tf6p7";
 fn setup() -> (Env, VerificationContractClient<'static>, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let id = env.register(VerificationContract, ());
-    let client = VerificationContractClient::new(&env, &id);
     let admin = Address::generate(&env);
-    client.initialize(&admin);
+    let id = env.register(VerificationContract, (admin.clone(),));
+    let client = VerificationContractClient::new(&env, &id);
+    client.set_registration_contract(&scoutchain_shared_types::testutils::active_registry_stub(
+        &env,
+    ));
     (env, client, admin, id)
 }
 
@@ -184,10 +186,12 @@ fn nonce_replay_rejected_with_fresh_evidence_hash() {
 #[test]
 fn cross_contract_attestation_rejected() {
     let (env, client_a, _admin_a, id_a) = setup();
-    let id_b = env.register(VerificationContract, ());
-    let client_b = VerificationContractClient::new(&env, &id_b);
     let admin_b = Address::generate(&env);
-    client_b.initialize(&admin_b);
+    let id_b = env.register(VerificationContract, (admin_b.clone(),));
+    let client_b = VerificationContractClient::new(&env, &id_b);
+    client_b.set_registration_contract(&scoutchain_shared_types::testutils::active_registry_stub(
+        &env,
+    ));
 
     let validator = Address::generate(&env);
     let relayer = Address::generate(&env);
@@ -453,6 +457,73 @@ fn attestation_nonce_bitmap_allows_out_of_order_within_window() {
     // Replay nonce 1 — must be rejected (bit already set).
     let result = client.try_submit_attested_milestone(&relayer, &attestation_1, &sig_1);
     assert_eq!(result, Err(Ok(VerificationError::InvalidNonce)));
+}
+
+// ── Issue #1884: get_attestation_key view ──
+
+#[test]
+fn get_attestation_key_returns_none_for_validator_without_key() {
+    let (env, client, _admin, _contract_id) = setup();
+    let validator = Address::generate(&env);
+    client.register_validator(
+        &validator,
+        &String::from_str(&env, CREDENTIALS),
+        &String::from_str(&env, "Default Academy"),
+        &soroban_sdk::Vec::new(&env),
+    );
+
+    assert_eq!(
+        client.try_get_attestation_key(&validator),
+        Err(Ok(VerificationError::AttestationKeyNotFound)),
+        "a validator that never registered a key must return None"
+    );
+}
+
+#[test]
+fn get_attestation_key_returns_registered_key() {
+    let (env, client, _admin, _contract_id) = setup();
+    let validator = Address::generate(&env);
+    let sk = signing_key(20);
+    register_validator_with_key(&env, &client, &validator, &sk);
+
+    assert_eq!(
+        client.get_attestation_key(&validator),
+        pubkey_bytesn(&env, &sk),
+        "the view must return the registered ed25519 key bytes"
+    );
+}
+
+#[test]
+fn get_attestation_key_returns_new_key_after_reregistration() {
+    let (env, client, _admin, _contract_id) = setup();
+    let validator = Address::generate(&env);
+    let old_sk = signing_key(21);
+    let new_sk = signing_key(22);
+    register_validator_with_key(&env, &client, &validator, &old_sk);
+    assert_eq!(
+        client.get_attestation_key(&validator),
+        pubkey_bytesn(&env, &old_sk)
+    );
+
+    client.register_attestation_key(&validator, &pubkey_bytesn(&env, &new_sk));
+
+    assert_eq!(
+        client.get_attestation_key(&validator),
+        pubkey_bytesn(&env, &new_sk),
+        "re-registration must replace the previously stored key"
+    );
+}
+
+#[test]
+fn get_attestation_key_returns_none_for_unknown_wallet() {
+    let (env, client, _admin, _contract_id) = setup();
+    let unknown = Address::generate(&env);
+
+    assert_eq!(
+        client.try_get_attestation_key(&unknown),
+        Err(Ok(VerificationError::AttestationKeyNotFound)),
+        "an unknown wallet must return None"
+    );
 }
 
 #[test]

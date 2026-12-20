@@ -27,7 +27,7 @@
  *   npx vitest run examples/approveMilestone.integration.test.ts
  */
 import { describe, it, expect } from "vitest";
-import { Keypair, TransactionBuilder } from "@stellar/stellar-base";
+import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import {
   Client as VerificationClient,
   networks,
@@ -86,6 +86,7 @@ describe.skipIf(!hasLiveConfig)("approveMilestone (live contract)", () => {
     const readClient = new VerificationClient({
       ...networks[network],
       rpcUrl: INTEGRATION_RPC_URL as string,
+      allowHttp: (INTEGRATION_RPC_URL as string).startsWith("http://"),
     });
 
     const milestoneAssembled = await readClient.get_milestone({
