@@ -160,6 +160,8 @@ The backend service provides REST endpoints for player discovery and authenticat
 - `POST /auth` — Submit signed challenge to receive access token
 - `POST /auth/refresh` — Refresh access token using refresh token
 
+The full contract for the auth API — request/response schemas, stable error codes (`challenge_expired`, `challenge_replayed`, `account_mismatch`, `bad_signature`, `invalid_challenge`, `invalid_refresh_token`) and bearer auth requirements — is the OpenAPI 3 spec in [`docs/openapi.yaml`](docs/openapi.yaml), served at `GET /openapi.json`. Responses are validated against it in `tests/openapi.test.ts`; lint it with `npm run lint:openapi`.
+
 #### Player Discovery (Scout-Only)
 
 - `GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...` — Search players with filters and keyset pagination

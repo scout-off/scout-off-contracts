@@ -18,7 +18,8 @@
     "lint": "eslint src tests --ext .ts",
     "format": "prettier --write \"scripts/**/*.js\"",
     "format:check": "prettier --check \"scripts/**/*.js\"",
-    "cleanup": "ts-node src/jobs/cleanup.ts"
+    "cleanup": "ts-node src/jobs/cleanup.ts",
+    "lint:openapi": "npx --yes @redocly/cli@2.97.0 lint docs/openapi.yaml"
   },
   "dependencies": {
     "@prisma/client": "5.16.2",
@@ -28,6 +29,7 @@
     "express": "4.19.2",
     "express-rate-limit": "7.5.1",
     "jose": "5.9.6",
+    "js-yaml": "4.1.0",
     "jsonwebtoken": "9.0.2",
     "libsodium-wrappers": "0.8.4",
     "pg": "8.11.0",
@@ -41,6 +43,7 @@
   "devDependencies": {
     "@types/express": "4.17.21",
     "@types/jest": "29.5.13",
+    "@types/js-yaml": "4.0.9",
     "@types/jsonwebtoken": "9.0.6",
     "@types/node": "20.14.15",
     "@types/pino-http": "^5.8.4",
@@ -53,6 +56,7 @@
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-jest": "^29.17.1",
     "jest": "29.7.0",
+    "jest-openapi": "0.14.2",
     "prettier": "3.3.3",
     "prisma": "5.16.2",
     "supertest": "7.0.0",

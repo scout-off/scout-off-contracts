@@ -36,6 +36,14 @@ jobs:
           done < <(sed -n 's/^- \[ \] //p' .github/pull_request_template.md)
           exit "$missing"
 
+  openapi-lint:
+    name: OpenAPI spec lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint docs/openapi.yaml
+        run: npx --yes @redocly/cli@2.97.0 lint docs/openapi.yaml
+
   check-todos:
     runs-on: ubuntu-latest
     steps:

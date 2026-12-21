@@ -26,6 +26,7 @@ RUN if [ -f package-lock.json ]; then npm ci --omit=dev --ignore-scripts; else n
     && npm cache clean --force
 COPY --from=build /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=build /app/dist ./dist
+COPY docs/openapi.yaml ./docs/openapi.yaml
 RUN chown -R node:node /app
 USER node
 EXPOSE 3000

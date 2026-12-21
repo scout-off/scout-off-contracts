@@ -1,0 +1,354 @@
+openapi: 3.0.3
+info:
+  title: ScoutChain Auth API
+  version: 1.0.0
+  description: |
+    SEP-10 web authentication and session management for the ScoutChain backend
+    (`src/app.ts`).
+
+    Flow: `GET /auth` returns a server-signed challenge transaction, the wallet
+    signs it and submits it to `POST /auth`, which returns an access token and a
+    rotating refresh token. `POST /auth/refresh` exchanges a refresh token for a
+    new pair.
+
+    Errors are JSON objects with an `error` field. Authentication failures on
+    `POST /auth` and `POST /auth/refresh` use the stable codes in
+    `AuthErrorCode`; clients should switch on these codes, never on message
+    text. Every response carries an `x-request-id` header; error bodies may also
+    include the same value as `requestId` for support.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: /
+tags:
+  - name: auth
+    description: SEP-10 challenge, verification and refresh
+  - name: tokens
+    description: Token inspection and revocation
+  - name: meta
+    description: API description
+paths:
+  /auth:
+    get:
+      tags: [auth]
+      operationId: getChallenge
+      summary: Request a SEP-10 challenge transaction
+      security: []
+      parameters:
+        - name: account
+          in: query
+          required: true
+          description: Stellar public key (G...) of the wallet that will sign the challenge.
+          schema:
+            $ref: "#/components/schemas/StellarAccount"
+      responses:
+        "200":
+          description: Server-signed challenge transaction (base64 XDR) for the wallet to sign.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChallengeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [auth]
+      operationId: verifyChallenge
+      summary: Submit a signed challenge and receive a session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VerifyRequest"
+      responses:
+        "200":
+          description: Challenge verified; session issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: Challenge verification failed. `error` is a stable code.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthErrorResponse"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshSession
+      summary: Rotate a refresh token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshRequest"
+      responses:
+        "200":
+          description: New access token and refresh token. The submitted refresh token is consumed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: The refresh token is unknown, expired, revoked or already used (`invalid_refresh_token`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthErrorResponse"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/admin/tokens/revoke:
+    post:
+      tags: [tokens]
+      operationId: revokeToken
+      summary: Revoke an access token by its jti (admin only)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeRequest"
+      responses:
+        "200":
+          description: Token revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/tokens/me:
+    get:
+      tags: [tokens]
+      operationId: getTokenClaims
+      summary: Return the authenticated caller's token claims
+      description: Unregistered wallets may call this route (onboarding scope).
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Claims of the presented access token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenClaims"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /openapi.json:
+    get:
+      tags: [meta]
+      operationId: getOpenApi
+      summary: This OpenAPI document as JSON
+      security: []
+      responses:
+        "200":
+          description: OpenAPI 3 document.
+          content:
+            application/json:
+              schema:
+                type: object
+        "500":
+          $ref: "#/components/responses/InternalError"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    StellarAccount:
+      type: string
+      pattern: "^G[A-Z2-7]{55}$"
+      example: GD2DO5BIZZDWS5URPBXFHFZJR3VFXGGAFSRSAGNJA5AWVKXE53LRZM5N
+    ChallengeResponse:
+      type: object
+      required: [challenge]
+      properties:
+        challenge:
+          type: string
+          description: Base64 XDR of the server-signed SEP-10 challenge transaction.
+    VerifyRequest:
+      type: object
+      required: [transaction, account]
+      properties:
+        transaction:
+          type: string
+          description: Base64 XDR of the challenge transaction signed by the account.
+        account:
+          $ref: "#/components/schemas/StellarAccount"
+    RefreshRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          type: string
+    SessionResponse:
+      type: object
+      required: [token, refreshToken, expiresIn]
+      properties:
+        token:
+          type: string
+          description: Access token (JWT).
+        refreshToken:
+          type: string
+          description: Single-use refresh token.
+        expiresIn:
+          type: integer
+          description: Access token lifetime in seconds.
+        refreshExpiresIn:
+          type: integer
+          description: Refresh token lifetime in seconds.
+    RevokeRequest:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          description: The access token (JWT) to revoke.
+    RevokeResponse:
+      type: object
+      required: [revoked]
+      properties:
+        revoked:
+          type: boolean
+          enum: [true]
+    TokenClaims:
+      type: object
+      required: [sub, role, jti]
+      properties:
+        sub:
+          type: string
+          description: Stellar account the token was issued to.
+        role:
+          type: string
+          enum: [player, scout, validator, admin, unknown]
+        jti:
+          type: string
+        scope:
+          type: string
+    AuthErrorCode:
+      type: string
+      description: Stable authentication error codes. Clients should switch on these.
+      enum:
+        - challenge_expired
+        - challenge_replayed
+        - account_mismatch
+        - bad_signature
+        - invalid_challenge
+        - invalid_refresh_token
+    AuthErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/AuthErrorCode"
+        requestId:
+          type: string
+    ValidationIssue:
+      type: object
+      required: [path, message]
+      properties:
+        path:
+          type: string
+        message:
+          type: string
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: |
+            Error code or short message, e.g. `invalid_request`, `invalid_json`,
+            `payload_too_large`, `Internal server error`.
+        details:
+          type: array
+          description: Present for `invalid_request`.
+          items:
+            $ref: "#/components/schemas/ValidationIssue"
+        requestId:
+          type: string
+    RateLimitResponse:
+      type: object
+      required: [error, message, retryAfter]
+      properties:
+        error:
+          type: string
+          enum: [rate_limited]
+        message:
+          type: string
+        retryAfter:
+          type: integer
+          description: Seconds until the window resets.
+  responses:
+    BadRequest:
+      description: Missing or malformed input.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing, malformed, invalid or revoked bearer token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Authenticated but not allowed (insufficient role or unregistered wallet).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLarge:
+      description: Request body exceeds the size limit (`payload_too_large`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    RateLimited:
+      description: Rate limit exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/RateLimitResponse"
+    InternalError:
+      description: Unexpected server error. The body never contains exception details.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
