@@ -18,7 +18,7 @@ import pinoHttp from "pino-http";
 import { metricsAuthMiddleware } from "./middleware/metricsAuth";
 import {
   httpRequestDuration,
-  getRouteLabel,
+  routeLabel,
   authChallengesIssued,
   authVerifications,
   authRefreshes,
@@ -125,9 +125,10 @@ app.get("/metrics", async (req: Request, res: Response) => {
 
 // Request duration tracking middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
-  const end = httpRequestDuration.labels(req.method, getRouteLabel(req.url), "unknown").startTimer();
+  const end = httpRequestDuration.startTimer();
   res.on("finish", () => {
-    end({ status: (res as any).statusCode.toString() });
+    // req.route is only known once routing ran, so label on finish.
+    end({ method: req.method, route: routeLabel(req), status: String(res.statusCode) });
   });
   next();
 });
@@ -283,7 +284,7 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Reque
   } catch (error) {
     if (error instanceof Error && error.message === "Invalid refresh token") {
       logger.warn({ requestId }, "POST /auth/refresh: invalid refresh token");
-      authRefreshes.labels("invalid").inc();
+      authRefreshes.labels("invalid_refresh_token").inc();
       return res.status(401).json({ error: "invalid_refresh_token" });
     }
     logger.error(
