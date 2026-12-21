@@ -29,7 +29,10 @@ fn register(h: &Harness) -> (u64, Address) {
         nationality: String::from_str(&h.env, "FR"),
     };
     let mut hashes = Vec::new(&h.env);
-    hashes.push_back(String::from_str(&h.env, "bafytestcid"));
+    hashes.push_back(String::from_str(
+        &h.env,
+        "bafytestcidxaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
     let id = h.client.register_player(&wallet, &vitals, &hashes);
     (id, wallet)
 }

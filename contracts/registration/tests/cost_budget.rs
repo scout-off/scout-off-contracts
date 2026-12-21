@@ -91,7 +91,10 @@ fn cost_register_player() {
     let (env, client) = setup();
     let wallet = Address::generate(&env);
     let vitals = dummy_vitals(&env);
-    let hashes = vec![&env, String::from_str(&env, "QmTestHashRegisterPlayer1")];
+    let hashes = vec![
+        &env,
+        String::from_str(&env, "QmTestHashRegisterPLayer1x11111111111111111111"),
+    ];
 
     env.cost_estimate().budget().reset_default();
     client.register_player(&wallet, &vitals, &hashes);
@@ -104,9 +107,15 @@ fn cost_update_profile() {
     let (env, client) = setup();
     let wallet = Address::generate(&env);
     let vitals = dummy_vitals(&env);
-    let hashes = vec![&env, String::from_str(&env, "QmTestHashUpdateProfile1")];
+    let hashes = vec![
+        &env,
+        String::from_str(&env, "QmTestHashUpdateProfiLe1x111111111111111111111"),
+    ];
     let player_id = client.register_player(&wallet, &vitals, &hashes);
-    let new_hashes = vec![&env, String::from_str(&env, "QmTestHashUpdateProfile2")];
+    let new_hashes = vec![
+        &env,
+        String::from_str(&env, "QmTestHashUpdateProfiLe2x111111111111111111111"),
+    ];
 
     env.cost_estimate().budget().reset_default();
     client.update_profile(&player_id, &new_hashes);
@@ -123,7 +132,7 @@ fn cost_filter_players() {
         let vitals = dummy_vitals(&env);
         let hashes = vec![
             &env,
-            String::from_str(&env, &format!("QmTestHashFilterPlayers{i}")),
+            String::from_str(&env, &test_cid("QmTestHashFiLterPLayers", i)),
         ];
         client.register_player(&wallet, &vitals, &hashes);
     }
@@ -147,7 +156,10 @@ fn cost_set_player_level() {
     let (env, client) = setup();
     let wallet = Address::generate(&env);
     let vitals = dummy_vitals(&env);
-    let hashes = vec![&env, String::from_str(&env, "QmTestHashSetPlayerLevel1")];
+    let hashes = vec![
+        &env,
+        String::from_str(&env, "QmTestHashSetPLayerLeveL1x11111111111111111111"),
+    ];
     let player_id = client.register_player(&wallet, &vitals, &hashes);
 
     let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
@@ -181,7 +193,7 @@ fn cost_set_player_level_large_bucket() {
         };
         let hashes = vec![
             &env,
-            String::from_str(&env, &format!("QmTestHashLargeBucket{i}")),
+            String::from_str(&env, &test_cid("QmTestHashLargeBucket", i)),
         ];
         client.register_player(&wallet, &vitals, &hashes);
     }
@@ -194,7 +206,10 @@ fn cost_set_player_level_large_bucket() {
         region: region.clone(),
         nationality: String::from_str(&env, "SN"),
     };
-    let hashes = vec![&env, String::from_str(&env, "QmTestHashLargeBucketTarget")];
+    let hashes = vec![
+        &env,
+        String::from_str(&env, "QmTestHashLargeBucketTargetx111111111111111111"),
+    ];
     let player_id = client.register_player(&wallet, &vitals, &hashes);
 
     env.cost_estimate().budget().reset_default();
@@ -220,7 +235,13 @@ fn get_players_deduplicates_ids() {
     let (env, client) = setup();
     let wallet = Address::generate(&env);
     let vitals = dummy_vitals(&env);
-    let hashes = vec![&env, String::from_str(&env, "bafytestdedupeplayers")];
+    let hashes = vec![
+        &env,
+        String::from_str(
+            &env,
+            "bafytestdedupeplayersxaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+    ];
     let player_id = client.register_player(&wallet, &vitals, &hashes);
 
     let mut ids: Vec<u64> = Vec::new(&env);
@@ -249,4 +270,15 @@ fn get_scouts_deduplicates_ids() {
     let scouts = client.get_scouts(&ids);
     assert_eq!(scouts.len(), 1, "duplicate IDs must collapse to one entry");
     assert_eq!(scouts.get(0).unwrap().scout_id, scout_id);
+}
+
+/// Build a syntactically valid, unique CIDv0 (`Qm…`, 46 base58btc chars) from
+/// a base58-safe prefix and an index. `0` is not in the base58 alphabet, so
+/// it is mapped to `o`; the result is padded with `x`.
+fn test_cid(prefix: &str, i: impl std::fmt::Display) -> std::string::String {
+    let mut s = format!("{prefix}{i}").replace('0', "o");
+    while s.len() < 46 {
+        s.push('x');
+    }
+    s
 }

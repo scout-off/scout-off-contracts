@@ -137,7 +137,10 @@ fn setup() -> Harness {
 /// scout, player 1 advanced to VerifiedIdentity on the progress contract, and
 /// the progress-contract link wired in.
 fn seed(h: &Harness) -> Seeded {
-    let hashes = vec![&h.env, String::from_str(&h.env, "QmSeedHashRegistration01")];
+    let hashes = vec![
+        &h.env,
+        String::from_str(&h.env, "QmSeedHashRegistrationo1x111111111111111111111"),
+    ];
 
     let p1_wallet = Address::generate(&h.env);
     let p1 = h
@@ -270,7 +273,10 @@ fn test_registration_broken_upgrade_left_paused_is_caught() {
 
     // Post-upgrade functional check — must not silently succeed while paused.
     let wallet = Address::generate(&h.env);
-    let hashes = vec![&h.env, String::from_str(&h.env, "QmBrokenUpgradeCheck01")];
+    let hashes = vec![
+        &h.env,
+        String::from_str(&h.env, "QmBrokenUpgradeChecko1x11111111111111111111111"),
+    ];
     let _ = h
         .registration
         .register_player(&wallet, &vitals(&h.env, "GK"), &hashes);

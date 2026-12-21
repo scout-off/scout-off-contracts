@@ -36,7 +36,7 @@ invoke --id "$VERIFICATION_CONTRACT_ID" --source "$DEPLOYER" -- register_validat
 PLAYER_ID="$(invoke --id "$REGISTRATION_CONTRACT_ID" --source it-player -- register_player \
   --wallet "$PLAYER_ADDRESS" \
   --vitals '{"age":19,"position":"ST","region":"GH","nationality":"GH"}' \
-  --ipfs_hashes '["QmTestHighlight1","QmTestPhoto1"]' | tr -d '"[:space:]')"
+  --ipfs_hashes '["QmTestHighLight1x11111111111111111111111111111","QmTestPhoto1x111111111111111111111111111111111"]' | tr -d '"[:space:]')"
 
 invoke --id "$REGISTRATION_CONTRACT_ID" --source it-scout -- register_scout \
   --wallet "$SCOUT_ADDRESS" --region "GB" >&2
