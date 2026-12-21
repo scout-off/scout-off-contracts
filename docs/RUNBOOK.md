@@ -982,3 +982,11 @@ node scripts/audit-event-history.js all --from-ledger 95000
 
 **Note:** An RPC-only audit of a partial range cannot guarantee tamper-proof
 progress claims for history outside the window.
+
+## Backend Logging
+
+The backend logs JSON lines through pino (`src/logger.ts`). `LOG_LEVEL` sets the level (default `info`); pretty output is only enabled when `NODE_ENV=development`. `console.*` is banned in `src/` by ESLint (`no-console`).
+
+**Request ids.** Every request gets an id: a caller-supplied `x-request-id` is reused when it is 1–128 characters of `[A-Za-z0-9._-]`, otherwise a UUID is generated. The id is returned in the `x-request-id` response header, included as `requestId` on every log line for the request, and added to JSON error bodies (`{ "error": "...", "requestId": "..." }`). Ask users for the `requestId` and search logs for it.
+
+**Redaction.** These never reach the logs: `Authorization`/`Cookie` request headers, `Set-Cookie`, and any `token`, `refreshToken`, `transaction` or `challenge` field (top level or one level nested). Request bodies are not logged. Auth verification failures log the stable `classifyAuthError` code (e.g. `bad_signature`); unexpected errors on `/auth` and `/auth/refresh` log only the error type, because SDK messages can embed the challenge XDR.

@@ -1,5 +1,6 @@
 import { prisma } from "../db";
 import { config } from "../config";
+import { logger } from "../logger";
 
 /**
  * Maximum access token TTL in seconds (15 minutes).
@@ -98,40 +99,46 @@ export function startCleanupJob(intervalSeconds?: number) {
   const interval = intervalSeconds ?? config.cleanupIntervalSeconds;
 
   if (interval <= 0) {
-    console.log("Cleanup job disabled (CLEANUP_INTERVAL_SECONDS <= 0)");
+    logger.info("Cleanup job disabled (CLEANUP_INTERVAL_SECONDS <= 0)");
     return;
   }
 
-  console.log(`Starting cleanup job with interval ${interval}s`);
+  logger.info({ intervalSeconds: interval }, "Starting cleanup job");
 
   // Run immediately on startup
   runCleanup()
     .then((result) => {
-      console.log(`Initial cleanup: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Initial cleanup complete");
     })
     .catch((error) => {
-      console.error("Cleanup job failed on startup:", error);
+      logger.error(
+        { error: error instanceof Error ? error.message : String(error) },
+        "Cleanup job failed on startup"
+      );
     });
 
   // Then run on interval
   const intervalId = setInterval(async () => {
     try {
       const result = await runCleanup();
-      console.log(`Scheduled cleanup: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Scheduled cleanup complete");
     } catch (error) {
-      console.error("Cleanup job failed:", error);
+      logger.error(
+        { error: error instanceof Error ? error.message : String(error) },
+        "Cleanup job failed"
+      );
     }
   }, interval * 1000);
 
   // Handle graceful shutdown
   process.on("SIGTERM", () => {
-    console.log("Received SIGTERM, stopping cleanup job");
+    logger.info("Received SIGTERM, stopping cleanup job");
     clearInterval(intervalId);
     process.exit(0);
   });
 
   process.on("SIGINT", () => {
-    console.log("Received SIGINT, stopping cleanup job");
+    logger.info("Received SIGINT, stopping cleanup job");
     clearInterval(intervalId);
     process.exit(0);
   });

@@ -79,7 +79,7 @@ describe("GET /auth", () => {
     });
     const res = await request(app).get("/auth").query({ account: VALID_ACCOUNT });
     expect(res.status).toBe(500);
-    expect(res.body).toEqual({ error: "Internal server error" });
+    expect(res.body).toEqual({ error: "Internal server error", requestId: expect.any(String) });
     expect(JSON.stringify(res.body)).not.toContain("secret internal detail");
     // Check error log was generated but without raw error object
     const errorLog = logOutput.find((l) => l.level === "error");
@@ -100,7 +100,7 @@ describe("POST /auth", () => {
         .post("/auth")
         .send({ transaction, account: VALID_ACCOUNT });
       expect(res.status).toBe(400);
-      expect(res.body).toEqual({ error: "invalid transaction" });
+      expect(res.body).toEqual({ error: "invalid transaction", requestId: expect.any(String) });
     }
   });
 
@@ -109,7 +109,7 @@ describe("POST /auth", () => {
       .post("/auth")
       .send({ transaction: "tx", account: "not-a-key" });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid account" });
+    expect(res.body).toEqual({ error: "invalid account", requestId: expect.any(String) });
   });
 
   it("maps verification failures to stable codes", async () => {
@@ -120,7 +120,7 @@ describe("POST /auth", () => {
       .post("/auth")
       .send({ transaction: "tx", account: VALID_ACCOUNT });
     expect(res.status).toBe(401);
-    expect(res.body).toEqual({ error: "challenge_expired" });
+    expect(res.body).toEqual({ error: "challenge_expired", requestId: expect.any(String) });
     // Check warning log was generated
     const warningLog = logOutput.find((l) => l.level === "warn");
     expect(warningLog).toBeDefined();
@@ -208,7 +208,7 @@ describe("JWT iss/aud enforcement", () => {
       .post("/auth")
       .send({ transaction: { foo: "bar" }, account: VALID_ACCOUNT });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid transaction" });
+    expect(res.body).toEqual({ error: "invalid transaction", requestId: expect.any(String) });
     expect(verifyChallengeTx).not.toHaveBeenCalled();
   });
 
@@ -217,7 +217,7 @@ describe("JWT iss/aud enforcement", () => {
       .post("/auth")
       .send({ transaction: 12345, account: VALID_ACCOUNT });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid transaction" });
+    expect(res.body).toEqual({ error: "invalid transaction", requestId: expect.any(String) });
     expect(verifyChallengeTx).not.toHaveBeenCalled();
   });
 
@@ -226,7 +226,7 @@ describe("JWT iss/aud enforcement", () => {
       .post("/auth")
       .send({ transaction: "tx", account: "not-a-key" });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid account" });
+    expect(res.body).toEqual({ error: "invalid account", requestId: expect.any(String) });
     expect(verifyChallengeTx).not.toHaveBeenCalled();
   });
 });
@@ -270,7 +270,7 @@ describe("unknown-role policy", () => {
       .get("/api/players")
       .set("Authorization", `Bearer ${unknownToken()}`);
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "Forbidden - wallet not registered" });
+    expect(res.body).toEqual({ error: "Forbidden - wallet not registered", requestId: expect.any(String) });
   });
 
   it("accepts an unknown-role token on the opt-in /api/tokens/me route", async () => {

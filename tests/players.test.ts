@@ -66,7 +66,7 @@ describe("GET /api/players", () => {
 
     const res = await request(app).get("/api/players").query({ region: "INVALID" });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_region" });
+    expect(res.body).toEqual({ error: "invalid_region", requestId: expect.any(String) });
   });
 
   it("returns 400 for invalid position code", async () => {
@@ -81,7 +81,7 @@ describe("GET /api/players", () => {
 
     const res = await request(app).get("/api/players").query({ position: "INVALID" });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_position" });
+    expect(res.body).toEqual({ error: "invalid_position", requestId: expect.any(String) });
   });
 
   it("returns 400 for invalid minLevel", async () => {
@@ -96,7 +96,7 @@ describe("GET /api/players", () => {
 
     const res = await request(app).get("/api/players").query({ minLevel: 5 });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_min_level" });
+    expect(res.body).toEqual({ error: "invalid_min_level", requestId: expect.any(String) });
   });
 
   it("returns paginated players for authenticated scout", async () => {
@@ -284,7 +284,7 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/invalid");
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_player_id" });
+    expect(res.body).toEqual({ error: "invalid_player_id", requestId: expect.any(String) });
   });
 
   it("returns 404 for non-existent player", async () => {
@@ -294,7 +294,7 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/999");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "player_not_found" });
+    expect(res.body).toEqual({ error: "player_not_found", requestId: expect.any(String) });
   });
 
   it("returns 404 for deactivated player", async () => {
@@ -315,7 +315,7 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/1");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "player_not_found" });
+    expect(res.body).toEqual({ error: "player_not_found", requestId: expect.any(String) });
   });
 
   it("returns full data for the player themselves", async () => {
