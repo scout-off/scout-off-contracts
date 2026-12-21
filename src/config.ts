@@ -41,6 +41,18 @@ export interface Config {
   adminIpLimit: number;
   maxUnconsumedChallengesPerAccount: number;
   cleanupIntervalSeconds: number;
+  /**
+   * Shared secret guarding `/metrics`. `undefined` when METRICS_TOKEN is unset
+   * (local dev only – production refuses to serve `/metrics` without it).
+   */
+  metricsToken?: string;
+  /** True when a non-empty METRICS_TOKEN was configured. */
+  metricsTokenConfigured: boolean;
+  /**
+   * When true, `/metrics` also accepts the token via `?token=`. Off by default
+   * because query strings end up in access logs.
+   */
+  metricsAllowQueryToken: boolean;
 }
 
 export interface JwtPayload {
@@ -54,6 +66,7 @@ export interface JwtPayload {
 }
 
 const MIN_JWT_SECRET_BYTES = 32;
+const MIN_METRICS_TOKEN_BYTES = 24;
 
 const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
@@ -230,6 +243,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   validateHostname("HOME_DOMAIN", homeDomain);
   validateHostname("WEB_AUTH_DOMAIN", webAuthDomain);
 
+  const metricsTokenRaw = env.METRICS_TOKEN?.trim() || "";
+  if (
+    metricsTokenRaw &&
+    Buffer.byteLength(metricsTokenRaw, "utf8") < MIN_METRICS_TOKEN_BYTES
+  ) {
+    errors.push(
+      `METRICS_TOKEN must be at least ${MIN_METRICS_TOKEN_BYTES} bytes when set`,
+    );
+  }
+  const metricsToken = metricsTokenRaw || undefined;
+  const metricsTokenConfigured = metricsToken !== undefined;
+  const metricsAllowQueryToken =
+    env.METRICS_ALLOW_QUERY_TOKEN?.trim().toLowerCase() === "true";
+
   const adminAddress = env.ADMIN_ADDRESS?.trim() || undefined;
   if (adminAddress) {
     if (StrKey.isValidEd25519SecretSeed(adminAddress)) {
@@ -269,6 +296,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxUnconsumedChallengesPerAccount,
     cleanupIntervalSeconds,
     unknownRefreshTokenTtlSeconds,
+    metricsToken,
+    metricsTokenConfigured,
+    metricsAllowQueryToken,
   };
 }
 

@@ -1,8 +1,10 @@
 import request from "supertest";
+import crypto from "crypto";
 import { register } from "../src/metrics";
 import jwt from "jsonwebtoken";
 import { config } from "../src/config";
 import { AuthError } from "../src/services/errors";
+import { logOutput } from "./setupEnv";
 
 // Mock services before importing app
 jest.mock("../src/services/sep10", () => ({
@@ -76,7 +78,8 @@ describe("GET /metrics", () => {
   });
 
   describe("with METRICS_TOKEN configured", () => {
-    const testToken = "test-metrics-token";
+    // Minimum-length token (>= 24 bytes) so it passes loadConfig validation.
+    const testToken = "test-metrics-token-0123456789";
 
     beforeEach(() => {
       process.env.METRICS_TOKEN = testToken;
@@ -84,6 +87,7 @@ describe("GET /metrics", () => {
 
     afterEach(() => {
       delete process.env.METRICS_TOKEN;
+      delete process.env.METRICS_ALLOW_QUERY_TOKEN;
     });
 
     it("returns 401 when no token provided", async () => {
@@ -92,21 +96,79 @@ describe("GET /metrics", () => {
       expect(res.body).toEqual({ error: "Unauthorized" });
     });
 
-    it("returns 401 when invalid token provided", async () => {
-      const res = await request(app).get("/metrics?token=wrong-token");
+    it("returns 401 when invalid token provided via Authorization header", async () => {
+      const res = await request(app)
+        .get("/metrics")
+        .set("Authorization", "Bearer wrong-token");
       expect(res.status).toBe(401);
     });
 
-    it("returns 200 when token provided via query parameter", async () => {
+    it("rejects query-string tokens by default", async () => {
+      const res = await request(app).get(`/metrics?token=${testToken}`);
+      expect(res.status).toBe(401);
+    });
+
+    it("accepts query-string tokens when METRICS_ALLOW_QUERY_TOKEN=true", async () => {
+      process.env.METRICS_ALLOW_QUERY_TOKEN = "true";
       const res = await request(app).get(`/metrics?token=${testToken}`);
       expect(res.status).toBe(200);
     });
 
-    it("returns 200 when token provided via Authorization header", async () => {
+    it("returns 200 when token provided via Authorization Bearer header", async () => {
       const res = await request(app)
         .get("/metrics")
         .set("Authorization", `Bearer ${testToken}`);
       expect(res.status).toBe(200);
+    });
+
+    it("returns 200 when token provided via Authorization Basic header", async () => {
+      const res = await request(app)
+        .get("/metrics")
+        .set("Authorization", `Basic ${Buffer.from(`metrics:${testToken}`).toString("base64")}`);
+      expect(res.status).toBe(200);
+    });
+
+    it("compares tokens in constant time via crypto.timingSafeEqual", async () => {
+      const spy = jest.spyOn(crypto, "timingSafeEqual");
+      try {
+        const res = await request(app)
+          .get("/metrics")
+          .set("Authorization", `Bearer ${testToken}`);
+        expect(res.status).toBe(200);
+        expect(spy).toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("returns 401 without throwing for mismatched-length tokens", async () => {
+      const res = await request(app)
+        .get("/metrics")
+        .set("Authorization", "Bearer short");
+      expect(res.status).toBe(401);
+    });
+
+    it("never logs the metrics token, even when sent in the query string", async () => {
+      logOutput.length = 0;
+      await request(app).get(`/metrics?token=${testToken}`);
+      const serialized = JSON.stringify(logOutput);
+      expect(serialized).not.toContain(testToken);
+    });
+  });
+
+  describe("in production", () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+
+    afterEach(() => {
+      process.env.NODE_ENV = originalNodeEnv;
+      delete process.env.METRICS_TOKEN;
+    });
+
+    it("returns 404 when METRICS_TOKEN is unset", async () => {
+      process.env.NODE_ENV = "production";
+      delete process.env.METRICS_TOKEN;
+      const res = await request(app).get("/metrics");
+      expect(res.status).toBe(404);
     });
   });
 
