@@ -7883,6 +7883,117 @@ mod tests {
 
     // ── #1784 / #1785 regression tests ───────────────────────────────────────
 
+    // -------------------------------------------------------------------------
+    // #1038: admin-seed replay surface (migration window gated)
+    // -------------------------------------------------------------------------
+
+    /// Open the one-time migration window. Admin-only. While open, the
+    /// `admin_seed_*` entrypoints may reconstruct state on a fresh deployment.
+    #[test]
+    fn test_admin_seed_subscription_requires_migration_window() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        let sub = Subscription {
+            scout: scout.clone(),
+            tier: SubscriptionTier::Pro,
+            started_at: 1_000,
+            expires_at: 2_000,
+            auto_renew: false,
+        };
+        let result = client.try_admin_seed_subscription(&scout, &sub);
+        assert_eq!(result, Err(Ok(ScoutAccessError::MigrationWindowClosed)));
+    }
+
+    #[test]
+    fn test_admin_seed_subscription_replays_and_is_idempotent() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        let sub = Subscription {
+            scout: scout.clone(),
+            tier: SubscriptionTier::Elite,
+            started_at: 1_000,
+            expires_at: 2_000,
+            auto_renew: true,
+        };
+        client.open_migration_window();
+        assert_eq!(client.try_admin_seed_subscription(&scout, &sub), Ok(Ok(())));
+        // Identical replay is a no-op.
+        assert_eq!(client.try_admin_seed_subscription(&scout, &sub), Ok(Ok(())));
+        assert_eq!(client.get_subscription(&scout).tier, SubscriptionTier::Elite);
+        // Conflicting replay is rejected.
+        let mut conflicting = sub.clone();
+        conflicting.tier = SubscriptionTier::Basic;
+        assert_eq!(
+            client.try_admin_seed_subscription(&scout, &conflicting),
+            Err(Ok(ScoutAccessError::SubscriptionAlreadyExists))
+        );
+        client.close_migration_window();
+    }
+
+    #[test]
+    fn test_admin_seed_contact_replays_and_is_idempotent() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        let player_id = 7u64;
+        let record = ContactRecord {
+            scout: scout.clone(),
+            player_id,
+            contacted_at: 1_000,
+            fee_paid: 100_000,
+        };
+        client.open_migration_window();
+        assert_eq!(
+            client.try_admin_seed_contact(&player_id, &scout, &record),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            client.try_admin_seed_contact(&player_id, &scout, &record),
+            Ok(Ok(()))
+        );
+        assert_eq!(client.get_contact_count(&scout), 1);
+        client.close_migration_window();
+    }
+
+    #[test]
+    fn test_admin_seed_trial_offer_replays_and_is_idempotent() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        let player_id = 9u64;
+        let offer = TrialOffer {
+            player_id,
+            scout: scout.clone(),
+            details_hash: String::from_str(&env, "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"),
+            logged_at: 1_000,
+        };
+        client.open_migration_window();
+        assert_eq!(
+            client.try_admin_seed_trial_offer(&player_id, &1u32, &offer, &None),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            client.try_admin_seed_trial_offer(&player_id, &1u32, &offer, &None),
+            Ok(Ok(()))
+        );
+        assert_eq!(client.get_trial_count(&player_id), 1);
+        client.close_migration_window();
+    }
+
+    #[test]
+    fn test_admin_seed_auto_renew_replays_and_is_idempotent() {
+        let (env, _admin, _xlm, _contract_id, client) = setup();
+        let scout = Address::generate(&env);
+        client.open_migration_window();
+        assert_eq!(
+            client.try_admin_seed_auto_renew(&scout, &true),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            client.try_admin_seed_auto_renew(&scout, &true),
+            Ok(Ok(()))
+        );
+        client.close_migration_window();
+    }
+
     /// Seed `count` trial offers for `player_id` with no escrow so the purge
     /// escrow-guard does not fire.  Uses the migration window (no subscription
     /// or escrow funds needed).

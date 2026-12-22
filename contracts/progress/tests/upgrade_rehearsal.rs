@@ -229,3 +229,203 @@ fn test_progress_upgrade_emits_contract_upgraded_event() {
         "expected a 'contract_upgraded' event to be emitted by upgrade()"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Migration replay (admin_seed_history) rehearsal
+// ---------------------------------------------------------------------------
+
+/// Deploy a brand-new `progress` contract (the "new deployment" target of a
+/// migration) and return its client plus its contract id.
+fn fresh_progress(env: &Env, admin: &Address) -> (ProgressContractClient<'static>, Address) {
+    let id = env.register(ProgressContract, (admin.clone(),));
+    let client = ProgressContractClient::new(env, &id);
+    (client, id)
+}
+
+/// Snapshot a player's full history from a contract: count, every entry, and
+/// the Merkle root over those entries.
+fn snapshot_history(
+    client: &ProgressContractClient<'static>,
+    player: &Address,
+) -> (u32, Vec<scoutchain_progress::HistoryEntry>, soroban_sdk::BytesN<32>) {
+    let count = client.get_history_count(player);
+    let mut entries = Vec::new(client.env());
+    for i in 0..count {
+        entries.push_back(client.get_history_entry(player, &i));
+    }
+    let root = client.get_progress_root(player);
+    (count, entries, root)
+}
+
+/// Full migration rehearsal: seed an old contract with representative history,
+/// export it, replay it into a fresh contract via `admin_seed_history` +
+/// `admin_finalize_history`, and assert byte-identical parity of every
+/// observable query — including the Merkle root and proof verification.
+#[test]
+fn test_progress_migration_replay_parity() {
+    let h = setup();
+    let (p1, p2, p3) = seed(&h);
+
+    // --- Snapshot the old contract ---
+    let (c1, e1, r1) = snapshot_history(&h.progress, &p1);
+    let (c2, e2, r2) = snapshot_history(&h.progress, &p2);
+    let (c3, e3, r3) = snapshot_history(&h.progress, &p3);
+
+    assert_eq!(c1, 1);
+    assert_eq!(c2, 2);
+    assert_eq!(c3, 3);
+
+    // --- Fresh "new deployment" ---
+    let admin = Address::generate(&h.env);
+    let (new_progress, _new_id) = fresh_progress(&h.env, &admin);
+
+    // Open the migration window on the new contract.
+    new_progress.open_migration_window();
+
+    // Replay each player's history, verifying against the pre-migration root.
+    for (player, entries, root) in [
+        (&p1, &e1, &r1),
+        (&p2, &e2, &r2),
+        (&p3, &e3, &r3),
+    ] {
+        for (i, entry) in entries.iter().enumerate() {
+            new_progress.admin_seed_history(player, &(i as u32), entry);
+        }
+        new_progress.admin_finalize_history(player, root);
+    }
+
+    // --- Assert byte-identical parity ---
+    let (nc1, ne1, nr1) = snapshot_history(&new_progress, &p1);
+    let (nc2, ne2, nr2) = snapshot_history(&new_progress, &p2);
+    let (nc3, ne3, nr3) = snapshot_history(&new_progress, &p3);
+
+    assert_eq!(nc1, c1);
+    assert_eq!(nc2, c2);
+    assert_eq!(nc3, c3);
+    assert_eq!(ne1, e1);
+    assert_eq!(ne2, e2);
+    assert_eq!(ne3, e3);
+    assert_eq!(nr1, r1);
+    assert_eq!(nr2, r2);
+    assert_eq!(nr3, r3);
+
+    // Proof verification must agree between old and new contracts.
+    for i in 0..c3 {
+        let old_proof = h.progress.get_history_proof(&p3, &i);
+        let new_proof = new_progress.get_history_proof(&p3, &i);
+        assert_eq!(old_proof, new_proof);
+        assert!(new_progress.verify_history_proof(&p3, &i, &new_proof));
+    }
+}
+
+/// Negative test: a caller-supplied expected root that does not match the
+/// recomputed root must be rejected and must not commit the seeded history.
+#[test]
+#[should_panic(expected = "MerkleRootMismatch")]
+fn test_progress_migration_replay_rejects_mismatched_root() {
+    let h = setup();
+    let (p1, _p2, _p3) = seed(&h);
+    let (count, entries, real_root) = snapshot_history(&h.progress, &p1);
+
+    let admin = Address::generate(&h.env);
+    let (new_progress, _new_id) = fresh_progress(&h.env, &admin);
+    new_progress.open_migration_window();
+
+    for (i, entry) in entries.iter().enumerate() {
+        new_progress.admin_seed_history(&p1, &(i as u32), entry);
+    }
+
+    // Flip a bit in the expected root so it cannot match.
+    let mut bad = real_root.to_array();
+    bad[0] ^= 0xFF;
+    let bad_root = soroban_sdk::BytesN::from_array(&h.env, &bad);
+
+    new_progress.admin_finalize_history(&p1, &bad_root);
+
+    // Unreachable: finalize must have panicked. If it did not, the count would
+    // have been committed — assert that it was not.
+    assert_eq!(new_progress.get_history_count(&p1), count);
+}
+
+/// Idempotency: re-running the same seed calls must not double-count history
+/// entries or corrupt the Merkle root.
+#[test]
+fn test_progress_migration_replay_is_idempotent() {
+    let h = setup();
+    let (p1, _p2, _p3) = seed(&h);
+    let (count, entries, root) = snapshot_history(&h.progress, &p1);
+
+    let admin = Address::generate(&h.env);
+    let (new_progress, _new_id) = fresh_progress(&h.env, &admin);
+    new_progress.open_migration_window();
+
+    // Seed twice with identical input.
+    for _ in 0..2 {
+        for (i, entry) in entries.iter().enumerate() {
+            new_progress.admin_seed_history(&p1, &(i as u32), entry);
+        }
+        new_progress.admin_finalize_history(&p1, &root);
+    }
+
+    assert_eq!(new_progress.get_history_count(&p1), count);
+    assert_eq!(new_progress.get_progress_root(&p1), root);
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!(new_progress.get_history_entry(&p1, &(i as u32)), *entry);
+    }
+}
+
+/// Conflicting replay: seeding a different entry at an already-seeded index
+/// must be rejected rather than silently overwriting.
+#[test]
+#[should_panic]
+fn test_progress_migration_replay_rejects_conflicting_entry() {
+    let h = setup();
+    let (p1, _p2, _p3) = seed(&h);
+    let (_count, entries, _root) = snapshot_history(&h.progress, &p1);
+
+    let admin = Address::generate(&h.env);
+    let (new_progress, _new_id) = fresh_progress(&h.env, &admin);
+    new_progress.open_migration_window();
+
+    new_progress.admin_seed_history(&p1, &0u32, &entries.get(0).unwrap());
+
+    // Build a conflicting entry for the same index.
+    let mut conflicting = entries.get(0).unwrap();
+    conflicting.level = ProgressLevel::EliteTier;
+    new_progress.admin_seed_history(&p1, &0u32, &conflicting);
+}
+
+/// Anti-abuse: seeding must be rejected when the migration window was never
+/// opened (i.e. post-launch, an admin cannot fabricate history).
+#[test]
+#[should_panic]
+fn test_progress_migration_replay_rejected_when_window_closed() {
+    let h = setup();
+    let (p1, _p2, _p3) = seed(&h);
+    let (_count, entries, root) = snapshot_history(&h.progress, &p1);
+
+    let admin = Address::generate(&h.env);
+    let (new_progress, _new_id) = fresh_progress(&h.env, &admin);
+
+    // NOTE: window deliberately NOT opened.
+    new_progress.admin_seed_history(&p1, &0u32, &entries.get(0).unwrap());
+    new_progress.admin_finalize_history(&p1, &root);
+}
+
+/// Anti-abuse: once the migration window is sealed, further seeding must be
+/// rejected.
+#[test]
+#[should_panic]
+fn test_progress_migration_replay_rejected_after_window_sealed() {
+    let h = setup();
+    let (p1, _p2, _p3) = seed(&h);
+    let (_count, entries, root) = snapshot_history(&h.progress, &p1);
+
+    let admin = Address::generate(&h.env);
+    let (new_progress, _new_id) = fresh_progress(&h.env, &admin);
+    new_progress.open_migration_window();
+    new_progress.seal_migration_window();
+
+    new_progress.admin_seed_history(&p1, &0u32, &entries.get(0).unwrap());
+    new_progress.admin_finalize_history(&p1, &root);
+}
