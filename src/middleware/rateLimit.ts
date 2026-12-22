@@ -56,10 +56,12 @@ export function initRateLimiting(app: { set: (key: string, value: unknown) => vo
       standardHeaders: true,
       legacyHeaders: false,
       handler: (req, res) => {
+        const retryAfter = Math.ceil(windowMs / 1000);
+        res.setHeader("Retry-After", String(retryAfter));
         res.status(429).json({
           error: "rate_limited",
           message: "Too many requests",
-          retryAfter: Math.ceil(windowMs / 1000),
+          retryAfter,
         });
       },
       skipSuccessfulRequests: false,
