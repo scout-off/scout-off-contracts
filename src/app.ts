@@ -27,6 +27,7 @@ import {
 } from "./metrics";
 import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
+import { getMe } from "./services/me";
 import { applyHttpHardening } from "./httpHardening";
 import { AccountQuery } from "./requestValidation";
 import { createEvidenceRouter } from "./routes/evidence";
@@ -391,6 +392,23 @@ app.get("/api/tokens/me", requireAuthAllowUnknown, async (req: Request, res: Res
     "GET /api/tokens/me: token claims returned"
   );
   return res.json({ sub, role, jti, ...(scope !== undefined ? { scope } : {}) });
+});
+
+// Protected route — returns the caller's role, scope and indexed profile
+// (player, scout + subscriptions, validator or admin) in one call (#2053).
+// Unregistered wallets may call this route and get no profile block.
+app.get("/api/me", requireAuthAllowUnknown, async (req: Request, res: Response) => {
+  const requestId = (req as Request & { requestId?: string }).requestId;
+  const { sub, role, scope } = req.user!;
+
+  try {
+    const me = await getMe(sub, role, scope);
+    logger.info({ requestId, sub, role }, "GET /api/me: profile returned");
+    return res.json(me);
+  } catch (err) {
+    logger.error({ requestId, sub, role, err }, "GET /api/me: lookup failed");
+    return res.status(500).json({ error: "Failed to load profile" });
+  }
 });
 
 // Player discovery endpoint — scouts only
