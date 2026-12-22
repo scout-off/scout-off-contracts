@@ -393,7 +393,7 @@ app.get("/api/tokens/me", requireAuthAllowUnknown, async (req: Request, res: Res
 });
 
 // Player discovery endpoint — scouts only
-// GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...
+// GET /api/players?region=NG&position=ST&minLevel=2&cursor=...&limit=...
 app.get(
   "/api/players",
   requireAuth,

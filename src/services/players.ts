@@ -43,54 +43,65 @@ const TIER_RANK: Record<SubscriptionTier, number> = {
 
 /**
  * Canonical position codes matching on-chain validation in registration contract
+ * (see canonicalize_position in contracts/registration/src/lib.rs)
  */
-const VALID_POSITIONS = new Set([
+export const VALID_POSITIONS = new Set([
   "GK", // Goalkeeper
   "CB", // Center Back
   "LB", // Left Back
   "RB", // Right Back
-  "CDM", // Central Defensive Midfielder
+  "FB", // Full Back
+  "DM", // Defensive Midfielder
   "CM", // Central Midfielder
-  "CAM", // Central Attacking Midfielder
+  "AM", // Attacking Midfielder
+  "LM", // Left Midfielder
+  "RM", // Right Midfielder
   "LW", // Left Winger
   "RW", // Right Winger
+  "W", // Winger
   "ST", // Striker
   "CF", // Center Forward
+  "SS", // Second Striker
+  "WB", // Wing Back
+  "SW", // Sweeper
 ]);
 
 /**
- * ISO 3166-1 alpha-2 country codes (subset for football regions)
- * This is a practical subset; in production this should be expanded
+ * Region format mirroring canonicalize_region in the registration contract:
+ * ISO 3166-1 alpha-2 + optional ISO 3166-2 subdivision, `[A-Z]{2}(-[A-Z0-9]{1,3})?`
  */
-const VALID_REGIONS = new Set([
-  "NG", // Nigeria
-  "GH", // Ghana
-  "KE", // Kenya
-  "ZA", // South Africa
-  "CI", // Ivory Coast
-  "SN", // Senegal
-  "CM", // Cameroon
-  "MA", // Morocco
-  "TN", // Tunisia
-  "EG", // Egypt
-  "BR", // Brazil
-  "AR", // Argentina
-  "UY", // Uruguay
-  "CO", // Colombia
-  "MX", // Mexico
-  "US", // United States
-  "DE", // Germany
-  "FR", // France
-  "ES", // Spain
-  "IT", // Italy
-  "GB", // United Kingdom
-  "PT", // Portugal
-  "NL", // Netherlands
-  "BE", // Belgium
-  "JP", // Japan
-  "KR", // South Korea
-  "AU", // Australia
-]);
+const REGION_PATTERN = /^[A-Z]{2}(-[A-Z0-9]{1,3})?$/;
+
+/**
+ * Normalize a region or position query value: trim ASCII whitespace and uppercase.
+ */
+function normalizeFilterValue(value: string): string {
+  return value.trim().toUpperCase();
+}
+
+/**
+ * Validate a region against the canonical format (ISO 3166-1 alpha-2 with
+ * optional ISO 3166-2 subdivision). Returns the normalized value.
+ */
+export function canonicalizeRegion(region: string): string {
+  const normalized = normalizeFilterValue(region);
+  if (!REGION_PATTERN.test(normalized)) {
+    throw new Error("Invalid region code");
+  }
+  return normalized;
+}
+
+/**
+ * Validate a position against the canonical position codes. Returns the
+ * normalized value.
+ */
+export function canonicalizePosition(position: string): string {
+  const normalized = normalizeFilterValue(position);
+  if (!VALID_POSITIONS.has(normalized)) {
+    throw new Error("Invalid position code");
+  }
+  return normalized;
+}
 
 /**
  * Player summary for API responses
@@ -189,15 +200,11 @@ export async function listPlayers(
   // Validate and cap limit
   const effectiveLimit = Math.min(Math.max(1, limit), 50);
 
-  // Validate region if provided
-  if (filters.region && !VALID_REGIONS.has(filters.region)) {
-    throw new Error("Invalid region code");
-  }
+  // Validate and normalize region if provided
+  const region = filters.region ? canonicalizeRegion(filters.region) : undefined;
 
-  // Validate position if provided
-  if (filters.position && !VALID_POSITIONS.has(filters.position)) {
-    throw new Error("Invalid position code");
-  }
+  // Validate and normalize position if provided
+  const position = filters.position ? canonicalizePosition(filters.position) : undefined;
 
   // Validate minLevel if provided
   if (filters.minLevel !== undefined) {
@@ -214,12 +221,12 @@ export async function listPlayers(
     deactivated: false, // Exclude deactivated players
   };
 
-  if (filters.region) {
-    where.region = filters.region;
+  if (region) {
+    where.region = region;
   }
 
-  if (filters.position) {
-    where.position = filters.position;
+  if (position) {
+    where.position = position;
   }
 
   if (filters.minLevel !== undefined) {

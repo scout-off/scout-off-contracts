@@ -162,9 +162,9 @@ The backend service provides REST endpoints for player discovery and authenticat
 
 #### Player Discovery (Scout-Only)
 
-- `GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...` — Search players with filters and keyset pagination
+- `GET /api/players?region=NG&position=ST&minLevel=2&cursor=...&limit=...` — Search players with filters and keyset pagination
   - Requires valid JWT with `scout` or `admin` role
-  - Filters: `region` (ISO 3166-1 alpha-2), `position` (e.g., ST, FW, GK), `minLevel` (0-3)
+  - Filters: `region` (ISO 3166-1 alpha-2 with optional ISO 3166-2 subdivision, e.g., `NG`, `NG-LA`), `position` (canonical codes: GK, CB, LB, RB, FB, DM, CM, AM, LM, RM, LW, RW, W, ST, CF, SS, WB, SW), `minLevel` (0-3)
   - Pagination: opaque `cursor` for keyset pagination, `limit` (1-50, default 20)
   - Tier visibility: wallet and IPFS hashes omitted for under-tier scouts
   - Deactivated/erased players are excluded
