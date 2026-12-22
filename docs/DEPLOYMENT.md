@@ -560,6 +560,56 @@ Each category is exported to timestamped JSON under `migration-export/` for
 post-migration auditing and reconciliation. All seeders are idempotent and
 reject conflicting records.
 
+The replay runs as an explicit **export → seed → verify** pipeline:
+
+1. **Export** — every category is read from the old contract set and written to
+   timestamped JSON under `migration-export/` (including the old
+   `progress.get_progress_root()` value for each player with history).
+2. **Seed** — the exported records are replayed through the admin-only
+   `admin_seed_*` entrypoints on the new set:
+   - `progress.admin_seed_history` — replays a player's full `HistoryEntry`
+     sequence and **verifies the recomputed RFC 6962 Merkle root against the
+     exported pre-migration root**. If the roots differ the seed is rejected
+     (nothing is committed), so a faithful replay is cryptographically proven
+     rather than merely "error-free".
+   - `verification.admin_seed_milestone` — reconstructs the `Milestone` record
+     together with its derived indexes (`EvidenceUsed` uniqueness index,
+     `MilestoneCounter`, and the global milestone index).
+   - `verification.admin_seed_dispute` — reconstructs in-flight milestone
+     disputes (including jury vote records where the schema supports them).
+   - `scout_access.admin_seed_subscription`,
+     `scout_access.admin_seed_contact`,
+     `scout_access.admin_seed_trial_offer`, and
+     `scout_access.admin_seed_auto_renew` — reconstruct subscriptions (including
+     in-flight escrow records), contact records and their scout/player indexes,
+     trial offers and their per-scout index, and auto-renew flags.
+3. **Verify** — the script re-reads each seeded category from the new set and
+   compares it against the exported JSON, including Merkle-root equality for
+   progress history, before reporting success.
+
+All seeders are **idempotent and safely resumable**: re-running the same seed
+call (or the whole script) after a partial failure does not duplicate index
+entries, double-count counters, or violate uniqueness constraints — in
+particular, seeding the same evidence hash twice under different
+player/milestone pairs is rejected. Conflicting records are rejected rather
+than silently overwritten.
+
+#### Migration-window gating and sealing
+
+Every `admin_seed_*` entrypoint bypasses normal user auth by design, so the seed
+surface is constrained to a **migration window**:
+
+- `progress`, `verification`, and `scout_access` each expose an admin-only
+  window control (`open_migration_window` / `close_migration_window`). Seed
+  calls are rejected with a migration-window error whenever the window is not
+  open, so an admin cannot fabricate history, milestone approvals, or trial
+  offers after launch.
+- `scripts/replay-state.sh` opens the windows only for the duration of the
+  replay and closes them before returning, including on failure.
+- Closing the window **seals** it: the window cannot be reopened once sealed, so
+  a completed migration cannot be re-opened to inject fabricated state. A
+  partially failed replay can still be resumed while the window remains open.
+
 **Pre-authorized migration tickets** remain available for operators that do not
 want to use the admin replay path: players and scouts can sign an off-chain
 `MigrationAuthorization` ahead of a migration, and a relayer can redeem it via
@@ -569,15 +619,22 @@ want to use the admin replay path: players and scouts can sign an off-chain
 #### Testing a migration against the local sandbox
 
 `scripts/migrate-contract-smoke-test.sh` exercises the whole path
-(deploy old → seed a validator + a player → migrate → replay → **before/after
-comparison**) against a local Soroban sandbox, using the same
-`stellar/quickstart:testing` container as the `bindings-smoke-test` CI job. It
-requires `docker` + the `stellar` CLI and is intended as a manual command (it
-skips cleanly if those are unavailable):
+(deploy old → seed representative state across all four contracts → migrate →
+replay → **before/after parity comparison**) against a local Soroban sandbox,
+using the same `stellar/quickstart:testing` container as the
+`bindings-smoke-test` CI job. It requires `docker` + the `stellar` CLI and is
+intended as a manual command (it skips cleanly if those are unavailable):
 
 ```bash
 ./scripts/migrate-contract-smoke-test.sh
 ```
+
+The smoke test asserts **byte-identical query parity** between the old and new
+contracts for every replayed category — player/scout profiles, player levels,
+progress history entries *and their Merkle root*, milestones (including the
+`EvidenceUsed` index and counters), disputes, subscriptions, contacts, trial
+offers, and auto-renew flags — and fails if any query result differs or if the
+recomputed progress Merkle root does not match the pre-migration root.
 
 ### What survives an upgrade
 
