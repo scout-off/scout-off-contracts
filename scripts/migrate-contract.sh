@@ -13,8 +13,11 @@
 #   2. initialize.sh        — initialize + wire the NEW contract set
 #   3. pause old contracts  — pause_contract on each OLD id, so no new state is
 #                             written to the addresses being retired
-#   4. replay-state.sh      — replay the full supported state set onto NEW
-#                             through migration-window-gated admin seeders
+#   4. replay-state.sh      — export the full supported state set from OLD,
+#                             seed it onto NEW through migration-window-gated
+#                             admin seeders, then VERIFY full-state parity
+#                             (including the progress Merkle root). A parity
+#                             failure aborts the migration with a non-zero exit.
 #   5. health-check.sh      — verify the NEW contract set is healthy
 #   6. manual checklist     — bindings / backend / frontend / announce
 #
@@ -37,6 +40,12 @@
 #   disputes, fee configuration, subscriptions, contacts, trial offers and
 #   auto-renew flags. It opens the new contracts' migration windows only for
 #   the duration of the replay and closes them before returning.
+#
+#   The replay step runs in export/seed/verify parity mode: after seeding, it
+#   re-reads every replayed category from the NEW contracts and compares it
+#   byte-for-byte against the OLD export, including the recomputed progress
+#   Merkle root. Any mismatch is a hard failure (non-zero exit) — the migration
+#   stops before the health-check and manual cutover steps.
 # ===========================================================================
 #
 set -euo pipefail
@@ -162,6 +171,8 @@ cat <<PLAN
     [2/5] Initialize + wire NEW set        -> scripts/initialize.sh $NETWORK
     [3/5] Pause OLD contracts              -> pause_contract on each OLD id
     [4/5] Replay full supported state set  -> scripts/replay-state.sh $NETWORK
+          (export OLD -> seed NEW -> verify full-state parity + Merkle root;
+           any parity mismatch aborts the migration with a non-zero exit)
     [5/5] Health-check NEW set             -> scripts/health-check.sh $NETWORK
     Then: regenerate bindings, redeploy backend/frontend, announce old+new ids.
 
@@ -215,11 +226,11 @@ for entry in \
 done
 
 # ---------------------------------------------------------------------------
-# [4/5] Replay state: validators (automated) + player/scout export
+# [4/5] Replay state: export OLD -> seed NEW -> verify full-state parity
 # ---------------------------------------------------------------------------
 echo ""
-echo "==> [4/5] Replaying state (validators) + exporting players/scouts..."
-REPLAY_FLAGS=()
+echo "==> [4/5] Replaying state (export OLD -> seed NEW -> verify parity)..."
+REPLAY_FLAGS=(--verify-parity)
 [[ "$DRY_RUN" -eq 1 ]] && REPLAY_FLAGS+=(--dry-run)
 [[ "$ASSUME_YES" -eq 1 ]] && REPLAY_FLAGS+=(--yes)
 
@@ -232,7 +243,7 @@ REPLAY_NEW_REG="${NEW_REGISTRATION_CONTRACT_ID:-$OLD_REGISTRATION_CONTRACT_ID}"
 REPLAY_NEW_VER="${NEW_VERIFICATION_CONTRACT_ID:-$OLD_VERIFICATION_CONTRACT_ID}"
 REPLAY_NEW_PROGRESS="${NEW_PROGRESS_CONTRACT_ID:-$OLD_PROGRESS_CONTRACT_ID}"
 REPLAY_NEW_SCOUT="${NEW_SCOUT_ACCESS_CONTRACT_ID:-$OLD_SCOUT_ACCESS_CONTRACT_ID}"
-env \
+if ! env \
   OLD_REGISTRATION_CONTRACT_ID="$OLD_REGISTRATION_CONTRACT_ID" \
   OLD_VERIFICATION_CONTRACT_ID="$OLD_VERIFICATION_CONTRACT_ID" \
   OLD_PROGRESS_CONTRACT_ID="$OLD_PROGRESS_CONTRACT_ID" \
@@ -240,7 +251,16 @@ env \
   NEW_VERIFICATION_CONTRACT_ID="$REPLAY_NEW_VER" \
   NEW_PROGRESS_CONTRACT_ID="$REPLAY_NEW_PROGRESS" \
   NEW_SCOUT_ACCESS_CONTRACT_ID="$REPLAY_NEW_SCOUT" \
-  bash "$SCRIPT_DIR/replay-state.sh" "$NETWORK" "${REPLAY_FLAGS[@]}"
+  bash "$SCRIPT_DIR/replay-state.sh" "$NETWORK" "${REPLAY_FLAGS[@]}"; then
+  echo "" >&2
+  echo "ERROR: state replay / parity verification FAILED." >&2
+  echo "       The NEW contract set is NOT verified equivalent to the OLD set." >&2
+  echo "       Do NOT cut over. Inspect the replay-state.sh output and the" >&2
+  echo "       exports under migration-export/ for the mismatching category." >&2
+  echo "       The OLD contract set is only paused; roll back with:" >&2
+  echo "         ./scripts/rollback.sh $NETWORK" >&2
+  exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # [5/5] Health-check the NEW contract set
@@ -274,7 +294,9 @@ echo "       NEW registration: ${NEW_REGISTRATION_CONTRACT_ID:-<see .env.contrac
 echo ""
 echo "  4. Replay exports are written under migration-export/ for audit and"
 echo "        reconciliation. All supported state is seeded through the new"
-echo "        contracts' migration-window-gated admin entrypoints."
+echo "        contracts' migration-window-gated admin entrypoints, and full-state"
+echo "        parity (including the progress Merkle root) was verified against"
+echo "        the OLD export before this step completed."
 echo ""
 echo "  If anything looks wrong, the OLD contract set is only PAUSED (not"
 echo "  deleted) and .env.contracts.snapshot still holds the old ids:"

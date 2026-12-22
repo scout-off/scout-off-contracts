@@ -6257,4 +6257,200 @@ Whether the scout registered to `wallet` is currently verified; `false` for
 unknown wallets. scout_access re-checks it for Pro/Elite contact, trial offers
 and renewal.
 
+---
+
+## Migration Replay Seed Entrypoints
+
+These admin-only entrypoints exist so a fresh contract deployment can be
+reconstructed from an old deployment's exported state (see
+[`docs/MIGRATION_GAPS.md`](MIGRATION_GAPS.md) and `scripts/replay-state.sh`).
+They mirror the `registration::admin_seed_player` / `admin_seed_scout`
+precedent.
+
+**Common rules for every `admin_seed_*` function below:**
+
+| | |
+|---|---|
+| **Auth** | Admin must sign (`require_admin`) |
+| **Migration window** | Must be open — `open_migration_window` / `close_migration_window` gate the seed surface. Calls made before the window is opened or after it is closed are rejected with `MigrationWindowClosed`. The window is one-time and permanently sealed once closed, so an admin cannot use seed functions post-launch to fabricate history. |
+| **Idempotency** | Re-running a seed call with identical input is a no-op with respect to counters and indexes (no duplicate index entries, no double-counted counters). |
+| **Conflicts** | Re-seeding an existing key with *different* data is rejected with `SeedConflict` rather than silently overwriting. |
+| **Pause** | `require_not_paused` then `require_initialized` run before auth, matching the guard-ordering convention. |
+
+---
+
+### progress
+
+#### `admin_seed_history(player_id: u64, entries: Vec<HistoryEntry>, expected_root: BytesN<32>) -> Result<u32, ProgressError>`
+
+Seed a player's progress history entries at their original indices. After
+loading all seeded `HistoryEntry` rows for the player, the contract recomputes
+the RFC 6962 Merkle root using the same `leaf_hashes` / tree-construction logic
+as `get_progress_root` and compares it against `expected_root`. If the
+recomputed root does not match, the call is **rejected** with
+`MerkleRootMismatch` and nothing is committed — giving operators a
+cryptographic proof that replay was faithful. Returns the number of entries
+newly written (0 on an idempotent re-run).
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `MerkleRootMismatch` · `SeedConflict` · `InvalidInput` · `Overflow` |
+
+```bash
+stellar contract invoke --id $PROGRESS_CONTRACT_ID \
+  -- admin_seed_history \
+  --player_id 1 \
+  --entries "$HISTORY_ENTRIES_JSON" \
+  --expected_root $EXPECTED_MERKLE_ROOT
+```
+
+#### `admin_finalize_history(player_id: u64, expected_root: BytesN<32>) -> Result<(), ProgressError>`
+
+Recompute the player's Merkle root from the currently seeded history and
+verify it against `expected_root`. Used as the closing check of a replay run
+(after all `admin_seed_history` batches) so a partial or out-of-order seed is
+caught before the migration window is closed. Rejects with
+`MerkleRootMismatch` on mismatch.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `MerkleRootMismatch` |
+
+```bash
+stellar contract invoke --id $PROGRESS_CONTRACT_ID \
+  -- admin_finalize_history \
+  --player_id 1 \
+  --expected_root $EXPECTED_MERKLE_ROOT
+```
+
+---
+
+### verification
+
+#### `admin_seed_milestone(milestone: Milestone, evidence_hash: String) -> Result<(), VerificationError>`
+
+Reconstruct a `Milestone` record together with its derived indexes:
+`EvidenceUsed(evidence_hash)`, `MilestoneCounter`, and the global milestone
+index. The `EvidenceUsed` uniqueness constraint is enforced during seeding —
+seeding the same evidence hash twice (even under a different player/milestone
+pair) is rejected with `EvidenceAlreadyUsed`. Re-seeding the identical
+milestone is an idempotent no-op; seeding a different milestone at an occupied
+key is rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `EvidenceAlreadyUsed` · `SeedConflict` · `InvalidInput` · `Overflow` |
+
+```bash
+stellar contract invoke --id $VERIFICATION_CONTRACT_ID \
+  -- admin_seed_milestone \
+  --milestone "$MILESTONE_JSON" \
+  --evidence_hash '"QmEvidenceHash"'
+```
+
+#### `admin_seed_dispute(dispute: MilestoneDispute) -> Result<(), VerificationError>`
+
+Reconstruct an in-flight `MilestoneDispute` record (including its status and
+any jury vote records present in the current schema). Idempotent on identical
+input; conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $VERIFICATION_CONTRACT_ID \
+  -- admin_seed_dispute \
+  --dispute "$DISPUTE_JSON"
+```
+
+---
+
+### scout_access
+
+#### `admin_seed_subscription(scout: Address, subscription: Subscription) -> Result<(), ScoutAccessError>`
+
+Reconstruct a scout's `Subscription` record and its derived indexes
+(`TierSubscribers`, expiry bucket, `MinExpiryBucketDay`). Idempotent on
+identical input; conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_subscription \
+  --scout $SCOUT_ADDRESS \
+  --subscription "$SUBSCRIPTION_JSON"
+```
+
+#### `admin_seed_contact(scout: Address, player_id: u64, record: ContactRecord) -> Result<(), ScoutAccessError>`
+
+Reconstruct a `ContactRecord` plus the `ScoutContacts` / `PlayerContacts`
+indexes and the corresponding `EvidenceAccessGrant`. Idempotent on identical
+input; conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_contact \
+  --scout $SCOUT_ADDRESS \
+  --player_id 1 \
+  --record "$CONTACT_RECORD_JSON"
+```
+
+#### `admin_seed_trial_offer(player_id: u64, index: u32, offer: TrialOffer) -> Result<(), ScoutAccessError>`
+
+Reconstruct a `TrialOffer` record and its `ScoutTrialOffers` index entry.
+Idempotent on identical input; conflicting re-seed rejected with
+`SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_trial_offer \
+  --player_id 1 \
+  --index 1 \
+  --offer "$TRIAL_OFFER_JSON"
+```
+
+#### `admin_seed_auto_renew(scout: Address, enabled: bool) -> Result<(), ScoutAccessError>`
+
+Reconstruct a scout's `AutoRenew` flag. Idempotent on identical input;
+conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_auto_renew \
+  --scout $SCOUT_ADDRESS \
+  --enabled true
+```
+
 # END OF DOCS CONTRACT_REFERENCE.md — all sections, TOC entries, and Design Discussion items are complete and resolved.
