@@ -2,6 +2,7 @@ import rateLimit, { RateLimitRequestHandler } from "express-rate-limit";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../db";
 import { config } from "../config";
+import { logger } from "../logger";
 
 /**
  * Rate limiting configuration
@@ -21,10 +22,11 @@ export function getClientIp(req: { ip?: string; connection?: { remoteAddress?: s
 const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
 
 /**
- * Shared rate limit store using PostgreSQL.
- * Stores rate limit counters in a simple key-value format.
- * Note: For high-throughput scenarios, Redis is recommended for better performance.
- * This PostgreSQL implementation is suitable for single-instance or low-to-mid traffic deployments.
+ * Rate limit counters are held in a shared store so that every replica of the
+ * backend enforces the same counter. A PostgreSQL store is used when
+ * `RATE_LIMIT_STORE=postgres`; otherwise the limiter falls back to
+ * express-rate-limit's per-process MemoryStore, which only enforces limits
+ * within a single instance (a warning is logged in production).
  */
 const RATE_LIMIT_KEY_PREFIX = "ratelimit:";
 
@@ -33,6 +35,103 @@ const RATE_LIMIT_KEY_PREFIX = "ratelimit:";
  */
 function makeRateLimitKey(type: "ip" | "account", identifier: string): string {
   return `${RATE_LIMIT_KEY_PREFIX}${type}:${identifier}`;
+}
+
+/**
+ * Minimal subset of the express-rate-limit `Store` contract implemented by the
+ * shared Redis store below.
+ */
+export interface RateLimitStore {
+  init?(options: unknown): void;
+  increment(key: string): Promise<{ totalHits: number; resetTime: Date | undefined }>;
+  decrement(key: string): Promise<void>;
+  resetKey(key: string): Promise<void>;
+  resetAll?(): Promise<void>;
+  shutdown?(): Promise<void>;
+}
+
+/**
+ * Shared PostgreSQL-backed store for express-rate-limit.
+ *
+ * Counters live in the `rate_limit_counters` table (migration 020) so every
+ * backend replica increments the same row. The increment is a single atomic
+ * upsert that also resets the window once it has expired, so concurrent
+ * replicas cannot race on the counter.
+ */
+export class PostgresRateLimitStore implements RateLimitStore {
+  private windowMs = 60 * 1000;
+
+  constructor(
+    private readonly db: {
+      query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+    },
+    private readonly prefix: string
+  ) {}
+
+  init(options: { windowMs?: number }): void {
+    if (options?.windowMs) this.windowMs = options.windowMs;
+  }
+
+  private fullKey(key: string): string {
+    return `${this.prefix}${key}`;
+  }
+
+  async increment(key: string): Promise<{ totalHits: number; resetTime: Date | undefined }> {
+    const { rows } = await this.db.query(
+      `INSERT INTO rate_limit_counters (key, hits, reset_at)
+       VALUES ($1, 1, now() + ($2::bigint * interval '1 millisecond'))
+       ON CONFLICT (key) DO UPDATE SET
+         hits = CASE
+           WHEN rate_limit_counters.reset_at <= now() THEN 1
+           ELSE rate_limit_counters.hits + 1
+         END,
+         reset_at = CASE
+           WHEN rate_limit_counters.reset_at <= now()
+             THEN now() + ($2::bigint * interval '1 millisecond')
+           ELSE rate_limit_counters.reset_at
+         END
+       RETURNING hits, reset_at`,
+      [this.fullKey(key), this.windowMs]
+    );
+
+    const row = rows[0];
+    const totalHits = Number(row.hits);
+    const resetTime = row.reset_at ? new Date(row.reset_at as string) : undefined;
+    return { totalHits, resetTime };
+  }
+
+  async decrement(key: string): Promise<void> {
+    await this.db.query(
+      `UPDATE rate_limit_counters
+       SET hits = GREATEST(hits - 1, 0)
+       WHERE key = $1`,
+      [this.fullKey(key)]
+    );
+  }
+
+  async resetKey(key: string): Promise<void> {
+    await this.db.query("DELETE FROM rate_limit_counters WHERE key = $1", [this.fullKey(key)]);
+  }
+}
+
+/**
+ * Build the shared store for a limiter, or `undefined` to use the default
+ * per-process MemoryStore. Each limiter passes a distinct `prefix` so counters
+ * for different endpoints never collide in the shared store.
+ */
+export function createRateLimitStore(prefix: string): RateLimitStore | undefined {
+  if (config.rateLimitStore === "postgres") {
+    return new PostgresRateLimitStore(prisma, prefix);
+  }
+
+  if (process.env.NODE_ENV === "production") {
+    logger.warn(
+      "No shared rate-limit store configured (RATE_LIMIT_STORE=postgres): rate " +
+        "limits use the per-process MemoryStore, so each replica enforces its " +
+        "own counters. Configure a shared store for multi-instance deployments."
+    );
+  }
+  return undefined;
 }
 
 /**
