@@ -281,7 +281,7 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Reque
     authRefreshes.labels("ok").inc();
     res.json(session);
   } catch (error) {
-    if (error instanceof Error && error.message === "Invalid refresh token") {
+    if (error instanceof AuthError && error.code === "invalid_refresh_token") {
       logger.warn({ requestId }, "POST /auth/refresh: invalid refresh token");
       authRefreshes.labels("invalid").inc();
       return res.status(401).json({ error: "invalid_refresh_token" });

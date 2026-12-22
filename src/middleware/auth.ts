@@ -85,6 +85,28 @@ const BEARER_JWT_PATTERN =
   /^Bearer\s+([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*)$/i;
 
 /**
+ * Send a 401 with a conforming WWW-Authenticate challenge (RFC 6750 §3).
+ *
+ * @param error       Omit for "no credentials" case; use "invalid_request" or
+ *                    "invalid_token" for the two error sub-types.
+ * @param description Optional human-readable hint (error_description).
+ */
+function unauthorized(
+  res: Response,
+  error?: "invalid_request" | "invalid_token",
+  description?: string
+): void {
+  let challenge = 'Bearer realm="scoutchain"';
+  if (error) {
+    challenge += `, error="${error}"`;
+    if (description) {
+      challenge += `, error_description="${description}"`;
+    }
+  }
+  res.set("WWW-Authenticate", challenge).status(401).json({ error: `Unauthorized${description ? ` - ${description}` : ""}` });
+}
+
+/**
  * Verify a JWT using the active signing configuration.
  *
  * - Asymmetric (EdDSA): look up the public key by `kid`; reject tokens with
@@ -150,17 +172,14 @@ export async function requireAuth(
   const authHeader = req.headers["authorization"]?.trim();
 
   if (!authHeader || !/^Bearer(\s|$)/i.test(authHeader)) {
-    res.status(401).json({ error: "Unauthorized - no token provided" });
+    unauthorized(res, undefined, "no token provided");
     return;
   }
 
   const match = BEARER_JWT_PATTERN.exec(authHeader);
 
   if (!match) {
-    res
-      .set("WWW-Authenticate", 'Bearer error="invalid_request"')
-      .status(401)
-      .json({ error: "Unauthorized - malformed authorization header" });
+    unauthorized(res, "invalid_request", "malformed authorization header");
     return;
   }
 
@@ -170,23 +189,19 @@ export async function requireAuth(
     const payload = await verifyToken(token);
 
     if (!payload.jti) {
-      res.status(401).json({ error: "Unauthorized - token has no jti claim" });
+      unauthorized(res, "invalid_token", "token has no jti claim");
       return;
     }
 
     const revoked = await isTokenRevoked(payload.jti);
 
     if (revoked) {
-      res
-        .status(401)
-        .json({ error: "Unauthorized - token has been revoked" });
+      unauthorized(res, "invalid_token", "token has been revoked");
       return;
     }
 
     if (payload.sid !== undefined && (await isSessionRevoked(payload.sid))) {
-      res
-        .status(401)
-        .json({ error: "Unauthorized - session has been revoked" });
+      unauthorized(res, "invalid_token", "session has been revoked");
       return;
     }
 
@@ -205,7 +220,7 @@ export async function requireAuth(
 
     next();
   } catch {
-    res.status(401).json({ error: "Unauthorized - invalid token" });
+    unauthorized(res, "invalid_token", "invalid token");
   }
 }
 
