@@ -313,6 +313,11 @@ app.post(
       return res.status(400).json({ error: "Token is required" });
     }
 
+    if (typeof token !== "string") {
+      logger.warn({ requestId }, "POST /api/admin/tokens/revoke: token is not a string");
+      return res.status(400).json({ error: "Token must be a string" });
+    }
+
     let jti: string;
     let exp: number | null = null;
 
@@ -361,17 +366,37 @@ app.post(
       return res.status(400).json({ error: "Invalid token" });
     }
 
-    // Store the token expiry so cleanup can properly track when to delete the revocation
-    await prisma.revokedToken.create({
-      data: {
-        jti,
-        expiresAt: exp ? new Date(exp * 1000) : undefined,
-      },
-    });
+    // Store the token expiry so cleanup can properly track when to delete the revocation.
+    // Revocation is idempotent: a duplicate jti is reported as alreadyRevoked.
+    let alreadyRevoked = false;
+    try {
+      await prisma.revokedToken.create({
+        data: {
+          jti,
+          expiresAt: exp ? new Date(exp * 1000) : undefined,
+        },
+      });
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === "P2002") {
+        alreadyRevoked = true;
+      } else {
+        logger.error(
+          { requestId, jti, error: error instanceof Error ? error.message : String(error) },
+          "POST /api/admin/tokens/revoke: failed to persist revocation"
+        );
+        return res.status(500).json({ error: "Internal server error" });
+      }
+    }
+
+    if (alreadyRevoked) {
+      logger.info({ requestId, jti }, "POST /api/admin/tokens/revoke: token already revoked");
+      return res.json({ revoked: true, alreadyRevoked: true });
+    }
 
     logger.info({ requestId, jti }, "POST /api/admin/tokens/revoke: token revoked");
     tokensRevoked.inc();
-    return res.json({ revoked: true });
+    return res.json({ revoked: true, alreadyRevoked: false });
   }
 );
 
