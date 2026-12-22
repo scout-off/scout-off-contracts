@@ -1,3 +1,4 @@
+use scoutchain_shared_types::sharded_index::ShardedIndexSpec;
 use soroban_sdk::{contracttype, Address, String};
 
 pub use scoutchain_shared_types::WiringLink;
@@ -240,8 +241,12 @@ pub enum DataKey {
     Subscription(Address),
     /// (player_id, scout) → bool (has contacted)
     ContactRecord(u64, Address),
-    /// scout → Vec<u64> of contacted player_ids
-    ScoutContacts(Address),
+    /// scout → ShardedIndexMeta of contacted player_ids
+    ScoutContactsMeta(Address),
+    /// (scout, shard) → Vec<u64> of contacted player_ids
+    ScoutContactsShard(Address, u32),
+    /// (scout, player_id) → ShardedIndexPos within ScoutContacts(scout)
+    ScoutContactsPos(Address, u64),
     /// Monthly contact count for Pro tier: (scout, month_bucket) → count
     ContactCount(Address, u64),
     /// trial offer counter per player
@@ -259,10 +264,18 @@ pub enum DataKey {
     TierSubscribers(SubscriptionTier),
     /// Pro-tier contact period counter: scout → ProContactPeriod
     ProContactCount(Address),
-    /// player_id → Vec<Address> of scouts who have contacted this player
-    PlayerContacts(u64),
-    /// scout → Vec<(player_id, trial_index)> of all trial offers sent
-    ScoutTrialOffers(Address),
+    /// player_id → ShardedIndexMeta of scouts who have contacted this player
+    PlayerContactsMeta(u64),
+    /// (player_id, shard) → Vec<Address> of scouts who contacted this player
+    PlayerContactsShard(u64, u32),
+    /// (player_id, scout) → ShardedIndexPos within PlayerContacts(player_id)
+    PlayerContactsPos(u64, Address),
+    /// scout → ShardedIndexMeta of all trial offers sent
+    ScoutTrialOffersMeta(Address),
+    /// (scout, shard) → Vec<(player_id, trial_index)> of trial offers sent
+    ScoutTrialOffersShard(Address, u32),
+    /// (scout, player_id, trial_index) → ShardedIndexPos within ScoutTrialOffers(scout)
+    ScoutTrialOffersPos(Address, u64, u32),
     /// (player_id, trial_index) → TrialEscrow (holds escrow amount & expiry)
     TrialEscrow(u64, u32),
     /// Global Vec<(player_id, trial_index)> of TrialEscrow records that have
@@ -375,5 +388,68 @@ impl ScoutAccessWiringState {
     /// Returns `true` iff both peer links are configured.
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured() && self.registration_contract.is_configured()
+    }
+}
+
+/// Sharded-index mapping for `ScoutContacts(scout)`.
+pub struct ScoutContactsIndex;
+
+impl ShardedIndexSpec for ScoutContactsIndex {
+    type Key = DataKey;
+    type Id = Address;
+    type Item = u64;
+
+    fn meta_key(scout: &Address) -> DataKey {
+        DataKey::ScoutContactsMeta(scout.clone())
+    }
+
+    fn shard_key(scout: &Address, shard: u32) -> DataKey {
+        DataKey::ScoutContactsShard(scout.clone(), shard)
+    }
+
+    fn pos_key(scout: &Address, item: &u64) -> DataKey {
+        DataKey::ScoutContactsPos(scout.clone(), *item)
+    }
+}
+
+/// Sharded-index mapping for `PlayerContacts(player_id)`.
+pub struct PlayerContactsIndex;
+
+impl ShardedIndexSpec for PlayerContactsIndex {
+    type Key = DataKey;
+    type Id = u64;
+    type Item = Address;
+
+    fn meta_key(player_id: &u64) -> DataKey {
+        DataKey::PlayerContactsMeta(*player_id)
+    }
+
+    fn shard_key(player_id: &u64, shard: u32) -> DataKey {
+        DataKey::PlayerContactsShard(*player_id, shard)
+    }
+
+    fn pos_key(player_id: &u64, item: &Address) -> DataKey {
+        DataKey::PlayerContactsPos(*player_id, item.clone())
+    }
+}
+
+/// Sharded-index mapping for `ScoutTrialOffers(scout)`.
+pub struct ScoutTrialOffersIndex;
+
+impl ShardedIndexSpec for ScoutTrialOffersIndex {
+    type Key = DataKey;
+    type Id = Address;
+    type Item = (u64, u32);
+
+    fn meta_key(scout: &Address) -> DataKey {
+        DataKey::ScoutTrialOffersMeta(scout.clone())
+    }
+
+    fn shard_key(scout: &Address, shard: u32) -> DataKey {
+        DataKey::ScoutTrialOffersShard(scout.clone(), shard)
+    }
+
+    fn pos_key(scout: &Address, item: &(u64, u32)) -> DataKey {
+        DataKey::ScoutTrialOffersPos(scout.clone(), item.0, item.1)
     }
 }

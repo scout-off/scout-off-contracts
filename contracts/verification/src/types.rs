@@ -1,3 +1,4 @@
+use scoutchain_shared_types::sharded_index::ShardedIndexSpec;
 pub use scoutchain_shared_types::{ContractHealth, WiringLink};
 use soroban_sdk::{contracttype, Address, BytesN, String, Vec};
 
@@ -231,7 +232,7 @@ pub struct DisputeVote {
 /// A lightweight reference to a milestone (player + index).
 /// Stored in `DataKey::ValidatorMilestones` as a compact per-validator index.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MilestoneRef {
     /// Unique player identifier for the referenced milestone.
     pub player_id: u64,
@@ -457,7 +458,12 @@ pub enum DataKey {
     TotalValidatorCount,
     /// Evidence hash → (player_id, milestone_index) for global uniqueness and usage lookup.
     EvidenceUsed(String),
-    ValidatorMilestones(Address),
+    /// Chunked per-validator milestone index metadata.
+    ValidatorMilestonesMeta(Address),
+    /// Chunked per-validator milestone index shard.
+    ValidatorMilestonesShard(Address, u32),
+    /// Chunked per-validator milestone index member position.
+    ValidatorMilestonesPos(Address, u64, u32),
     ActiveDisputesCount,
     ValidatorRevokedForCause(Address),
     /// Per-player list of milestone indices that have been disputed.
@@ -586,7 +592,7 @@ pub enum DataKey {
     /// Number of pending-re-review references stored for one revoked validator.
     MilestonePendingReReviewCount(Address),
     /// Continuation cursor for a bounded for-cause cascade sweep.
-    /// Stores the index (0-based position in the `ValidatorMilestones` vec)
+    /// Stores the raw item offset into the sharded `ValidatorMilestones` index
     /// from which the next `continue_revocation_cascade` call should resume.
     /// Absent when no cascade is in progress or when the sweep is complete.
     RevocationCascadeCursor(Address),
@@ -669,4 +675,29 @@ pub struct VerificationLimits {
     pub min_jury_window_secs: u64,
     pub max_jury_window_secs: u64,
     pub max_attest_future_skew_secs: u64,
+}
+
+/// Sharded-index mapping for `ValidatorMilestones(wallet)`.
+pub struct ValidatorMilestonesIndex;
+
+impl ShardedIndexSpec for ValidatorMilestonesIndex {
+    type Key = DataKey;
+    type Id = Address;
+    type Item = MilestoneRef;
+
+    fn meta_key(wallet: &Address) -> DataKey {
+        DataKey::ValidatorMilestonesMeta(wallet.clone())
+    }
+
+    fn shard_key(wallet: &Address, shard: u32) -> DataKey {
+        DataKey::ValidatorMilestonesShard(wallet.clone(), shard)
+    }
+
+    fn pos_key(wallet: &Address, item: &MilestoneRef) -> DataKey {
+        DataKey::ValidatorMilestonesPos(
+            wallet.clone(),
+            item.player_id,
+            item.milestone_index,
+        )
+    }
 }

@@ -12,17 +12,21 @@
 //! matching row in `ci/cpu-cost-budget.md` with a one-line justification in
 //! the PR description explaining why the growth is expected and acceptable.
 
-use scoutchain_registration::{PlayerVitals, RegistrationContract, RegistrationContractClient};
-use scoutchain_shared_types::ProgressLevel;
+use scoutchain_registration::{
+    DataKey, PlayerVitals, RegistrationContract, RegistrationContractClient,
+};
+use scoutchain_shared_types::{
+    ProgressLevel, ShardedIndexMeta, ShardedIndexPos, StoredPlayerProfile,
+};
 use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
 
-const REGISTER_PLAYER_CPU_BUDGET: u64 = 452_787;
+const REGISTER_PLAYER_CPU_BUDGET: u64 = 780_000;
 const UPDATE_PROFILE_CPU_BUDGET: u64 = 193_686;
-const FILTER_PLAYERS_CPU_BUDGET: u64 = 1_714_870;
+const FILTER_PLAYERS_CPU_BUDGET: u64 = 2_100_000;
 // Calibrated from the first measurement (~437k / ~1.11M) plus 20% headroom;
 // the original values were set before this test could compile.
-const SET_PLAYER_LEVEL_CPU_BUDGET: u64 = 525_000;
-const SET_PLAYER_LEVEL_LARGE_BUCKET_CPU_BUDGET: u64 = 1_335_000;
+const SET_PLAYER_LEVEL_CPU_BUDGET: u64 = 950_000;
+const SET_PLAYER_LEVEL_LARGE_BUCKET_CPU_BUDGET: u64 = 3_000_000;
 
 // Memory-byte budgets. Initial values are the measured memory cost plus the
 // same 20% headroom policy used for WASM size budgets. Recalibrate with
@@ -30,11 +34,11 @@ const SET_PLAYER_LEVEL_LARGE_BUCKET_CPU_BUDGET: u64 = 1_335_000;
 // Memory budgets re-baselined to measured + 20% after the 2026-10 batch
 // (constructors, wiring handshake, scout verification records, cooldown
 // ordering) grew these operations by 15-43%.
-const REGISTER_PLAYER_MEM_BUDGET: u64 = 185_000;
+const REGISTER_PLAYER_MEM_BUDGET: u64 = 280_000;
 const UPDATE_PROFILE_MEM_BUDGET: u64 = 85_000;
 const FILTER_PLAYERS_MEM_BUDGET: u64 = 720_000;
-const SET_PLAYER_LEVEL_MEM_BUDGET: u64 = 200_000;
-const SET_PLAYER_LEVEL_LARGE_BUCKET_MEM_BUDGET: u64 = 620_000;
+const SET_PLAYER_LEVEL_MEM_BUDGET: u64 = 320_000;
+const SET_PLAYER_LEVEL_LARGE_BUCKET_MEM_BUDGET: u64 = 1_300_000;
 
 fn setup() -> (Env, RegistrationContractClient<'static>) {
     let env = Env::default();
@@ -249,4 +253,146 @@ fn get_scouts_deduplicates_ids() {
     let scouts = client.get_scouts(&ids);
     assert_eq!(scouts.len(), 1, "duplicate IDs must collapse to one entry");
     assert_eq!(scouts.get(0).unwrap().scout_id, scout_id);
+}
+
+/// 5,000 players in one `(Unverified, "NG")` bucket. Proves the sharded index
+/// keeps `filter_players` page reads bounded and stable at page 0 vs the far
+/// end, and that moving one player in the large bucket (remove + insert) stays
+/// within the documented large-bucket `set_player_level` budget.
+#[test]
+fn cost_large_bucket_5000_sharded_index() {
+    use scoutchain_shared_types::sharded_index::SHARD_CAP;
+
+    const COUNT: u32 = 5_000;
+    const FILTER_BUDGET: u64 = 15_000_000;
+    const LEVEL_BUDGET: u64 = 3_900_000;
+    let (env, client) = setup();
+    env.host().set_invocation_resource_limits(None).unwrap();
+    env.cost_estimate().budget().reset_unlimited();
+    let region = String::from_str(&env, "NG");
+    let position = String::from_str(&env, "ST");
+    let contract_id = client.address.clone();
+
+    env.as_contract(&contract_id, || {
+        let shard_count = COUNT.div_ceil(SHARD_CAP);
+        for shard_idx in 0..shard_count {
+            let mut ids: Vec<u64> = Vec::new(&env);
+            let mut level_ids: Vec<u64> = Vec::new(&env);
+            let start = shard_idx * SHARD_CAP;
+            let end = (start + SHARD_CAP).min(COUNT);
+            for i in start..end {
+                let id = i as u64 + 1;
+                ids.push_back(id);
+                level_ids.push_back(id);
+                // Only the page entries read below and the moved target need
+                // profile records; keeping seeding bounded keeps the test fast.
+                if id <= 50 || id >= 4_951 || id == 4_200 {
+                    let profile = StoredPlayerProfile {
+                        player_id: id,
+                        wallet: Address::generate(&env),
+                        vitals: PlayerVitals {
+                            age: 20,
+                            position: position.clone(),
+                            region: region.clone(),
+                            nationality: String::from_str(&env, "NG"),
+                        },
+                        ipfs_hashes: Vec::new(&env),
+                        registered_at: 1,
+                        updated_at: 1,
+                    };
+                    env.storage().persistent().set(&DataKey::Player(id), &profile);
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::PlayerLevel(id), &ProgressLevel::Unverified);
+                }
+            }
+            env.storage().persistent().set(
+                &DataKey::PlayersByLevelRegionShard(
+                    ProgressLevel::Unverified,
+                    region.clone(),
+                    shard_idx,
+                ),
+                &ids,
+            );
+            env.storage().persistent().set(
+                &DataKey::PlayersByLevelShard(ProgressLevel::Unverified, shard_idx),
+                &level_ids,
+            );
+        }
+        let meta = ShardedIndexMeta {
+            len: COUNT,
+            shard_count,
+        };
+        env.storage().persistent().set(
+            &DataKey::PlayersByLevelRegionMeta(ProgressLevel::Unverified, region.clone()),
+            &meta,
+        );
+        env.storage().persistent().set(
+            &DataKey::PlayersByLevelMeta(ProgressLevel::Unverified),
+            &meta,
+        );
+        // Position entries for the one player moved by set_player_level below.
+        let target = 4_200u64;
+        let target_index = (target - 1) as u32;
+        let pos = ShardedIndexPos {
+            shard: target_index / SHARD_CAP,
+            slot: target_index % SHARD_CAP,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::PlayersByLevelRegionPos(target), &pos);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PlayersByLevelPos(target), &pos);
+    });
+
+    env.cost_estimate().budget().reset_default();
+    let first = client.filter_players(
+        &region,
+        &String::from_str(&env, ""),
+        &ProgressLevel::Unverified,
+        &0u32,
+        &50u32,
+    );
+    let cpu_first = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: registration::filter_players(5000 bucket, offset 0) = {cpu_first}");
+    assert_eq!(first.profiles.len(), 50);
+    assert!(cpu_first <= FILTER_BUDGET);
+
+    env.cost_estimate().budget().reset_default();
+    let far = client.filter_players(
+        &region,
+        &String::from_str(&env, ""),
+        &ProgressLevel::Unverified,
+        &4_950u32,
+        &50u32,
+    );
+    let cpu_far = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: registration::filter_players(5000 bucket, offset 4950) = {cpu_far}");
+    assert_eq!(far.profiles.len(), 50);
+    assert!(cpu_far <= FILTER_BUDGET);
+    assert!(
+        cpu_far <= cpu_first.saturating_mul(2),
+        "far page cost must not scale with bucket population: first={cpu_first}, far={cpu_far}"
+    );
+
+    let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
+    client.set_progress_contract(&progress_contract);
+    env.cost_estimate().budget().reset_default();
+    client.set_player_level(&4_200u64, &ProgressLevel::VerifiedIdentity);
+    let cpu_level = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: registration::set_player_level(large 5000 bucket) = {cpu_level}");
+    assert!(cpu_level <= LEVEL_BUDGET);
+
+    // The moved id left the old bucket and the tail element filled its slot.
+    let old = client.filter_players(
+        &region,
+        &String::from_str(&env, ""),
+        &ProgressLevel::Unverified,
+        &0u32,
+        &50u32,
+    );
+    assert!(!old.profiles.iter().any(|p| p.player_id == 4_200));
+    let new_bucket = client.get_player(&4_200u64);
+    assert_eq!(new_bucket.level, ProgressLevel::VerifiedIdentity);
 }

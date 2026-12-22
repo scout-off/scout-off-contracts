@@ -37,8 +37,10 @@ measured-cost trends can be tracked across commits.
 | registration   | `register_player`                | 20,000,000                |
 | registration   | `update_profile`                 | 10,000,000                |
 | registration   | `filter_players`                 | 15,000,000                |
-| registration   | `set_player_level` (typical)     |   525,000                 |
-| registration   | `set_player_level` (large bucket)| 1,335,000                 |
+| registration   | `set_player_level` (typical)     |   950,000                 |
+| registration   | `set_player_level` (large bucket)| 3,000,000                 |
+| registration   | `set_player_level` (5,000-entry sharded bucket) | 3,900,000 |
+| registration   | `filter_players` (5,000-entry bucket, page of 50) | 15,000,000 |
 | verification   | `register_validator`             | 15,000,000                |
 | verification   | `approve_milestone`              | 25,000,000                |
 | verification   | `attest_milestone`               | 25,000,000                |
@@ -46,6 +48,7 @@ measured-cost trends can be tracked across commits.
 | verification   | `cast_dispute_vote`              | 20,000,000                |
 | verification   | `tally_dispute`                  | 30,000,000                |
 | verification   | `get_validator_milestones_page`  | 15,000,000                |
+| verification   | `get_validator_milestones_page` (5,000-entry sharded index, page of 50) | 15,000,000 |
 | progress       | `advance_level`                  | 15,000,000                |
 | progress       | `reset_player_level`             | 12,000,000                |
 | progress       | `get_progress_history_page`      | 10,000,000                |
@@ -54,11 +57,20 @@ measured-cost trends can be tracked across commits.
 | progress       | `admin_seed_history` (500th entry) | 15,000,000              |
 | scout_access   | `subscribe`                      | 20,000,000                |
 | scout_access   | `pay_to_contact`                 | 20,000,000                |
+| scout_access   | `pay_to_contact` (after 5,000 prior contacts) | 1,750,000 |
+| scout_access   | `get_scout_contacts_page` (5,000-entry sharded index, page of 50) | 15,000,000 |
 | scout_access   | `batch_contact_players` (5 ids)  | 25,000,000                |
 | scout_access   | `confirm_trial_offer`            | 22,000,000                |
 | scout_access   | `expire_trial_offers` (limit=20) | 25,000,000                |
 | scout_access   | `get_expiring_subscriptions` (20 scouts, buckets ~50k days from epoch, limit 50) | 1,500,000 |
 | scout_access   | `withdraw_fees` (to a funded treasury) |   500,000                 |
+
+**Sharded indexes (#1037):** `PlayersByLevelRegion`, `PlayersByLevel`,
+`ScoutContacts`, `PlayerContacts`, `ScoutTrialOffers` and `ValidatorMilestones`
+use the shared `sharded_index` layout (`SHARD_CAP = 64`). The large-population
+cost tests in each contract's `tests/cost_budget.rs` populate 5,000 entries and
+assert that inserts/removes/position moves and bounded page reads stay within
+the budgets above, with far-page reads roughly equal to first-page reads.
 
 All budgets above were calibrated from real `cargo test --test cost_budget
 -- --nocapture` measurements (see `cpu-cost-budget-report.txt`) with 20%

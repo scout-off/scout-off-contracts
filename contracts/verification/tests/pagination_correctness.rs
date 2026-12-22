@@ -361,3 +361,80 @@ fn test_players_deduplication() {
     assert_eq!(page.entries.get(0).unwrap(), 1u64);
     assert_eq!(page.entries.get(1).unwrap(), 2u64);
 }
+
+/// Property-style regression test (#1037): milestones added in randomized
+/// player order; the legacy full getter and both paginated getters must agree
+/// on every entry and preserve approval order.
+#[test]
+fn property_validator_milestones_randomized_order() {
+    let (env, client) = setup();
+    env.cost_estimate().budget().reset_unlimited();
+    let validator = register_validator(&env, &client);
+    let mut seed = 0x1037_0003u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed
+    };
+    let mut per_player = [0u32; 30];
+    let mut added: std::vec::Vec<MilestoneRef> = std::vec::Vec::new();
+
+    for seed_id in 1u64..=120 {
+        let mut player_idx = (next() as usize) % per_player.len();
+        while per_player[player_idx] >= 4 {
+            player_idx = (player_idx + 1) % per_player.len();
+        }
+        per_player[player_idx] += 1;
+        let player_id = player_idx as u64 + 1;
+        approve(&env, &client, &validator, player_id, seed_id);
+        added.push(MilestoneRef {
+            player_id,
+            milestone_index: per_player[player_idx],
+        });
+    }
+
+    let full = client.get_validator_milestones(&validator);
+    assert_eq!(full.len() as usize, added.len());
+
+    let mut paged_v1: std::vec::Vec<MilestoneRef> = std::vec::Vec::new();
+    let mut paged_v2: std::vec::Vec<MilestoneRef> = std::vec::Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let page_v2 = client.get_validator_milestones_page_v2(&validator, &offset, &11u32);
+        let page_v1 = client.get_validator_milestones_page(&validator, &offset, &11u32);
+        assert_eq!(page_v2.total, added.len() as u32);
+        assert_eq!(page_v2.entries, page_v1);
+        assert!(page_v2.entries.len() <= 11);
+        for i in 0..page_v2.entries.len() {
+            let entry = page_v2.entries.get(i).unwrap();
+            paged_v2.push(MilestoneRef {
+                player_id: entry.player_id,
+                milestone_index: entry.milestone_index,
+            });
+        }
+        if page_v2.entries.is_empty() {
+            break;
+        }
+        offset += page_v2.entries.len();
+        if offset >= page_v2.total {
+            break;
+        }
+    }
+    paged_v1.extend(paged_v2.iter().map(|r| MilestoneRef {
+        player_id: r.player_id,
+        milestone_index: r.milestone_index,
+    }));
+
+    let full_vec: std::vec::Vec<MilestoneRef> = (0..full.len())
+        .map(|i| {
+            let r = full.get(i).unwrap();
+            MilestoneRef {
+                player_id: r.player_id,
+                milestone_index: r.milestone_index,
+            }
+        })
+        .collect();
+    assert_eq!(full_vec, added);
+    assert_eq!(paged_v1, added);
+}

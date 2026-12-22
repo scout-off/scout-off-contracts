@@ -70,8 +70,8 @@ This document defines the persistent storage TTL policy for the scout-off-contra
 |---------|-----|---|
 | `Player(player_id)` | 518,400 | Core identity: player profile. Extended on `register_player`, `update_profile`, and `get_player` (via `load_stored_player`). |
 | `Scout(scout_id)` | 518,400 | Core identity: scout profile. Extended on `register_scout` and `get_scout` reads. |
-| `PlayersByLevelRegion(level, region)` | 518,400 | Composite index. Must live as long as the profiles it indexes. Extended on add/remove operations and implicitly refreshed when profiles are read. |
-| `PlayersByLevel(level)` | 518,400 | Level-based index; same lifetime as level data. |
+| `PlayersByLevelRegionMeta(level, region)` / `PlayersByLevelRegionShard(level, region, shard)` / `PlayersByLevelRegionPos(player)` | 518,400 | Sharded composite index (64-entry shards). Extended on insert/remove and page reads. |
+| `PlayersByLevelMeta(level)` / `PlayersByLevelShard(level, shard)` / `PlayersByLevelPos(player)` | 518,400 | Sharded per-level index; same lifetime as level data, extended on insert/remove and reads. |
 | `MigrationNonce(wallet, nonce)` | 518,400 | Replay-protection marker for migration authorizations. Extended when either a player or scout migration ticket is redeemed so a used nonce cannot silently become reusable after the default persistent TTL. |
 | `Admin` | 518,400 | Cross-contract consistency. |
 
@@ -89,7 +89,7 @@ This document defines the persistent storage TTL policy for the scout-off-contra
 | `Validator(wallet)` | 518,400 | Core identity: validator registration and active/revoked status. Extended on `register_validator` write and `get_validator` read. |
 | `ValidatorVector` | 518,400 | Registry index. Extended on registration and implicitly refreshed on `get_validators`. |
 | `ValidatorMilestoneCount(wallet)` | 518,400 | Validator's milestone tally. Extended on `approve_milestone` write. |
-| `ValidatorMilestones(wallet)` | 518,400 | Validator's milestone history index. Extended on `approve_milestone` write and `get_validator_milestones` read. |
+| `ValidatorMilestonesMeta(wallet)` / `ValidatorMilestonesShard(wallet, shard)` / `ValidatorMilestonesPos(wallet, player, idx)` | 518,400 | Sharded validator milestone history index (64-entry shards). Extended on write, page/cascade reads. |
 | `ValidatorPlayerMilestoneCount(wallet, player_id)` | 518,400 | Per-pair milestone cap enforcement. Extended on `approve_milestone` write. |
 | `ValidatorPlayers(wallet)` | 518,400 | Distinct-player index for each validator. Extended on `approve_milestone` write and `get_validator_players` / `get_validator_players_page` read. |
 | `PlayerAffiliations(player_id)` | 518,400 | Diversity gating: distinct validator affiliations a player has. Extended on `approve_milestone` write when a new affiliation is added. |
@@ -116,7 +116,7 @@ This document defines the persistent storage TTL policy for the scout-off-contra
 | `XlmToken` | 500 (Instance) | Native XLM token contract address. Stored in instance storage; extended via `bump_instance_ttl` (500 ledgers max). |
 | `Subscription(scout)` | 518,400 | Scout's subscription tier and expiry. Extended on `subscribe`, `renew`, `upgrade` writes and `get_subscription` reads. |
 | `ContactRecord(player_id, scout)` | 518,400 | Contact history: immutable record of scout outreach. Extended on `pay_to_contact` write and `get_contact_record` read. |
-| `ScoutContacts(scout)` | 518,400 | Index of all player IDs contacted by a scout. Extended on `pay_to_contact`/`log_trial_offer` write and `get_scout_contacts` read. |
+| `ScoutContactsMeta(scout)` / `ScoutContactsShard(scout, shard)` / `ScoutContactsPos(scout, player)` | 518,400 | Sharded outbound contact index (64-entry shards). Extended on write and read/page. |
 | `ContactCount(scout, month_bucket)` | Default (~4,096) | Legacy monthly contact tracking bucket. Written in `increment_contact_count_by` without `extend_ttl` (no TTL bump in code; flagged for separate fix). |
 | `TrialCounter(player_id)` | 518,400 | Per-player trial offer index counter. Extended on `log_trial_offer` write and `get_trial_offer_count` read. |
 | `TrialOffer(player_id, index)` | 518,400 | Trial offer record. Extended on `log_trial_offer` write and `get_trial_offer` read. |
@@ -125,8 +125,8 @@ This document defines the persistent storage TTL policy for the scout-off-contra
 | `TrialOfferLastSent(scout, player_id)` | 518,400 | Rate-limit cooldown timestamp. Extended on `log_trial_offer` write. |
 | `TierSubscribers(tier)` | 518,400 | Subscriber list index per tier. Extended in `add_to_tier_index` and `remove_from_tier_index` write operations, and on every `get_subscribers_by_tier` read when the list is non-empty (read-side keep-alive, matching the other scout_access getters). |
 | `ProContactCount(scout)` | 518,400 | Pro-tier contact quota tracking. Extended on contact operations (`pay_to_contact`/`log_trial_offer`) and `get_pro_contact_count` read. |
-| `PlayerContacts(player_id)` | 518,400 | Inbound scout contact index for a player. Extended on `pay_to_contact`/`log_trial_offer` writes and `get_player_contacts` read. |
-| `ScoutTrialOffers(scout)` | 518,400 | Index of trial offers logged by a scout. Extended on `log_trial_offer` write and `get_scout_trial_offers` read. |
+| `PlayerContactsMeta(player_id)` / `PlayerContactsShard(player_id, shard)` / `PlayerContactsPos(player_id, scout)` | 518,400 | Sharded inbound contact index (64-entry shards). Extended on write and read. |
+| `ScoutTrialOffersMeta(scout)` / `ScoutTrialOffersShard(scout, shard)` / `ScoutTrialOffersPos(scout, player, idx)` | 518,400 | Sharded trial offer index (64-entry shards). Extended on write and read. |
 | `TrialEscrow(player_id, index)` | 518,400 | Escrow hold record. Extended on `log_trial_offer` write (write-side fix) and on `expire_trial_offers` read for entries not yet past `expires_at` (read-side keep-alive). Must remain readable for at least as long as `trial_offer_expiry_secs` so that `confirm_trial_offer` and `expire_trial_offers` can resolve the escrowed XLM. |
 | `OutstandingTrialEscrows` | 518,400 | Sweep index of unconfirmed trial escrows. Extended on `log_trial_offer`, `expire_trial_offers`, and `get_outstanding_trial_escrows` read. |
 | `FeeConfigHistory` | 500 (Instance) | Bounded history of active fee configurations. Stored in instance storage; extended via `bump_instance_ttl` (500 ledgers max). |
@@ -159,8 +159,8 @@ Soroban's archival model allows a grace period where a key is archived (not avai
   index keys so the player reappears in `filter_players` after restoration:
   - `PlayerLevel(player_id)` TTL is re-extended.
   - `PlayerIndex` — player is re-inserted if absent, and TTL re-extended.
-  - `PlayersByLevelRegion(level, region)` — player is re-inserted (duplicate-guarded), TTL re-extended.
-  - `PlayersByLevel(level)` — player is re-inserted (duplicate-guarded), TTL re-extended.
+  - `PlayersByLevelRegion*` sharded index — player is re-inserted (duplicate-guarded), TTL re-extended.
+  - `PlayersByLevel*` sharded index — player is re-inserted (duplicate-guarded), TTL re-extended.
 - `verification::restore_validator_record` also re-extends the `ValidatorVector` TTL.  If the
   validator is active (not revoked), the wallet is re-inserted into `ValidatorVector` so
   `get_validators()` returns it correctly after restoration.

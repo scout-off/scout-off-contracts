@@ -3,7 +3,10 @@ mod errors;
 pub mod events;
 mod types;
 
-use types::{FeeConfigProposal, ProContactPeriod, ScoutAccessWiringState};
+use types::{
+    FeeConfigProposal, PlayerContactsIndex, ProContactPeriod, ScoutAccessWiringState,
+    ScoutContactsIndex, ScoutTrialOffersIndex,
+};
 
 pub use errors::ScoutAccessError;
 pub use types::{
@@ -17,7 +20,7 @@ use soroban_sdk::{contract, contractimpl, token, Address, Env, String, Vec};
 use scoutchain_shared_types::{
     read_wiring_link, require_admin,
     safe_math::{safe_add_i128, safe_add_u32, safe_add_u64, safe_mul_i128},
-    validate_cid, write_wiring_link, ContractHealth,
+    sharded_index, validate_cid, write_wiring_link, ContractHealth,
 };
 
 // Generated client for cross-contract calls to the progress contract.
@@ -1113,6 +1116,7 @@ impl ScoutAccessContract {
         player_id: u64,
         sub: &Subscription,
         fee: i128,
+        record_scout_index: bool,
     ) -> Result<(), ScoutAccessError> {
         let contacted_at = env.ledger().timestamp();
         let contact_key = DataKey::ContactRecord(player_id, scout.clone());
@@ -1126,37 +1130,25 @@ impl ScoutAccessContract {
             .persistent()
             .extend_ttl(&contact_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
-        // Scout-centric outbound index.
-        let scout_index_key = DataKey::ScoutContacts(scout.clone());
-        let mut contacted: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&scout_index_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
-        if !contacted.contains(player_id) {
-            contacted.push_back(player_id);
+        // Scout-centric outbound sharded index. Batch contacts defer this to a
+        // single coalesced insert_many so the transaction stays within
+        // Soroban's per-invocation ledger-write footprint.
+        if record_scout_index {
+            sharded_index::insert::<ScoutContactsIndex>(
+                env,
+                scout,
+                &player_id,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
         }
-        env.storage().persistent().set(&scout_index_key, &contacted);
-        env.storage().persistent().extend_ttl(
-            &scout_index_key,
-            PERSISTENT_TTL_MIN,
-            PERSISTENT_TTL_MAX,
-        );
 
-        // Player-centric inbound index, so a player can list the scouts who
-        // contacted them from on-chain state without replaying events.
-        let player_index_key = DataKey::PlayerContacts(player_id);
-        let mut inbound: soroban_sdk::Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&player_index_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
-        if !inbound.contains(scout) {
-            inbound.push_back(scout.clone());
-        }
-        env.storage().persistent().set(&player_index_key, &inbound);
-        env.storage().persistent().extend_ttl(
-            &player_index_key,
+        // Player-centric inbound sharded index, so a player can list the scouts
+        // who contacted them from on-chain state without replaying events.
+        sharded_index::insert::<PlayerContactsIndex>(
+            env,
+            &player_id,
+            scout,
             PERSISTENT_TTL_MIN,
             PERSISTENT_TTL_MAX,
         );
@@ -1293,6 +1285,7 @@ impl ScoutAccessContract {
             player_id,
             &subscription,
             config.contact_fee_stroops,
+            true,
         )?;
         Self::bump_pro_quota(&env, &scout, &subscription, 1)?;
         Self::increment_contact_count_by(&env, &scout, 1);
@@ -1390,6 +1383,7 @@ impl ScoutAccessContract {
         Self::collect_fee(&env, &scout, total_fee)?;
 
         // Second pass: write contact records and emit events.
+        let mut new_player_ids: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
         for i in 0..player_ids.len() {
             let player_id = player_ids.get(i).unwrap();
             // #1357: skip ineligible players (already filtered in first pass; keep skip
@@ -1401,8 +1395,23 @@ impl ScoutAccessContract {
             if env.storage().persistent().has(&contact_key) {
                 continue;
             }
-            Self::record_contact(&env, &scout, player_id, &sub, config.contact_fee_stroops)?;
+            Self::record_contact(
+                &env,
+                &scout,
+                player_id,
+                &sub,
+                config.contact_fee_stroops,
+                false,
+            )?;
+            new_player_ids.push_back(player_id);
         }
+        sharded_index::insert_many::<ScoutContactsIndex>(
+            &env,
+            &scout,
+            &new_player_ids,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         Self::increment_contact_count_by(&env, &scout, new_contacts);
 
@@ -1528,20 +1537,12 @@ impl ScoutAccessContract {
             .persistent()
             .extend_ttl(&rate_key, TRIAL_TTL_THRESHOLD, TRIAL_TTL_EXTEND_TO);
 
-        // #468: Update per-scout trial offer index so scouts can enumerate all
-        // trial offers they have logged without an off-chain event index.
-        let scout_index_key = DataKey::ScoutTrialOffers(scout.clone());
-        let mut scout_offers: soroban_sdk::Vec<(u64, u32)> = env
-            .storage()
-            .persistent()
-            .get(&scout_index_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        scout_offers.push_back((player_id, next_index));
-        env.storage()
-            .persistent()
-            .set(&scout_index_key, &scout_offers);
-        env.storage().persistent().extend_ttl(
-            &scout_index_key,
+        // #468: Update sharded per-scout trial offer index so scouts can
+        // enumerate all offers they logged without an off-chain event index.
+        sharded_index::insert::<ScoutTrialOffersIndex>(
+            &env,
+            &scout,
+            &(player_id, next_index),
             TRIAL_TTL_THRESHOLD,
             TRIAL_TTL_EXTEND_TO,
         );
@@ -2288,18 +2289,12 @@ impl ScoutAccessContract {
     /// should use [`get_scout_contacts_page`] to keep response sizes bounded.
     pub fn get_scout_contacts(env: Env, scout: Address) -> soroban_sdk::Vec<u64> {
         Self::bump_instance_ttl(&env);
-        let key = DataKey::ScoutContacts(scout.clone());
-        let list = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
-        list
+        sharded_index::all::<ScoutContactsIndex>(
+            &env,
+            &scout,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        )
     }
 
     /// Return a bounded, paginated page of player IDs contacted by `scout`,
@@ -2323,26 +2318,21 @@ impl ScoutAccessContract {
         limit: u32,
     ) -> ScoutContactsPage {
         Self::bump_instance_ttl(&env);
-        let key = DataKey::ScoutContacts(scout.clone());
-        let list: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
-
-        let total = list.len();
+        let total = sharded_index::len::<ScoutContactsIndex>(
+            &env,
+            &scout,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         let cap = if limit == 0 { 1 } else { limit.min(50) };
-        let mut entries: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
-        let mut i = offset;
-        while i < total && entries.len() < cap {
-            entries.push_back(list.get(i).unwrap());
-            i += 1;
-        }
+        let entries = sharded_index::page::<ScoutContactsIndex>(
+            &env,
+            &scout,
+            offset,
+            cap,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         ScoutContactsPage { entries, total }
     }
 
@@ -2351,18 +2341,12 @@ impl ScoutAccessContract {
     /// from on-chain state without replaying off-chain events.
     pub fn get_player_contacts(env: Env, player_id: u64) -> soroban_sdk::Vec<Address> {
         Self::bump_instance_ttl(&env);
-        let key = DataKey::PlayerContacts(player_id);
-        let list = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
-        list
+        sharded_index::all::<PlayerContactsIndex>(
+            &env,
+            &player_id,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -3027,34 +3011,22 @@ impl ScoutAccessContract {
             .extend_ttl(&cr_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
         // ── Update ScoutContacts ──────────────────────────────────────────────
-        let sc_key = DataKey::ScoutContacts(contact.scout.clone());
-        let mut sc: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&sc_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !sc.iter().any(|id| id == contact.player_id) {
-            sc.push_back(contact.player_id);
-            env.storage().persistent().set(&sc_key, &sc);
-            env.storage()
-                .persistent()
-                .extend_ttl(&sc_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
+        sharded_index::insert::<ScoutContactsIndex>(
+            &env,
+            &contact.scout,
+            &contact.player_id,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         // ── Update PlayerContacts ─────────────────────────────────────────────
-        let pc_key = DataKey::PlayerContacts(contact.player_id);
-        let mut pc: Vec<Address> = env
-            .storage()
-            .persistent()
-            .get(&pc_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !pc.iter().any(|a| a == contact.scout) {
-            pc.push_back(contact.scout.clone());
-            env.storage().persistent().set(&pc_key, &pc);
-            env.storage()
-                .persistent()
-                .extend_ttl(&pc_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
+        sharded_index::insert::<PlayerContactsIndex>(
+            &env,
+            &contact.player_id,
+            &contact.scout,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         Ok(())
     }
@@ -3138,22 +3110,13 @@ impl ScoutAccessContract {
             .extend_ttl(&tc_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
 
         // ── Update ScoutTrialOffers ───────────────────────────────────────────
-        let sto_key = DataKey::ScoutTrialOffers(offer.scout.clone());
-        let mut sto: Vec<(u64, u32)> = env
-            .storage()
-            .persistent()
-            .get(&sto_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !sto
-            .iter()
-            .any(|(pid, tidx)| pid == player_id && tidx == trial_index)
-        {
-            sto.push_back((player_id, trial_index));
-            env.storage().persistent().set(&sto_key, &sto);
-            env.storage()
-                .persistent()
-                .extend_ttl(&sto_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
+        sharded_index::insert::<ScoutTrialOffersIndex>(
+            &env,
+            &offer.scout,
+            &(player_id, trial_index),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         Ok(())
     }
@@ -3366,24 +3329,13 @@ impl ScoutAccessContract {
                 if let Some(offer) = env.storage().persistent().get::<DataKey, TrialOffer>(&tok) {
                     // Strip this (player_id, idx) pair from the scout's index
                     // so no dangling back-reference survives (#1785).
-                    let sto_key = DataKey::ScoutTrialOffers(offer.scout.clone());
-                    if let Some(sto) = env
-                        .storage()
-                        .persistent()
-                        .get::<DataKey, soroban_sdk::Vec<(u64, u32)>>(&sto_key)
-                    {
-                        let mut kept: soroban_sdk::Vec<(u64, u32)> = soroban_sdk::Vec::new(&env);
-                        for entry in sto.iter() {
-                            if entry != (player_id, idx) {
-                                kept.push_back(entry);
-                            }
-                        }
-                        if kept.is_empty() {
-                            env.storage().persistent().remove(&sto_key);
-                        } else {
-                            env.storage().persistent().set(&sto_key, &kept);
-                        }
-                    }
+                    sharded_index::remove::<ScoutTrialOffersIndex>(
+                        &env,
+                        &offer.scout,
+                        &(player_id, idx),
+                        TRIAL_TTL_THRESHOLD,
+                        TRIAL_TTL_EXTEND_TO,
+                    );
                     env.storage().persistent().remove(&tok);
                     removed += 1;
                 }
@@ -3428,8 +3380,8 @@ impl ScoutAccessContract {
                 .persistent()
                 .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
         } else {
+            removed += sharded_index::clear::<PlayerContactsIndex>(&env, &player_id);
             for key in [
-                DataKey::PlayerContacts(player_id),
                 DataKey::EvidenceAccessGrantCount(player_id),
                 DataKey::TrialCounter(player_id),
             ] {
@@ -3455,18 +3407,12 @@ impl ScoutAccessContract {
     /// the full offer record (closes #468).
     pub fn get_scout_trial_offers(env: Env, scout: Address) -> soroban_sdk::Vec<(u64, u32)> {
         Self::bump_instance_ttl(&env);
-        let key = DataKey::ScoutTrialOffers(scout.clone());
-        let list = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, TRIAL_TTL_THRESHOLD, TRIAL_TTL_EXTEND_TO);
-        }
-        list
+        sharded_index::all::<ScoutTrialOffersIndex>(
+            &env,
+            &scout,
+            TRIAL_TTL_THRESHOLD,
+            TRIAL_TTL_EXTEND_TO,
+        )
     }
 
     /// Returns the deployed crate version (from Cargo.toml at build time).
@@ -4003,7 +3949,7 @@ mod tests {
         }
 
         pub fn version(env: Env) -> soroban_sdk::String {
-            soroban_sdk::String::from_str(&env, "2.0.0")
+            soroban_sdk::String::from_str(&env, "3.0.0")
         }
 
         pub fn get_scout_by_wallet(
@@ -4047,7 +3993,7 @@ mod tests {
         }
 
         pub fn version(env: Env) -> soroban_sdk::String {
-            soroban_sdk::String::from_str(&env, "2.0.0")
+            soroban_sdk::String::from_str(&env, "3.0.0")
         }
 
         pub fn get_level(_env: Env, _player_id: u64) -> scoutchain_shared_types::ProgressLevel {
@@ -4068,7 +4014,7 @@ mod tests {
         }
 
         pub fn version(env: Env) -> soroban_sdk::String {
-            soroban_sdk::String::from_str(&env, "2.0.0")
+            soroban_sdk::String::from_str(&env, "3.0.0")
         }
 
         pub fn set_player_level(
@@ -8119,21 +8065,21 @@ mod tests {
 
         // ScoutTrialOffers back-reference for both scouts must be gone.
         env.as_contract(&client.address, || {
-            let sto_a: Option<soroban_sdk::Vec<(u64, u32)>> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::ScoutTrialOffers(scout_a.clone()));
-            let sto_b: Option<soroban_sdk::Vec<(u64, u32)>> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::ScoutTrialOffers(scout_b.clone()));
+            let sto_a = sharded_index::all::<ScoutTrialOffersIndex>(
+                &env,
+                &scout_a,
+                TRIAL_TTL_THRESHOLD,
+                TRIAL_TTL_EXTEND_TO,
+            );
+            let sto_b = sharded_index::all::<ScoutTrialOffersIndex>(
+                &env,
+                &scout_b,
+                TRIAL_TTL_THRESHOLD,
+                TRIAL_TTL_EXTEND_TO,
+            );
 
-            let a_has_ref = sto_a
-                .map(|v| v.iter().any(|(pid, _)| pid == player_id))
-                .unwrap_or(false);
-            let b_has_ref = sto_b
-                .map(|v| v.iter().any(|(pid, _)| pid == player_id))
-                .unwrap_or(false);
+            let a_has_ref = sto_a.iter().any(|(pid, _)| pid == player_id);
+            let b_has_ref = sto_b.iter().any(|(pid, _)| pid == player_id);
 
             assert!(
                 !a_has_ref,

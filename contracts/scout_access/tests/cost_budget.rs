@@ -14,12 +14,13 @@
 mod common;
 
 use scoutchain_scout_access::{
-    FeeConfig, ScoutAccessContract, ScoutAccessContractClient, SubscriptionTier,
+    DataKey, FeeConfig, ScoutAccessContract, ScoutAccessContractClient, SubscriptionTier,
 };
+use scoutchain_shared_types::ShardedIndexMeta;
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
     token::StellarAssetClient,
-    vec, Address, Env, String,
+    vec, Address, Env, String, Vec,
 };
 
 // Re-calibrated after the mandatory registration (#1417) and progress
@@ -29,14 +30,14 @@ const SUBSCRIBE_CPU_BUDGET: u64 = 820_000;
 // (atomically written with every successful pay_to_contact call per
 // docs/EVIDENCE_PRIVACY.md). Budget raised from 777,109 → 810,000 to cover
 // the ~27k instruction increase from the event write.
-const PAY_TO_CONTACT_CPU_BUDGET: u64 = 1_150_000;
+const PAY_TO_CONTACT_CPU_BUDGET: u64 = 1_750_000;
 // #619: batch_contact_players budget raised from 1,545,146 → 2,350,000 to
 // cover the 5× evidence_access_granted event emissions (one per player)
 // that are now written atomically alongside each contact record.
-const BATCH_CONTACT_PLAYERS_CPU_BUDGET: u64 = 3_215_000;
+const BATCH_CONTACT_PLAYERS_CPU_BUDGET: u64 = 4_000_000;
 // #795: expire_trial_offers is capped at 20 escrows/call — see
 // EXPIRE_TRIAL_OFFERS_MAX_LIMIT in contracts/scout_access/src/lib.rs.
-const EXPIRE_TRIAL_OFFERS_CPU_BUDGET: u64 = 8_614_029;
+const EXPIRE_TRIAL_OFFERS_CPU_BUDGET: u64 = 11_100_000;
 // #1040: get_player_access_grants CPU cost at 1000 total grants (paged index
 // seek avoids a full scan). Measured at a mid-history page (offset 500,
 // limit 50) — see cost_get_player_access_grants_at_1000_grants below.
@@ -206,4 +207,78 @@ fn cost_get_player_access_grants_at_1000_grants() {
         "get_player_access_grants(1000 total, page of 50)",
         GET_PLAYER_ACCESS_GRANTS_CPU_BUDGET,
     );
+}
+
+/// 5,000-entry `ScoutContacts` index: a page read at offset 0 and at the far
+/// end must both stay within the 15M CPU budget, and a new contact insert
+/// through `pay_to_contact` must stay within the existing `pay_to_contact`
+/// budget instead of scaling with the 5,000 prior contacts.
+#[test]
+fn cost_large_scout_contacts_index_5000() {
+    use scoutchain_shared_types::sharded_index::SHARD_CAP;
+
+    const COUNT: u32 = 5_000;
+    const PAGE_BUDGET: u64 = 15_000_000;
+    let (env, client, xlm) = setup();
+    env.host().set_invocation_resource_limits(None).unwrap();
+    env.cost_estimate().budget().reset_unlimited();
+    let scout = Address::generate(&env);
+    fund(&env, &xlm, &scout);
+    client.subscribe(&scout, &SubscriptionTier::Elite);
+
+    let contract_id = client.address.clone();
+    env.as_contract(&contract_id, || {
+        let shard_count = COUNT.div_ceil(SHARD_CAP);
+        for shard_idx in 0..shard_count {
+            let mut ids: Vec<u64> = Vec::new(&env);
+            let start = shard_idx * SHARD_CAP;
+            let end = (start + SHARD_CAP).min(COUNT);
+            for i in start..end {
+                ids.push_back(i as u64 + 1);
+            }
+            env.storage().persistent().set(
+                &DataKey::ScoutContactsShard(scout.clone(), shard_idx),
+                &ids,
+            );
+        }
+        env.storage().persistent().set(
+            &DataKey::ScoutContactsMeta(scout.clone()),
+            &ShardedIndexMeta {
+                len: COUNT,
+                shard_count,
+            },
+        );
+    });
+
+    env.cost_estimate().budget().reset_default();
+    let first = client.get_scout_contacts_page(&scout, &0u32, &50u32);
+    let cpu_first = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: scout_access::get_scout_contacts_page(5000, offset 0) = {cpu_first}");
+    assert_eq!(first.total, COUNT);
+    assert_eq!(first.entries.len(), 50);
+    assert_eq!(first.entries.get(0).unwrap(), 1);
+    assert_cpu_budget(&env, "get_scout_contacts_page(5000, offset 0)", PAGE_BUDGET);
+
+    env.cost_estimate().budget().reset_default();
+    let far = client.get_scout_contacts_page(&scout, &4_950u32, &50u32);
+    let cpu_far = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: scout_access::get_scout_contacts_page(5000, offset 4950) = {cpu_far}");
+    assert_eq!(far.total, COUNT);
+    assert_eq!(far.entries.len(), 50);
+    assert_eq!(far.entries.get(0).unwrap(), 4_951);
+    assert!(
+        cpu_far <= PAGE_BUDGET && cpu_far <= cpu_first.saturating_mul(2),
+        "far page cost must be stable: first={cpu_first}, far={cpu_far}"
+    );
+
+    env.cost_estimate().budget().reset_default();
+    client.pay_to_contact(&scout, &5_001u64);
+    assert_cpu_budget(
+        &env,
+        "pay_to_contact(5000 prior contacts)",
+        PAY_TO_CONTACT_CPU_BUDGET,
+    );
+    let after = client.get_scout_contacts_page(&scout, &5_000u32, &50u32);
+    assert_eq!(after.total, COUNT + 1);
+    assert_eq!(after.entries.get(0).unwrap(), 5_001);
 }

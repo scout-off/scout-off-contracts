@@ -10,7 +10,7 @@ ScoutChain contracts follow [Semantic Versioning 2.0.0](https://semver.org/) —
 | **MINOR** | Backward-compatible addition — new function, new event, new error code appended at end of enum |
 | **PATCH** | Backward-compatible fix — bug fix, gas optimisation, documentation update in source |
 
-The current workspace version of all four contracts is **v2.0.0**. Contract-specific
+The current workspace version of all four contracts is **v3.0.0**. Contract-specific
 releases in the Version History table may describe changes that were deployed to
 only one contract, but the shared workspace version remains the build-time value
 reported by every contract's `version()` function.
@@ -70,7 +70,7 @@ The upgrade procedure is implemented in `scripts/upgrade.sh` (see [DEPLOYMENT.md
 
 - [ ] Read all BREAKING CHANGES listed in the release notes for the target version
 - [ ] Snapshot current on-chain state that lives in **instance** storage (fee config, initialized flag, contract links) — these survive the WASM swap but must be re-verified
-- [ ] Check `version()` on all four contracts to confirm the baseline version before upgrade. Each contract should return the expected deployed workspace version (currently `2.0.0`, from `CARGO_PKG_VERSION`, with no `v` prefix).
+- [ ] Check `version()` on all four contracts to confirm the baseline version before upgrade. Each contract should return the expected deployed workspace version (currently `3.0.0`, from `CARGO_PKG_VERSION`, with no `v` prefix).
 - [ ] Run `cargo test --workspace` against the new code locally
 - [ ] Rehearse the upgrade locally with the storage-survival harness — **no testnet fees required.** For each contract it deploys v1, seeds representative state, calls `upgrade()`, and asserts every row of the "What survives an upgrade" table in `docs/DEPLOYMENT.md` (persistent state unchanged; instance `Initialized`/`Paused` flags intact; cross-contract links re-wirable), including the `verification` `AlreadyConfigured` re-wire quirk. Run:
   - `cargo test -p scoutchain-registration  --test upgrade_rehearsal`
@@ -150,6 +150,7 @@ When adding new entries to the Version History table:
 | v0.4.0 (verification) | 2026-08-19 | MAJOR | BREAKING: Added dispute-jury escalation for high-impact milestone disputes. `MilestoneDispute` grows with `impact_score`, `jury_required`, `quorum`, `votes_for`, `votes_against`, and `voting_deadline`; `set_jury_config`, `cast_dispute_vote`, and `tally_dispute` add the full jury flow, while low-impact disputes remain admin-resolved. Requires migration for existing stored disputes. |
 | v1.0.0 (verification) | 2026-08-19 | MAJOR | BREAKING: `revoke_validator` and `batch_revoke_validators` parameter lists changed — explicit `RevocationSeverity` enum replaces magic-string severity inference. Added for-cause cascade sweep (`run_cascade_sweep`, `continue_revocation_cascade`), `is_milestone_flagged`, `rereview_milestone`, `get_revocation_record`. New error codes 32 (`NotEligibleToReReview`) and 33 (`MilestoneNotFlagged`). New events: `milestone_flagged`, `milestone_flag_cleared`, `revocation_cascade_complete`, `revocation_cascade_continued`. See CHANGELOG.md and docs/VALIDATOR_REVOCATION_REREVIEW.md for full details. |
 | v1.1.0 (all) | 2026-08-20 | MINOR | Added unauthenticated scalar peer-address getters (issue #1116) for six of the platform's eight cross-contract wiring links (see `docs/WIRING_REGISTRY_DESIGN.md` for the full list); each returns `None` until configured and leaves the aggregate wiring-state APIs unchanged. |
+| v3.0.0 (registration, scout_access, verification, shared-types) | 2026-12-22 | MAJOR | BREAKING storage-layout change implementing issue #1037: replaced unbounded per-key Vec indexes (PlayersByLevelRegion, PlayersByLevel, ScoutContacts, PlayerContacts, ScoutTrialOffers, ValidatorMilestones) with the shared bounded, paginated sharded index (ShardedIndexMeta / ShardedIndexPos in shared-types). Existing exported state is rechunked by replaying through admin_seed_* / normal entrypoints; scripts/replay-state.sh, scripts/migrate-contract.sh and docs/MIGRATION_GAPS.md row 15 document the migration path. Acknowledge with docs/breaking-change-ack-1037.md. |
 <!-- Template / Example for future entries: -->
 <!-- | v0.2.0 (verification) | YYYY-MM-DD | MINOR | Added batch verification helper functions | -->
 <!-- | v1.0.0 (all) | YYYY-MM-DD | MAJOR | BREAKING: Updated storage key layout across all contracts | -->

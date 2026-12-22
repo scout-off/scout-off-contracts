@@ -419,11 +419,11 @@ _Not intended for direct invocation. Called atomically by `progress.advance_leve
 > deriving a next value. Replaying it with the same arguments converges on the
 > same state.
 >
-> The index maintenance is idempotent by construction: before adding the player
-> to the target bucket it removes them from **all four** level buckets, so a
-> replay cannot produce duplicate entries in `PlayersByLevel` or
-> `PlayersByLevelRegion` even though the underlying `level_index_add` /
-> `composite_index_add` helpers are unguarded `push_back`s.
+> The index maintenance is idempotent by construction: the sharded
+> `PlayersByLevel` / `PlayersByLevelRegion` indexes reject duplicates via a
+> per-member position entry, and `set_player_level` removes the player from
+> their previous bucket before inserting into the target bucket. A replay
+> therefore cannot produce duplicate index entries.
 >
 > The only field that differs across replays is `updated_at` on the stored
 > profile, plus a repeated `player_level_synced` event and an extended
@@ -606,10 +606,10 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID -- get_scout_count
 Scout discovery query. Returns up to 50 player profiles matching the given
 region, position, and minimum progress level.
 
-Uses the composite `PlayersByLevelRegion(level, region)` index as the entry
-point so only players that already satisfy the level+region criteria are loaded.
-Gas cost is proportional to the number of matching players, not the total player
-count. The index is maintained automatically on `register_player`,
+Uses the sharded composite `PlayersByLevelRegion` index as the entry point so
+only shards overlapping the requested page are read. Each shard holds at most
+64 player IDs, so per-call CPU cost is bounded by `limit` (≤ 50), not by bucket
+population. The index is maintained automatically on `register_player`,
 `set_player_level`, and `deregister_player`.
 
 Pagination:
@@ -617,10 +617,11 @@ Pagination:
 - Pass the previously returned `FilterResult.next_cursor` value as `offset` to
   fetch the next page.
 - `next_cursor` = 0 in the response means no further results.
-- Both `offset` and `next_cursor` are *counts* of eligible (non-deactivated,
-  filter-matching) entries, not player IDs.
-- `limit` is clamped to 1..=50 internally. A `limit` of 0 returns
-  `InvalidInput`.
+- Both `offset` and `next_cursor` are raw index offsets into the matching
+  level/region shards (not player IDs). Each call seeks directly to the shard
+  containing `offset` and examines at most `4 × limit` raw entries, so cost does
+  not grow with bucket population or with how far pagination has advanced.
+- `limit` is clamped to 1..=50 internally. A `limit` of 0 is clamped to 1.
 - `FilterResult.has_more` is `true` when additional pages exist after the
   current one. Use `has_more` (not `next_cursor != 0`) to decide whether to
   continue paging, because `next_cursor` is a raw offset value that could
@@ -4949,7 +4950,7 @@ stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
 
 #### `get_scout_contacts(scout: Address) -> Vec<u64>`
 
-Return all player IDs contacted by a scout as an O(1) index lookup (backed by `ScoutContacts` persistent storage key).
+Return all player IDs contacted by a scout (sharded `ScoutContacts` index; prefer `get_scout_contacts_page` for bounded reads).
 
 | | |
 |---|---|

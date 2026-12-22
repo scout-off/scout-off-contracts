@@ -11,8 +11,9 @@
 //! matching row in `ci/cpu-cost-budget.md` with a one-line justification in
 //! the PR description explaining why the growth is expected and acceptable.
 
+use scoutchain_shared_types::ShardedIndexMeta;
 use scoutchain_verification::{
-    RevocationSeverity, VerificationContract, VerificationContractClient,
+    DataKey, MilestoneRef, RevocationSeverity, VerificationContract, VerificationContractClient,
 };
 use soroban_sdk::{testutils::Address as _, Address, Env, String, Vec};
 
@@ -229,5 +230,81 @@ fn cost_validator_activity_report_with_100_players() {
         &env,
         "get_validator_activity_report(100 players)",
         ACTIVITY_REPORT_CPU_BUDGET,
+    );
+}
+
+/// 5,000-entry `ValidatorMilestones` index: page reads at the start and far
+/// end stay within the 15M CPU budget and return identical entries from the
+/// legacy and v2 paginated getters.
+#[test]
+fn cost_validator_milestones_page_5000_entries() {
+    use scoutchain_shared_types::sharded_index::SHARD_CAP;
+
+    const COUNT: u32 = 5_000;
+    let (env, client) = setup();
+    env.host().set_invocation_resource_limits(None).unwrap();
+    env.cost_estimate().budget().reset_unlimited();
+    let validator = Address::generate(&env);
+    client.register_validator(
+        &validator,
+        &String::from_str(&env, "UEFA-A-License-2026"),
+        &String::from_str(&env, ""),
+        &Vec::new(&env),
+    );
+
+    let contract_id = client.address.clone();
+    env.as_contract(&contract_id, || {
+        let shard_count = COUNT.div_ceil(SHARD_CAP);
+        for shard_idx in 0..shard_count {
+            let mut refs: Vec<MilestoneRef> = Vec::new(&env);
+            let start = shard_idx * SHARD_CAP;
+            let end = (start + SHARD_CAP).min(COUNT);
+            for i in start..end {
+                refs.push_back(MilestoneRef {
+                    player_id: (i as u64 / 5) + 1,
+                    milestone_index: (i % 5) + 1,
+                });
+            }
+            env.storage().persistent().set(
+                &DataKey::ValidatorMilestonesShard(validator.clone(), shard_idx),
+                &refs,
+            );
+        }
+        env.storage().persistent().set(
+            &DataKey::ValidatorMilestonesMeta(validator.clone()),
+            &ShardedIndexMeta {
+                len: COUNT,
+                shard_count,
+            },
+        );
+    });
+
+    env.cost_estimate().budget().reset_default();
+    let first = client.get_validator_milestones_page_v2(&validator, &0u32, &50u32);
+    let cpu_first = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: verification::get_validator_milestones_page(5000, offset 0) = {cpu_first}");
+    assert_eq!(first.total, COUNT);
+    assert_eq!(first.entries.len(), 50);
+    assert_cpu_budget(&env, "get_validator_milestones_page(5000, offset 0)", GET_VALIDATOR_MILESTONES_PAGE_CPU_BUDGET);
+
+    env.cost_estimate().budget().reset_default();
+    let far = client.get_validator_milestones_page_v2(&validator, &4_950u32, &50u32);
+    let legacy = client.get_validator_milestones_page(&validator, &4_950u32, &50u32);
+    let cpu_far = env.cost_estimate().budget().cpu_instruction_cost();
+    println!("cost_budget: verification::get_validator_milestones_page(5000, offset 4950) = {cpu_far}");
+    assert_eq!(far.total, COUNT);
+    assert_eq!(far.entries.len(), 50);
+    assert_eq!(far.entries, legacy);
+    assert_eq!(
+        far.entries.get(0).unwrap(),
+        MilestoneRef {
+            player_id: 991,
+            milestone_index: 1
+        }
+    );
+    assert!(cpu_far <= GET_VALIDATOR_MILESTONES_PAGE_CPU_BUDGET);
+    assert!(
+        cpu_far <= cpu_first.saturating_mul(2),
+        "far page cost must be stable: first={cpu_first}, far={cpu_far}"
     );
 }

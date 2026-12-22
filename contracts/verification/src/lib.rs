@@ -21,6 +21,7 @@ pub use types::{
     GlobalMilestoneIndexPage, JuryConfig, Milestone, MilestoneAttestation, MilestoneDispute,
     MilestoneRef, MilestoneRefPage, MilestoneThresholdStatus, MilestoneWithValidatorStatus,
     PendingMilestoneClaim, PendingVoteRef, RevocationRecord, RevocationSeverity, Validator,
+    ValidatorMilestonesIndex,
     ValidatorActivityReport, ValidatorPlayersPage, ValidatorStatus, VerificationLimits,
     VerificationWiringState,
 };
@@ -34,7 +35,7 @@ use soroban_sdk::{
 use scoutchain_shared_types::{
     read_wiring_link, require_admin,
     safe_math::{safe_add_u32, safe_add_u64, safe_sub_u32},
-    validate_cid, write_wiring_link, MAX_REG_COOLDOWN_SECS,
+    sharded_index, validate_cid, write_wiring_link, MAX_REG_COOLDOWN_SECS,
 };
 
 const MAX_CREDENTIALS_LEN: u32 = 256;
@@ -1029,16 +1030,23 @@ impl VerificationContract {
         // validator index, and cursor are included. Store the flags in compact
         // validator-scoped pages instead: one bounded sweep writes at most two
         // page entries while preserving O(1) lookup by the public getter.
-        let milestones_key = DataKey::ValidatorMilestones(wallet.clone());
-        let milestones: Vec<MilestoneRef> = env
-            .storage()
-            .persistent()
-            .get(&milestones_key)
-            .unwrap_or_else(|| Vec::new(env));
-
-        let total = milestones.len();
+        let total = sharded_index::len::<ValidatorMilestonesIndex>(
+            env,
+            wallet,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+        let batch = sharded_index::page::<ValidatorMilestonesIndex>(
+            env,
+            wallet,
+            start_index,
+            CASCADE_LIMIT,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         let mut flagged_this_call: u32 = 0;
         let mut i = start_index;
+        let mut batch_pos: u32 = 0;
         let count_key = DataKey::MilestonePendingReReviewCount(wallet.clone());
         let mut pending_count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
         let mut page_index = pending_count / MILESTONE_FLAG_PAGE_SIZE;
@@ -1073,8 +1081,9 @@ impl VerificationContract {
             }
         }
 
-        while i < total && flagged_this_call < CASCADE_LIMIT {
-            let m_ref = milestones.get(i).unwrap();
+        while i < total && batch_pos < batch.len() && flagged_this_call < CASCADE_LIMIT {
+            let m_ref = batch.get(batch_pos).unwrap();
+            batch_pos = safe_add_u32(batch_pos, 1).map_err(|_| VerificationError::Overflow)?;
             let mut already_flagged = false;
             for j in 0..existing.len() {
                 let stored = existing.get(j).unwrap();
@@ -2697,18 +2706,12 @@ impl VerificationContract {
     /// > **Deprecated**: this legacy method is unbounded. High-volume callers should use
     /// `get_validator_milestones_page` to keep response sizes bounded.
     pub fn get_validator_milestones(env: Env, wallet: Address) -> Vec<MilestoneRef> {
-        let key = DataKey::ValidatorMilestones(wallet);
-        let list: Vec<MilestoneRef> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
-        list
+        sharded_index::all::<ValidatorMilestonesIndex>(
+            &env,
+            &wallet,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        )
     }
 
     /// Return a bounded page of milestones approved by `wallet`.
@@ -2724,26 +2727,15 @@ impl VerificationContract {
         offset: u32,
         limit: u32,
     ) -> Vec<MilestoneRef> {
-        let key = DataKey::ValidatorMilestones(wallet);
-        let list: Vec<MilestoneRef> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
-
-        let mut page = Vec::new(&env);
         let cap = if limit == 0 { 1 } else { limit.min(50) };
-        let mut i = offset;
-        while i < list.len() && page.len() < cap {
-            page.push_back(list.get(i).unwrap());
-            i += 1;
-        }
-        page
+        sharded_index::page::<ValidatorMilestonesIndex>(
+            &env,
+            &wallet,
+            offset,
+            cap,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        )
     }
 
     /// Return a bounded, paginated page of milestones approved by `wallet`,
@@ -2768,26 +2760,21 @@ impl VerificationContract {
         offset: u32,
         limit: u32,
     ) -> MilestoneRefPage {
-        let key = DataKey::ValidatorMilestones(wallet);
-        let list: Vec<MilestoneRef> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !list.is_empty() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
-
-        let total = list.len();
+        let total = sharded_index::len::<ValidatorMilestonesIndex>(
+            &env,
+            &wallet,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         let cap = if limit == 0 { 1 } else { limit.min(50) };
-        let mut entries = Vec::new(&env);
-        let mut i = offset;
-        while i < total && entries.len() < cap {
-            entries.push_back(list.get(i).unwrap());
-            i += 1;
-        }
+        let entries = sharded_index::page::<ValidatorMilestonesIndex>(
+            &env,
+            &wallet,
+            offset,
+            cap,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         MilestoneRefPage { entries, total }
     }
 
@@ -3195,25 +3182,16 @@ impl VerificationContract {
         Self::push_global_milestone(&env, player_id, milestone_index);
 
         // ── Update ValidatorMilestones(validator) ─────────────────────────────
-        let vm_key = DataKey::ValidatorMilestones(validator.clone());
-        let mut vm: Vec<MilestoneRef> = env
-            .storage()
-            .persistent()
-            .get(&vm_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        if !vm
-            .iter()
-            .any(|r| r.player_id == player_id && r.milestone_index == milestone_index)
-        {
-            vm.push_back(MilestoneRef {
+        sharded_index::insert::<ValidatorMilestonesIndex>(
+            &env,
+            &validator,
+            &MilestoneRef {
                 player_id,
                 milestone_index,
-            });
-            env.storage().persistent().set(&vm_key, &vm);
-            env.storage()
-                .persistent()
-                .extend_ttl(&vm_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
-        }
+            },
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         // ── Update ValidatorPlayers(validator) ────────────────────────────────
         let vp_key = DataKey::ValidatorPlayers(validator.clone());
@@ -5278,21 +5256,13 @@ impl VerificationContract {
         // cascade on any co-attestor reaches it (#1365).
         for i in 0..unique_attestors.len() {
             let attestor = unique_attestors.get(i).unwrap();
-            let validator_milestones_key = DataKey::ValidatorMilestones(attestor);
-            let mut validator_milestones: Vec<MilestoneRef> = env
-                .storage()
-                .persistent()
-                .get(&validator_milestones_key)
-                .unwrap_or_else(|| Vec::new(env));
-            validator_milestones.push_back(MilestoneRef {
-                player_id,
-                milestone_index: next_index,
-            });
-            env.storage()
-                .persistent()
-                .set(&validator_milestones_key, &validator_milestones);
-            env.storage().persistent().extend_ttl(
-                &validator_milestones_key,
+            sharded_index::insert::<ValidatorMilestonesIndex>(
+                env,
+                &attestor,
+                &MilestoneRef {
+                    player_id,
+                    milestone_index: next_index,
+                },
                 PERSISTENT_TTL_MAX,
                 PERSISTENT_TTL_MAX,
             );
@@ -5680,7 +5650,7 @@ mod tests {
         }
 
         pub fn version(env: Env) -> soroban_sdk::String {
-            soroban_sdk::String::from_str(&env, "2.0.0")
+            soroban_sdk::String::from_str(&env, "3.0.0")
         }
 
         pub fn initialize(env: Env, owner: Address) {

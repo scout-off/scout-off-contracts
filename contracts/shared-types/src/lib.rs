@@ -5,6 +5,8 @@
 
 use soroban_sdk::{contracttype, Address, Env, IntoVal, String, Vec};
 
+pub mod sharded_index;
+
 #[cfg(any(test, feature = "testutils"))]
 pub mod testutils;
 
@@ -715,6 +717,34 @@ pub struct U64Page {
     pub entries: soroban_sdk::Vec<u64>,
     /// Total number of items in the underlying collection.
     pub total: u32,
+}
+
+// ── Sharded index storage types ──────────────────────────────────────────────
+//
+// Logical unbounded collections are stored as fixed-capacity `SHARD_CAP`
+// shards plus one metadata entry and one O(1) position entry per member.
+// See `sharded_index` for the shared insert/remove/page implementation.
+
+/// Metadata for one sharded index: total live length and live shard count.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShardedIndexMeta {
+    /// Number of live members in the logical index.
+    pub len: u32,
+    /// Number of live shard entries. Shards are dense and fixed-capacity
+    /// except for the final shard.
+    pub shard_count: u32,
+}
+
+/// Position of one member inside a sharded index, stored under a per-member
+/// key so removal is O(1) without scanning any shard.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShardedIndexPos {
+    /// Zero-based shard number.
+    pub shard: u32,
+    /// Zero-based slot within that shard.
+    pub slot: u32,
 }
 
 /// Lightweight syntactic validation for IPFS CIDs used as evidence and media references.

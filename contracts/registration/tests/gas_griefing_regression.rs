@@ -255,3 +255,87 @@ fn test_filter_players_cpu_cost_at_50_results() {
         "filter_players(50 results) exceeded budget: {cpu} > {FILTER_PLAYERS_BUDGET}"
     );
 }
+
+/// Property-style regression test (#1037): randomized register / deactivate /
+/// reactivate / deregister operations against the sharded level+region index,
+/// checking `filter_players` returns exactly the live matching set with no
+/// gaps or duplicates across pages.
+#[test]
+fn property_filter_players_randomized_add_remove() {
+    let (env, client) = setup();
+    env.cost_estimate().budget().reset_unlimited();
+    let mut seed = 0x1037_0001u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        seed
+    };
+
+    // (player_id, is_st_position, is_deactivated)
+    let mut model: std::vec::Vec<(u64, bool, bool)> = std::vec::Vec::new();
+
+    for _ in 0..260 {
+        let op = next() % 10;
+        if (op < 4 && model.len() < 80) || model.is_empty() {
+            let is_st = next() % 2 == 0;
+            let position = if is_st { "ST" } else { "CM" };
+            let wallet = Address::generate(&env);
+            let id = client.register_player(
+                &wallet,
+                &dummy_vitals(&env, position, "NG"),
+                &dummy_hashes(&env),
+            );
+            model.push((id, is_st, false));
+        } else if op < 8 {
+            let idx = (next() as usize) % model.len();
+            if model[idx].2 {
+                client.reactivate_player(&model[idx].0);
+                model[idx].2 = false;
+            } else {
+                client.deactivate_player(&model[idx].0);
+                model[idx].2 = true;
+            }
+        } else {
+            let idx = (next() as usize) % model.len();
+            let id = model.remove(idx).0;
+            client.deregister_player(&id);
+        }
+
+        if next() % 7 == 0 || model.len() > 60 {
+            let mut expected: std::vec::Vec<u64> = model
+                .iter()
+                .filter(|(_, is_st, deactivated)| *is_st && !*deactivated)
+                .map(|(id, _, _)| *id)
+                .collect();
+            expected.sort_unstable();
+
+            let mut actual: std::vec::Vec<u64> = std::vec::Vec::new();
+            let mut offset = 0u32;
+            let page_size = 7u32;
+            loop {
+                let page = client.filter_players(
+                    &String::from_str(&env, "NG"),
+                    &String::from_str(&env, "ST"),
+                    &ProgressLevel::Unverified,
+                    &offset,
+                    &page_size,
+                );
+                for i in 0..page.profiles.len() {
+                    actual.push(page.profiles.get(i).unwrap().player_id);
+                }
+                if page.next_cursor == 0 {
+                    break;
+                }
+                offset = page.next_cursor as u32;
+            }
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "filter_players membership diverged");
+            assert_eq!(
+                actual.len(),
+                actual.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                "duplicate ids across pages"
+            );
+        }
+    }
+}

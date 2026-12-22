@@ -1,3 +1,4 @@
+use scoutchain_shared_types::sharded_index::ShardedIndexSpec;
 use soroban_sdk::{contracttype, Address, Bytes, BytesN, String, Vec};
 
 /// Bound on tracked migration nonces per wallet (documented design limit).
@@ -220,14 +221,18 @@ pub enum DataKey {
     /// progress updates that should be visible to reads even before a progress
     /// contract is wired.
     PlayerLevel(u64),
-    /// Composite index: (ProgressLevel, region) → Vec<u64> of player IDs.
-    /// Used by `filter_players` for combined level+region queries so only
-    /// matching players are loaded, avoiding a full scan of `PlayerIndex`.
-    PlayersByLevelRegion(ProgressLevel, String),
-    /// Per-level sub-index: ProgressLevel → Vec<u64> of player IDs.
-    /// Primary lookup path for level-filtered queries without a region constraint.
-    /// Falls back to `PlayerIndex` only when no level filter is specified.
-    PlayersByLevel(ProgressLevel),
+    /// Chunked composite index metadata: `(ProgressLevel, region) -> ShardedIndexMeta`.
+    PlayersByLevelRegionMeta(ProgressLevel, String),
+    /// Chunked composite index shard: `(ProgressLevel, region, shard) -> Vec<u64>`.
+    PlayersByLevelRegionShard(ProgressLevel, String, u32),
+    /// Chunked composite index member position: `player_id -> ShardedIndexPos`.
+    PlayersByLevelRegionPos(u64),
+    /// Chunked per-level index metadata: `ProgressLevel -> ShardedIndexMeta`.
+    PlayersByLevelMeta(ProgressLevel),
+    /// Chunked per-level index shard: `(ProgressLevel, shard) -> Vec<u64>`.
+    PlayersByLevelShard(ProgressLevel, u32),
+    /// Chunked per-level index member position: `player_id -> ShardedIndexPos`.
+    PlayersByLevelPos(u64),
     /// Deactivation flag for a player. When present and `true`, the player is
     /// hidden from `filter_players` results while their profile and history are
     /// fully preserved. Set by `deactivate_player`, cleared by `reactivate_player`.
@@ -290,5 +295,47 @@ pub struct RegistrationWiringState {
 impl RegistrationWiringState {
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured()
+    }
+}
+
+/// Sharded-index mapping for `PlayersByLevelRegion(level, region)`.
+pub struct PlayersByLevelRegionIndex;
+
+impl ShardedIndexSpec for PlayersByLevelRegionIndex {
+    type Key = DataKey;
+    type Id = (ProgressLevel, String);
+    type Item = u64;
+
+    fn meta_key(id: &Self::Id) -> DataKey {
+        DataKey::PlayersByLevelRegionMeta(id.0.clone(), id.1.clone())
+    }
+
+    fn shard_key(id: &Self::Id, shard: u32) -> DataKey {
+        DataKey::PlayersByLevelRegionShard(id.0.clone(), id.1.clone(), shard)
+    }
+
+    fn pos_key(_id: &Self::Id, item: &u64) -> DataKey {
+        DataKey::PlayersByLevelRegionPos(*item)
+    }
+}
+
+/// Sharded-index mapping for `PlayersByLevel(level)`.
+pub struct PlayersByLevelIndex;
+
+impl ShardedIndexSpec for PlayersByLevelIndex {
+    type Key = DataKey;
+    type Id = ProgressLevel;
+    type Item = u64;
+
+    fn meta_key(id: &Self::Id) -> DataKey {
+        DataKey::PlayersByLevelMeta(id.clone())
+    }
+
+    fn shard_key(id: &Self::Id, shard: u32) -> DataKey {
+        DataKey::PlayersByLevelShard(id.clone(), shard)
+    }
+
+    fn pos_key(_id: &Self::Id, item: &u64) -> DataKey {
+        DataKey::PlayersByLevelPos(*item)
     }
 }

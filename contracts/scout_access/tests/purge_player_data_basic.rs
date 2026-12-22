@@ -191,20 +191,20 @@ fn purge_clears_player_contacts_and_grant_count_on_final_page() {
     let h = setup();
     contact_and_log_two_offers(&h);
     assert_eq!(h.scout_access.get_player_contacts(&PLAYER_ID).len(), 2);
-    assert!(has_key(&h, &DataKey::PlayerContacts(PLAYER_ID)));
+    assert!(has_key(&h, &DataKey::PlayerContactsShard(PLAYER_ID, 0)));
     assert!(has_key(&h, &DataKey::EvidenceAccessGrantCount(PLAYER_ID)));
     expire_and_refund(&h);
 
     // Scalars survive the non-final page (#1785)...
     let (cursor, more) = h.scout_access.purge_player_data(&PLAYER_ID, &0u32);
     assert!(more);
-    assert!(has_key(&h, &DataKey::PlayerContacts(PLAYER_ID)));
+    assert!(has_key(&h, &DataKey::PlayerContactsShard(PLAYER_ID, 0)));
     // ...and are removed by the final one.
     let (_, more) = h.scout_access.purge_player_data(&PLAYER_ID, &cursor);
     assert!(!more);
 
     assert_eq!(h.scout_access.get_player_contacts(&PLAYER_ID).len(), 0);
-    assert!(!has_key(&h, &DataKey::PlayerContacts(PLAYER_ID)));
+    assert!(!has_key(&h, &DataKey::PlayerContactsShard(PLAYER_ID, 0)));
     assert!(!has_key(&h, &DataKey::EvidenceAccessGrantCount(PLAYER_ID)));
 }
 

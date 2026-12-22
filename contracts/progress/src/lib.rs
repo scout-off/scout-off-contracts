@@ -2409,7 +2409,7 @@ mod tests {
         }
 
         pub fn version(env: Env) -> soroban_sdk::String {
-            soroban_sdk::String::from_str(&env, "2.0.0")
+            soroban_sdk::String::from_str(&env, "3.0.0")
         }
 
         pub fn set_player_level(_env: Env, _player_id: u64, _level: ProgressLevel) {}

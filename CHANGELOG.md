@@ -18,6 +18,14 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 
 ## Unreleased
 
+### Breaking changes (#1037)
+
+- Version: `v3.0.0`
+- Release date: `2026-12-22`
+- Contracts affected: `registration`, `scout_access`, `verification`, `shared-types`
+- Summary: Replaced every unbounded per-key `Vec` index (registration `PlayersByLevelRegion`/`PlayersByLevel`, scout_access `ScoutContacts`/`PlayerContacts`/`ScoutTrialOffers`, verification `ValidatorMilestones`) with the shared bounded, paginated sharded index in `scoutchain_shared_types::sharded_index` (fixed 64-entry shard cap, O(1) amortised insert and swap-remove, dense shards so page reads seek directly to the overlapping shard(s)). `filter_players` now bounds per-call scanning by `limit` and advances its cursor by raw index offset; `get_validator_milestones_page` / `get_validator_milestones_page_v2` and the scout contact/trial getters read from the sharded layout. `shared-types` adds `ShardedIndexMeta` and `ShardedIndexPos` storage types.
+- Classification: `Breaking (MAJOR)` — storage keys and value shapes changed in all three contracts (`DataKey::PlayersByLevelRegion`/`PlayersByLevel`, `ScoutContacts`/`PlayerContacts`/`ScoutTrialOffers`, `ValidatorMilestones` replaced by `*Meta`/`*Shard`/`*Pos` variants). Existing state must be exported and replayed through the migration seeders; see `docs/breaking-change-ack-1037.md` and `docs/MIGRATION_GAPS.md` row 15.
+
 ### Bug fixes (#1784, #1785)
 
 - **scout_access** (#1784): `purge_player_data` now preserves `TrialCounter` until the final

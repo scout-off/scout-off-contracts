@@ -106,9 +106,12 @@ Additional on-chain-only keys not reflected in the DB schema:
 | Soroban DataKey | Purpose | Est. Entry Size |
 |-----------------|---------|-----------------|
 | `EvidenceUsed(hash)` | Uniqueness token per approved milestone | ~100 bytes |
-| `ScoutContacts(scout)` | Scout's outbound contact index | ~100 bytes base + N×8 |
-| `PlayerContacts(player_id)` | Player's inbound contact index | ~100 bytes base + N×32 |
-| `ScoutTrialOffers(scout)` | Scout's trial offer index | ~100 bytes base + N×16 |
+| `PlayersByLevelRegionMeta(level, region)` / `PlayersByLevelRegionShard(level, region, shard)` / `PlayersByLevelRegionPos(player)` | Composite level+region player index (sharded, max 64 u64 per shard) | meta ~100 bytes; each shard ~100 bytes base + 64×8; pos ~100 bytes |
+| `PlayersByLevelMeta(level)` / `PlayersByLevelShard(level, shard)` / `PlayersByLevelPos(player)` | Per-level player index (sharded, max 64 u64 per shard) | meta ~100 bytes; each shard ~100 bytes base + 64×8; pos ~100 bytes |
+| `ValidatorMilestonesMeta(wallet)` / `ValidatorMilestonesShard(wallet, shard)` / `ValidatorMilestonesPos(wallet, player, idx)` | Per-validator milestone index (sharded, max 64 MilestoneRef per shard) | meta ~100 bytes; each shard ~100 bytes base + 64×12; pos ~100 bytes |
+| `ScoutContactsMeta(scout)` / `ScoutContactsShard(scout, shard)` / `ScoutContactsPos(scout, player)` | Scout's outbound contact index (sharded, max 64 u64 per shard) | meta ~100 bytes; each shard ~100 bytes base + 64×8; pos ~100 bytes |
+| `PlayerContactsMeta(player_id)` / `PlayerContactsShard(player_id, shard)` / `PlayerContactsPos(player_id, scout)` | Player's inbound contact index (sharded, max 64 Address per shard) | meta ~100 bytes; each shard ~100 bytes base + 64×32; pos ~100 bytes |
+| `ScoutTrialOffersMeta(scout)` / `ScoutTrialOffersShard(scout, shard)` / `ScoutTrialOffersPos(scout, player, idx)` | Scout's trial offer index (sharded, max 64 tuples per shard) | meta ~100 bytes; each shard ~100 bytes base + 64×16; pos ~100 bytes |
 | `TrialEscrow(player_id, index)` | Escrowed XLM for pending trial offer | ~100 bytes |
 | `PlayerLevel(player_id)` | Player's current tier (progress contract) | ~50 bytes |
 | `HistoryCounter(player_id)` | Milestone history counter | ~50 bytes |

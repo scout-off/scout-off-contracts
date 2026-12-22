@@ -235,3 +235,145 @@ fn test_zero_limit_is_clamped_to_one() {
     assert_eq!(page.total, 3, "total still reflects 3 contacts");
     assert_eq!(page.entries.len(), 1, "limit=0 is treated as limit=1");
 }
+
+/// Property-style regression test (#1037): randomized contact and trial-offer
+/// inserts followed by paged erasure removals. Verifies `get_scout_contacts`,
+/// `get_player_contacts`, `get_scout_trial_offers` and
+/// `get_scout_contacts_page` all return exactly the expected membership.
+#[test]
+fn property_sharded_contact_and_trial_indexes_randomized() {
+    use scoutchain_scout_access::{ContactRecord, TrialOffer};
+    use soroban_sdk::String;
+
+    let h = setup();
+    h.env.cost_estimate().budget().reset_unlimited();
+    h.client.open_migration_window();
+    let mut seed = 0x1037_0002u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_448_963_407u64.wrapping_mul(1_000_000_000));
+        seed
+    };
+    let scouts: std::vec::Vec<Address> =
+        (0..3).map(|_| Address::generate(&h.env)).collect();
+    let player_count = 16u64;
+    let mut scout_contacts: std::vec::Vec<std::vec::Vec<u64>> =
+        std::vec::Vec::from_iter((0..scouts.len()).map(|_| std::vec::Vec::new()));
+    let mut player_contacts: std::vec::Vec<std::vec::Vec<Address>> =
+        std::vec::Vec::from_iter((0..player_count).map(|_| std::vec::Vec::new()));
+    let mut trial_counts = std::vec![0u32; player_count as usize];
+    let mut scout_offers: std::vec::Vec<std::vec::Vec<(u64, u32)>> =
+        std::vec::Vec::from_iter((0..scouts.len()).map(|_| std::vec::Vec::new()));
+
+    for _ in 0..120 {
+        let player_id = (next() % player_count) + 1;
+        let scout_idx = (next() as usize) % scouts.len();
+        let scout = scouts[scout_idx].clone();
+        let action = next() % 3;
+        if action < 2 {
+            if !player_contacts[(player_id - 1) as usize].contains(&scout) {
+                h.client.admin_seed_contact(&ContactRecord {
+                    player_id,
+                    scout: scout.clone(),
+                    contacted_at: 1_700_000_000 + player_id,
+                });
+                player_contacts[(player_id - 1) as usize].push(scout.clone());
+            }
+            if !scout_contacts[scout_idx].contains(&player_id) {
+                scout_contacts[scout_idx].push(player_id);
+            }
+        } else {
+            let idx = trial_counts[(player_id - 1) as usize] + 1;
+            trial_counts[(player_id - 1) as usize] = idx;
+            h.client.admin_seed_trial_offer(
+                &player_id,
+                &idx,
+                &TrialOffer {
+                    player_id,
+                    scout: scout.clone(),
+                    details_hash: String::from_str(
+                        &h.env,
+                        "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB",
+                    ),
+                    logged_at: 1_700_000_000 + idx as u64,
+                },
+                &None,
+            );
+            scout_offers[scout_idx].push((player_id, idx));
+        }
+    }
+
+    // Purge every even player; this removes PlayerContacts and strips the
+    // corresponding ScoutTrialOffers back-references via sharded removal.
+    for player_id in (2..=player_count).step_by(2) {
+        let mut cursor = 0u32;
+        loop {
+            let (next_cursor, more) =
+                h.client.purge_player_data(&player_id, &cursor);
+            cursor = next_cursor;
+            if !more {
+                break;
+            }
+        }
+        player_contacts[(player_id - 1) as usize].clear();
+        for offers in scout_offers.iter_mut() {
+            offers.retain(|(pid, _)| *pid != player_id);
+        }
+    }
+
+    for (idx, scout) in scouts.iter().enumerate() {
+        let mut actual = std::vec::Vec::new();
+        let raw = h.client.get_scout_contacts(scout);
+        for i in 0..raw.len() {
+            actual.push(raw.get(i).unwrap());
+        }
+        actual.sort_unstable();
+        let mut expected = scout_contacts[idx].clone();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "ScoutContacts mismatch for scout {idx}");
+
+        let mut paged = std::vec::Vec::new();
+        let mut offset = 0u32;
+        loop {
+            let page = h.client.get_scout_contacts_page(scout, &offset, &13u32);
+            assert_eq!(page.total, expected.len() as u32);
+            for i in 0..page.entries.len() {
+                paged.push(page.entries.get(i).unwrap());
+            }
+            if page.entries.is_empty() {
+                break;
+            }
+            offset += page.entries.len();
+            if offset >= page.total {
+                break;
+            }
+        }
+        paged.sort_unstable();
+        assert_eq!(paged, expected, "paged contacts mismatch for scout {idx}");
+
+        let mut offers = std::vec::Vec::new();
+        let raw_offers = h.client.get_scout_trial_offers(scout);
+        for i in 0..raw_offers.len() {
+            offers.push(raw_offers.get(i).unwrap());
+        }
+        offers.sort_unstable();
+        let mut expected_offers = scout_offers[idx].clone();
+        expected_offers.sort_unstable();
+        assert_eq!(
+            offers, expected_offers,
+            "ScoutTrialOffers mismatch for scout {idx}"
+        );
+    }
+
+    for player_id in 1..=player_count {
+        let raw = h.client.get_player_contacts(&player_id);
+        let actual: std::vec::Vec<Address> =
+            (0..raw.len()).map(|i| raw.get(i).unwrap()).collect();
+        let expected = &player_contacts[(player_id - 1) as usize];
+        assert_eq!(actual.len(), expected.len());
+        for addr in expected {
+            assert!(actual.contains(addr), "missing inbound contact for player {player_id}");
+        }
+    }
+}
