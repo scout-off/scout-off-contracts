@@ -27,6 +27,8 @@ export interface ShutdownOptions {
   timeoutMs?: number;
   exit?: (code: number) => void;
   log?: (message: string) => void;
+  /** Hooks run before the server stops accepting connections. */
+  beforeClose?: Array<() => void>;
 }
 
 let inProgress: Promise<void> | null = null;
@@ -63,8 +65,18 @@ async function runShutdown({
     // eslint-disable-next-line no-console
     console.log(message);
   },
+  beforeClose = [],
 }: ShutdownOptions): Promise<void> {
   log(`Received ${signal}, starting graceful shutdown...`);
+
+  for (const hook of beforeClose) {
+    try {
+      hook();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(`Error in beforeClose hook: ${message}`);
+    }
+  }
 
   let timedOut = false;
   let closeFailed = false;
