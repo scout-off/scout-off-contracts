@@ -54,7 +54,7 @@ export const tokensRevoked = new client.Counter({
 
 /**
  * Database query duration with model and action labels.
- * Uses a Prisma middleware to capture this data.
+ * Captured by the Prisma client extension in `src/db.ts`.
  */
 export const dbQueryDuration = new client.Histogram({
   name: "db_query_duration_seconds",
