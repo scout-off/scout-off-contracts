@@ -3,11 +3,10 @@
 //! Once a player is erased via `registration.deregister_player`, all player-scoped
 //! writes must be permanently blocked with `PlayerErased` error.
 
-use scoutchain_shared_types::ValidatorStatus;
 use scoutchain_verification::{
     VerificationContract, VerificationContractClient, VerificationError,
 };
-use soroban_sdk::{testutils::Address as_, Address, Env, String};
+use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
 #[test]
 fn test_mark_player_erased_sets_tombstone() {
@@ -15,7 +14,7 @@ fn test_mark_player_erased_sets_tombstone() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(VerificationContract, (admin.clone(),));
     let client = VerificationContractClient::new(&env, &contract_id);
@@ -25,25 +24,27 @@ fn test_mark_player_erased_sets_tombstone() {
 
     // Mark player as erased (authorized by registration contract)
     let player_id = 123u64;
-    client
-        .try_mark_player_erased(&player_id)
-        .unwrap();
+    client.mark_player_erased(&player_id);
 
     // Verify the tombstone is set
-    let erased = env
-        .storage()
-        .persistent()
-        .get::<scoutchain_verification::DataKey, bool>(&scoutchain_verification::DataKey::Erased(player_id))
-        .unwrap();
+    let erased = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<scoutchain_verification::DataKey, bool>(
+                &scoutchain_verification::DataKey::Erased(player_id),
+            )
+            .unwrap()
+    });
     assert!(erased);
 }
 
 #[test]
 fn test_mark_player_erased_requires_registration_auth() {
     let env = Env::default();
+    env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
     let unauthorized = Address::generate(&env);
 
     let contract_id = env.register(VerificationContract, (admin.clone(),));
@@ -54,7 +55,8 @@ fn test_mark_player_erased_requires_registration_auth() {
 
     // Try to mark as erased with unauthorized caller
     let player_id = 123u64;
-    env.mock_auths(&unauthorized, &[]);
+    let _ = &unauthorized;
+    env.set_auths(&[]);
     let result = client.try_mark_player_erased(&player_id);
     assert!(result.is_err());
 }
@@ -81,7 +83,7 @@ fn test_approve_milestone_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
     let validator = Address::generate(&env);
 
     let contract_id = env.register(VerificationContract, (admin.clone(),));
@@ -95,6 +97,7 @@ fn test_approve_milestone_rejects_erased_player() {
         &validator,
         &String::from_str(&env, "UEFA B License"),
         &String::from_str(&env, "FC Example Academy"),
+        &soroban_sdk::Vec::new(&env),
     );
 
     let player_id = 123u64;
@@ -119,7 +122,7 @@ fn test_dispute_milestone_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
     let validator = Address::generate(&env);
 
     let contract_id = env.register(VerificationContract, (admin.clone(),));
@@ -150,7 +153,7 @@ fn test_admin_seed_milestone_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(VerificationContract, (admin.clone(),));
     let client = VerificationContractClient::new(&env, &contract_id);
@@ -167,7 +170,7 @@ fn test_admin_seed_milestone_rejects_erased_player() {
     client.mark_player_erased(&player_id);
 
     // Try to seed milestone - should fail with PlayerErased
-    let milestone = scoutchain_verification::types::Milestone {
+    let milestone = scoutchain_verification::Milestone {
         player_id,
         validator: admin.clone(),
         description: String::from_str(&env, "Test milestone"),
@@ -185,7 +188,7 @@ fn test_restore_milestone_record_rejects_erased_player() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let registration_addr = Address::generate(&env);
+    let registration_addr = scoutchain_shared_types::testutils::active_registry_stub(&env);
 
     let contract_id = env.register(VerificationContract, (admin.clone(),));
     let client = VerificationContractClient::new(&env, &contract_id);

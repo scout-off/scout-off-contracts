@@ -619,7 +619,12 @@ fn test_seed_fee_config_history_oldest_first() {
     let e1 = history_entry(&env, 1_699_000_000);
     let e2 = history_entry(&env, 1_699_100_000);
     let e3 = history_entry(&env, 1_699_200_000);
-    client.admin_seed_fee_config_history(&soroban_sdk::vec![&env, e1.clone(), e2.clone(), e3.clone()]);
+    client.admin_seed_fee_config_history(&soroban_sdk::vec![
+        &env,
+        e1.clone(),
+        e2.clone(),
+        e3.clone()
+    ]);
 
     let stored = client.get_fee_config_history();
     assert_eq!(stored.len(), 3u32);
@@ -633,15 +638,26 @@ fn test_seed_fee_config_history_respects_cap() {
     let (env, client, _admin) = setup();
     client.open_migration_window();
 
-    // Seed more than the 5-entry cap.
+    // More than the 5-entry cap is rejected outright rather than silently
+    // truncated, so a migration never drops history without noticing.
     let mut entries = soroban_sdk::Vec::new(&env);
     for i in 0u64..8 {
+        entries.push_back(history_entry(&env, 1_699_000_000 + i * 1_000));
+    }
+    assert_eq!(
+        client.try_admin_seed_fee_config_history(&entries),
+        Err(Ok(ScoutAccessError::InvalidInput))
+    );
+
+    // Exactly the cap is accepted.
+    let mut entries = soroban_sdk::Vec::new(&env);
+    for i in 0u64..5 {
         entries.push_back(history_entry(&env, 1_699_000_000 + i * 1_000));
     }
     client.admin_seed_fee_config_history(&entries);
 
     let stored = client.get_fee_config_history();
-    assert!(stored.len() <= 5u32, "history must be capped at 5 entries");
+    assert_eq!(stored.len(), 5u32, "history must hold the 5 seeded entries");
     // Ordering preserved: oldest first.
     let mut prev = 0u64;
     for i in 0..stored.len() {

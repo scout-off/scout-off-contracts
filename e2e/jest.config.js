@@ -9,10 +9,11 @@
  *
  * When any of these is missing, or the backend is not reachable, the whole
  * suite self-skips (exit 0) so CI can include the job without gating merges.
+ *
+ * Plain JS (not jest.config.ts) so Jest can load it without ts-node.
  */
-import type { Config } from "jest";
-
-const config: Config = {
+/** @type {import("jest").Config} */
+module.exports = {
   preset: "ts-jest",
   testEnvironment: "node",
   roots: ["<rootDir>"],
@@ -23,5 +24,3 @@ const config: Config = {
     "^.+\\.tsx?$": ["ts-jest", { tsconfig: { strict: true, esModuleInterop: true, skipLibCheck: true } }],
   },
 };
-
-export default config;

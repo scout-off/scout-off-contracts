@@ -32,6 +32,10 @@ const ADMIN_BUMP_LEDGERS: u32 = 518_400;
 
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HISTORY_PAGE_SIZE: u32 = 8;
+/// History entries removed per `purge_player_data` call, sized so a call
+/// (entries, their history pages and the final-page scalars) stays under
+/// Soroban's 50 write-entry / 100 footprint-entry transaction limits.
+pub const PURGE_PAGE_SIZE: u32 = 32;
 
 // Minimal client for the registration contract.
 // Used to sync a player's level after advance_level / reset_player_level.
@@ -135,6 +139,155 @@ impl ProgressContract {
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &CODE_SCHEMA_VERSION);
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin-seed migration replay surface (issue #1038)
+    // -------------------------------------------------------------------------
+
+    /// Open the one-time migration window that permits `admin_seed_*` calls.
+    /// Admin only. Seeding entrypoints are rejected outside this window so an
+    /// admin key cannot fabricate history after launch.
+    pub fn admin_open_migration_window(env: Env) -> Result<(), ProgressError> {
+        Self::bump_instance_ttl(&env);
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowOpen, &true);
+        Ok(())
+    }
+
+    /// Close the migration window, permanently disabling `admin_seed_*` calls.
+    /// Admin only.
+    pub fn admin_close_migration_window(env: Env) -> Result<(), ProgressError> {
+        Self::bump_instance_ttl(&env);
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowOpen, &false);
+        Ok(())
+    }
+
+    /// Whether the migration seed window is currently open.
+    pub fn is_migration_window_open(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get::<_, bool>(&DataKey::MigrationWindowOpen)
+            .unwrap_or(false)
+    }
+
+    fn require_migration_window(env: &Env) -> Result<(), ProgressError> {
+        if !env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::MigrationWindowOpen)
+            .unwrap_or(false)
+        {
+            return Err(ProgressError::MigrationWindowClosed);
+        }
+        Ok(())
+    }
+
+    /// Seed a single `HistoryEntry` at a specific 1-based index for a player
+    /// during the migration window. Admin only and idempotent: replaying an
+    /// identical entry is a no-op, while a conflicting entry at the same index
+    /// is rejected. `HistoryCounter` is only advanced when the index is exactly
+    /// `counter + 1`, so re-running a seed never double-counts.
+    pub fn admin_seed_history(
+        env: Env,
+        player_id: u64,
+        index: u32,
+        entry: ProgressEntry,
+    ) -> Result<(), ProgressError> {
+        Self::bump_instance_ttl(&env);
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_migration_window(&env)?;
+        if index == 0 {
+            return Err(ProgressError::InvalidHistoryIndex);
+        }
+
+        let counter: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HistoryCounter(player_id))
+            .unwrap_or(0);
+
+        if index <= counter {
+            let existing = Self::read_history_entry(&env, player_id, index)
+                .ok_or(ProgressError::HistoryEntryNotFound)?;
+            if existing == entry {
+                return Ok(());
+            }
+            return Err(ProgressError::HistoryAlreadyExists);
+        }
+
+        if index != counter + 1 {
+            return Err(ProgressError::InvalidHistoryIndex);
+        }
+
+        Self::write_history_entry(&env, player_id, index, &entry);
+        env.storage()
+            .persistent()
+            .set(&DataKey::HistoryCounter(player_id), &index);
+        env.storage().persistent().extend_ttl(
+            &DataKey::HistoryCounter(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+        Ok(())
+    }
+
+    /// Finalize a player's replayed history: rebuild the RFC 6962 Merkle root
+    /// from the seeded entries using the existing leaf-hash/tree construction
+    /// and reject with `MerkleRootMismatch` if it differs from `expected_root`.
+    /// On success the recomputed root and frontier are persisted. Admin only,
+    /// migration-window gated, and idempotent.
+    pub fn admin_finalize_history(
+        env: Env,
+        player_id: u64,
+        expected_root: BytesN<32>,
+    ) -> Result<BytesN<32>, ProgressError> {
+        Self::bump_instance_ttl(&env);
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_migration_window(&env)?;
+
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HistoryCounter(player_id))
+            .unwrap_or(0);
+
+        let mut history: Vec<ProgressEntry> = Vec::new(&env);
+        for i in 1..=count {
+            let entry = Self::read_history_entry(&env, player_id, i)
+                .ok_or(ProgressError::HistoryEntryNotFound)?;
+            history.push_back(entry);
+        }
+
+        let leaves = Self::leaf_hashes(&env, &history);
+        let root = Self::mth_range(&env, &leaves, 0, count);
+        if root != expected_root {
+            return Err(ProgressError::MerkleRootMismatch);
+        }
+
+        let frontier = Self::build_frontier(&env, &history, count);
+        env.storage()
+            .persistent()
+            .set(&DataKey::HistoryFrontier(player_id), &frontier);
+        env.storage().persistent().extend_ttl(
+            &DataKey::HistoryFrontier(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::HistoryRoot(player_id), &root);
+        env.storage().persistent().extend_ttl(
+            &DataKey::HistoryRoot(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+        Ok(root)
     }
 
     /// Store the verification contract address allowed to call `advance_level`.
@@ -1310,7 +1463,6 @@ impl ProgressContract {
             _ => return Err(ProgressError::ErasureNotAuthorized),
         }
 
-        const PAGE_SIZE: u32 = 50;
         let mut removed: u32 = 0;
 
         let total: u32 = env
@@ -1328,7 +1480,7 @@ impl ProgressContract {
         }
 
         // Remove history entries starting at cursor+1 (entries are 1-indexed).
-        let next_cursor = cursor.saturating_add(PAGE_SIZE).min(total);
+        let next_cursor = cursor.saturating_add(PURGE_PAGE_SIZE).min(total);
         for offset in 0..(next_cursor - cursor) {
             let idx = cursor + offset + 1;
             let key = DataKey::HistoryEntry(player_id, idx);
@@ -2224,7 +2376,8 @@ impl ProgressContract {
             .storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::RegistrationContract);
-        let registration_addr = registration_addr.ok_or(ProgressError::RegistrationNotConfigured)?;
+        let registration_addr =
+            registration_addr.ok_or(ProgressError::RegistrationNotConfigured)?;
 
         registration_addr.require_auth();
 
@@ -2232,9 +2385,11 @@ impl ProgressContract {
         env.storage()
             .persistent()
             .set(&DataKey::Erased(player_id), &true);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Erased(player_id), PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Erased(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
 
         Ok(())
     }
@@ -3942,6 +4097,9 @@ mod tests {
                 .set(&DataKey::MigrationCursor(player), &player);
         });
 
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         // Purge to completion.
         let mut cursor = 0u32;
         loop {
@@ -4160,6 +4318,9 @@ mod tests {
         client.advance_level(&validator, &player_id, &1u32);
         assert_eq!(client.get_history_count(&player_id), 1);
 
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
         client.pause_contract();
 
         // Paused must not block erasure.
@@ -4206,8 +4367,11 @@ mod tests {
 
     #[test]
     fn test_purge_player_data_u32_max_cursor_returns_typed_error() {
-        let (_env, client, validator) = setup();
+        let (env, client, validator) = setup();
         let player_id = 88u64;
+        client.set_registration_contract(
+            &scoutchain_shared_types::testutils::active_registry_stub(&env),
+        );
 
         client.advance_level(&validator, &player_id, &1u32);
 
@@ -4224,5 +4388,109 @@ mod tests {
             Err(Ok(ProgressError::InvalidPurgeCursor)),
             "out-of-range cursor must return InvalidPurgeCursor"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // #1038 — admin-seed migration replay surface
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn admin_seed_history_requires_open_migration_window() {
+        let (env, client, validator) = setup();
+        let player = 5u64;
+        client.advance_level(&validator, &player, &1u32);
+        let entry = client.get_history_entry(&player, &1u32);
+
+        // Window is closed by default: seeding must be rejected.
+        let err = client.try_admin_seed_history(&player, &1u32, &entry);
+        assert_eq!(err, Err(Ok(ProgressError::MigrationWindowClosed)));
+
+        client.admin_open_migration_window();
+        assert!(client.is_migration_window_open());
+        assert!(client.try_admin_seed_history(&player, &1u32, &entry).is_ok());
+
+        client.admin_close_migration_window();
+        assert!(!client.is_migration_window_open());
+        let err = client.try_admin_seed_history(&player, &1u32, &entry);
+        assert_eq!(err, Err(Ok(ProgressError::MigrationWindowClosed)));
+    }
+
+    #[test]
+    fn admin_seed_history_is_idempotent_and_rejects_conflicts() {
+        let (env, client, validator) = setup();
+        let player = 9u64;
+        client.advance_level(&validator, &player, &1u32);
+        client.advance_level(&validator, &player, &2u32);
+        let e1 = client.get_history_entry(&player, &1u32);
+        let e2 = client.get_history_entry(&player, &2u32);
+
+        // Fresh contract: seed the same two entries.
+        let admin = Address::generate(&env);
+        let id = env.register(ProgressContract, (admin,));
+        let fresh = ProgressContractClient::new(&env, &id);
+        fresh.admin_open_migration_window();
+
+        fresh.admin_seed_history(&player, &1u32, &e1);
+        fresh.admin_seed_history(&player, &2u32, &e2);
+        assert_eq!(fresh.get_history_count(&player), 2);
+
+        // Replaying identical entries is a no-op (no double counting).
+        fresh.admin_seed_history(&player, &1u32, &e1);
+        fresh.admin_seed_history(&player, &2u32, &e2);
+        assert_eq!(fresh.get_history_count(&player), 2);
+
+        // Conflicting entry at an existing index is rejected.
+        let mut conflict = e1.clone();
+        conflict.milestone_ref = 99u32;
+        let err = fresh.try_admin_seed_history(&player, &1u32, &conflict);
+        assert_eq!(err, Err(Ok(ProgressError::HistoryAlreadyExists)));
+
+        // Skipping an index is rejected.
+        let err = fresh.try_admin_seed_history(&player, &4u32, &e2);
+        assert_eq!(err, Err(Ok(ProgressError::InvalidHistoryIndex)));
+
+        // Index 0 is rejected.
+        let err = fresh.try_admin_seed_history(&player, &0u32, &e1);
+        assert_eq!(err, Err(Ok(ProgressError::InvalidHistoryIndex)));
+    }
+
+    #[test]
+    fn admin_finalize_history_verifies_merkle_root() {
+        let (env, client, validator) = setup();
+        let player = 12u64;
+        client.advance_level(&validator, &player, &1u32);
+        client.advance_level(&validator, &player, &2u32);
+        client.advance_level(&validator, &player, &3u32);
+        let expected_root = client.get_progress_root(&player);
+
+        let admin = Address::generate(&env);
+        let id = env.register(ProgressContract, (admin,));
+        let fresh = ProgressContractClient::new(&env, &id);
+        fresh.admin_open_migration_window();
+        for i in 1..=3u32 {
+            let entry = client.get_history_entry(&player, &i);
+            fresh.admin_seed_history(&player, &i, &entry);
+        }
+
+        // Wrong root must be rejected and must not commit.
+        let bogus = BytesN::from_array(&env, &[7u8; 32]);
+        let err = fresh.try_admin_finalize_history(&player, &bogus);
+        assert_eq!(err, Err(Ok(ProgressError::MerkleRootMismatch)));
+
+        // Correct root succeeds and matches the original contract's root.
+        let root = fresh.admin_finalize_history(&player, &expected_root);
+        assert_eq!(root, expected_root);
+        assert_eq!(fresh.get_progress_root(&player), expected_root);
+
+        // Idempotent re-finalize.
+        let root2 = fresh.admin_finalize_history(&player, &expected_root);
+        assert_eq!(root2, expected_root);
+
+        // Proofs generated on the replayed contract verify.
+        for i in 1..=3u32 {
+            let entry = fresh.get_history_entry(&player, &i);
+            let proof = fresh.get_history_proof(&player, &i);
+            assert!(fresh.verify_history_proof(&player, &entry, &proof));
+        }
     }
 }

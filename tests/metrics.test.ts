@@ -1,6 +1,8 @@
 import request from "supertest";
 import { register } from "../src/metrics";
 import jwt from "jsonwebtoken";
+import { config } from "../src/config";
+import { AuthError } from "../src/services/errors";
 
 // Mock services before importing app
 jest.mock("../src/services/sep10", () => ({
@@ -23,7 +25,11 @@ jest.mock("../src/db", () => ({
   prisma: {
     revokedToken: {
       create: jest.fn(),
-      findFirst: jest.fn(() => null),
+      findUnique: jest.fn(() => null),
+    },
+    sep10Challenge: {
+      findMany: jest.fn(() => []),
+      deleteMany: jest.fn(),
     },
     admin: {
       findUnique: jest.fn(() => null),
@@ -152,7 +158,9 @@ describe("GET /metrics", () => {
       const initialExpiredMatch = initialMetrics.text.match(/auth_verifications_total{result="challenge_expired"} (\d+)/);
       const initialExpired = initialExpiredMatch ? parseInt(initialExpiredMatch[1], 10) : 0;
 
-      (jest.mocked(require("../src/services/sep10").verifyChallengeTx)).mockRejectedValue(new Error("The transaction has expired"));
+      (jest.mocked(require("../src/services/sep10").verifyChallengeTx)).mockRejectedValue(
+        new AuthError("challenge_expired", "The transaction has expired")
+      );
 
       await request(app).post("/auth").send({
         transaction: "test-transaction",
@@ -207,16 +215,26 @@ describe("GET /metrics", () => {
       const initialRevokedMatch = initialMetrics.text.match(/tokens_revoked_total (\d+)/);
       const initialRevoked = initialRevokedMatch ? parseInt(initialRevokedMatch[1], 10) : 0;
 
+      const signOpts: jwt.SignOptions = {
+        algorithm: "HS256",
+        issuer: config.jwtIssuer,
+        audience: config.jwtAudience,
+      };
       const adminToken = jwt.sign(
         { sub: "admin", role: "admin", jti: "admin-jti" },
-        process.env.JWT_SECRET || "test",
-        { algorithm: "HS256" }
+        config.jwtSecret,
+        signOpts
+      );
+      const targetToken = jwt.sign(
+        { sub: "player", role: "player", jti: "target-jti" },
+        config.jwtSecret,
+        signOpts
       );
 
       await request(app)
         .post("/api/admin/tokens/revoke")
         .set("Authorization", `Bearer ${adminToken}`)
-        .send({ token: "test-token" });
+        .send({ token: targetToken });
 
       const finalMetrics = await request(app).get("/metrics");
       const finalRevokedMatch = finalMetrics.text.match(/tokens_revoked_total (\d+)/);

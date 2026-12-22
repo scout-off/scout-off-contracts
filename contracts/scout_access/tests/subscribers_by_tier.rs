@@ -9,7 +9,7 @@ use scoutchain_scout_access::{
     DataKey, FeeConfig, ScoutAccessContract, ScoutAccessContractClient, SubscriptionTier,
 };
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{storage::Instance as _, storage::Persistent as _, Address as _, Ledger},
     token::StellarAssetClient,
     Address, Env,
 };
@@ -28,6 +28,9 @@ fn default_fees() -> FeeConfig {
         trial_offer_expiry_secs: 3_600,
     }
 }
+
+/// Mirrors the contract's private `PERSISTENT_TTL_MIN`.
+const PERSISTENT_TTL_MIN: u32 = 200;
 
 struct Harness {
     env: Env,
@@ -167,25 +170,35 @@ fn test_subscribers_by_tier_read_extends_ttls() {
 
     let key = DataKey::TierSubscribers(SubscriptionTier::Basic);
 
-    // Advance the ledger close to the minimum TTL so a bump is observable.
-    h.env.ledger().with_mut(|l| {
-        l.sequence_number += scoutchain_scout_access::PERSISTENT_TTL_MIN - 1;
-    });
+    let id = h.client.address.clone();
+    let ttls = || {
+        h.env.as_contract(&id, || {
+            (
+                h.env.storage().persistent().get_ttl(&key),
+                h.env.storage().instance().get_ttl(),
+            )
+        })
+    };
 
-    let entry_ttl_before = h.env.storage().persistent().get_ttl(&key);
-    let instance_ttl_before = h.env.storage().instance().get_ttl();
+    // Advance the ledger until both TTLs are below their extension
+    // thresholds (but still live) so a read-side bump is observable.
+    let (entry_ttl, instance_ttl) = ttls();
+    let advance = entry_ttl.min(instance_ttl) - 50;
+    h.env.ledger().with_mut(|l| {
+        l.sequence_number += advance;
+    });
+    let (entry_ttl_before, instance_ttl_before) = ttls();
 
     let _ = h.client.get_subscribers_by_tier(&SubscriptionTier::Basic);
 
-    let entry_ttl_after = h.env.storage().persistent().get_ttl(&key);
-    let instance_ttl_after = h.env.storage().instance().get_ttl();
+    let (entry_ttl_after, instance_ttl_after) = ttls();
 
     assert!(
         entry_ttl_after > entry_ttl_before,
         "TierSubscribers entry TTL should be extended by the getter"
     );
     assert!(
-        entry_ttl_after >= scoutchain_scout_access::PERSISTENT_TTL_MIN,
+        entry_ttl_after >= PERSISTENT_TTL_MIN,
         "TierSubscribers entry TTL should be at least the minimum"
     );
     assert!(

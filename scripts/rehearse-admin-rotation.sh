@@ -90,8 +90,8 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 log "Step 1: Generating ephemeral OLD_ADMIN and NEW_ADMIN identities..."
 
-stellar keys generate "$OLD_ADMIN_KEY" --network "$NETWORK" --no-fund
-stellar keys generate "$NEW_ADMIN_KEY" --network "$NETWORK" --no-fund
+stellar keys generate "$OLD_ADMIN_KEY" --network "$NETWORK"
+stellar keys generate "$NEW_ADMIN_KEY" --network "$NETWORK"
 KEYS_CREATED=1
 
 OLD_ADMIN_ADDR=$(stellar keys address "$OLD_ADMIN_KEY")

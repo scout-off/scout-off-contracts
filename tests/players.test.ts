@@ -1,4 +1,19 @@
 import request from "supertest";
+
+// Authenticated caller for the current test; null means no credentials.
+// requireRole keeps its real implementation so role checks are exercised.
+let mockUser: { sub: string; role: string; jti: string } | null = null;
+jest.mock("../src/middleware/auth", () => ({
+  ...jest.requireActual("../src/middleware/auth"),
+  requireAuth: (req: any, res: any, next: any) => {
+    if (!mockUser) {
+      return res.status(401).json({ error: "Unauthorized - no token provided" });
+    }
+    req.user = mockUser;
+    next();
+  },
+}));
+
 import { app } from "../src/app";
 
 jest.mock("../src/db", () => ({
@@ -17,6 +32,7 @@ import { prisma } from "../src/db";
 
 describe("GET /api/players", () => {
   beforeEach(() => {
+    mockUser = null;
     jest.spyOn(console, "error").mockImplementation(() => {});
   });
   afterEach(() => {
@@ -32,34 +48,14 @@ describe("GET /api/players", () => {
   });
 
   it("returns 403 for non-scout role", async () => {
-    // Mock auth middleware to set role to "player"
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "player", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => {
-        if (req.user?.role !== "scout" && req.user?.role !== "admin") {
-          return res.status(403).json({ error: "Forbidden - insufficient role" });
-        }
-        next();
-      }),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "player", jti: "test-jti" };
 
     const res = await request(app).get("/api/players");
     expect(res.status).toBe(403);
   });
 
   it("returns 400 for invalid region code", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -74,14 +70,7 @@ describe("GET /api/players", () => {
   });
 
   it("returns 400 for invalid position code", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -96,14 +85,7 @@ describe("GET /api/players", () => {
   });
 
   it("returns 400 for invalid minLevel", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -118,14 +100,7 @@ describe("GET /api/players", () => {
   });
 
   it("returns paginated players for authenticated scout", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -172,14 +147,7 @@ describe("GET /api/players", () => {
   });
 
   it("applies tier visibility - wallet omitted for under-tier scouts", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     // Basic tier scout - can only see Level 1+
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
@@ -212,14 +180,7 @@ describe("GET /api/players", () => {
   });
 
   it("excludes deactivated players", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -258,14 +219,7 @@ describe("GET /api/players", () => {
   });
 
   it("respects limit parameter", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -286,14 +240,7 @@ describe("GET /api/players", () => {
   });
 
   it("caps limit at 50", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-      requireRole: jest.fn(() => (req: any, res: any, next: any) => next()),
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
       scout: mockScoutWallet,
@@ -316,6 +263,7 @@ describe("GET /api/players", () => {
 
 describe("GET /api/players/:playerId", () => {
   beforeEach(() => {
+    mockUser = null;
     jest.spyOn(console, "error").mockImplementation(() => {});
   });
   afterEach(() => {
@@ -332,13 +280,7 @@ describe("GET /api/players/:playerId", () => {
   });
 
   it("returns 400 for invalid player ID", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     const res = await request(app).get("/api/players/invalid");
     expect(res.status).toBe(400);
@@ -346,13 +288,7 @@ describe("GET /api/players/:playerId", () => {
   });
 
   it("returns 404 for non-existent player", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.player.findUnique as jest.Mock).mockResolvedValue(null);
 
@@ -362,13 +298,7 @@ describe("GET /api/players/:playerId", () => {
   });
 
   it("returns 404 for deactivated player", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     (prisma.player.findUnique as jest.Mock).mockResolvedValue({
       playerId: BigInt(1),
@@ -389,13 +319,7 @@ describe("GET /api/players/:playerId", () => {
   });
 
   it("returns full data for the player themselves", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockPlayerWallet, role: "player", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-    }));
+    mockUser = { sub: mockPlayerWallet, role: "player", jti: "test-jti" };
 
     const mockPlayer = {
       playerId: BigInt(1),
@@ -421,13 +345,7 @@ describe("GET /api/players/:playerId", () => {
   });
 
   it("applies tier visibility for scouts", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-    }));
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     // Basic tier scout
     (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
@@ -455,18 +373,12 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/1");
     expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty("wallet");
     expect(res.body.wallet).toBeUndefined(); // Basic cannot see Level 2 wallet
+    expect(res.body.ipfsHashes).toBeUndefined();
   });
 
   it("returns full data for admins", async () => {
-    const mockRequireAuth = (req: any, res: any, next: any) => {
-      req.user = { sub: "GADMIN...", role: "admin", jti: "test-jti" };
-      next();
-    };
-    jest.mock("../src/middleware/auth", () => ({
-      requireAuth: mockRequireAuth,
-    }));
+    mockUser = { sub: "GADMIN...", role: "admin", jti: "test-jti" };
 
     const mockPlayer = {
       playerId: BigInt(1),

@@ -31,7 +31,7 @@ logout/revocation clears the relevant cache entries immediately. Tokens issued
 before session support have no `sid` and remain governed by their `jti` until
 their existing expiry (new access tokens expire within 15 minutes).
 
-Apply `migrations/008_session_management.sql` before running the API and keep
+Apply `migrations/018_session_management.sql` before running the API and keep
 the Prisma schema synchronized with the database.
 Run `npm run check:auth-schema` with `DATABASE_URL` configured to check for
 missing session tables, columns, or the refresh-token foreign key.

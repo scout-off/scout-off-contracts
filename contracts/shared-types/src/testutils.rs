@@ -98,7 +98,8 @@ pub enum StubPlayerStatus {
     Deactivated,
 }
 
-/// Registration peer that reports every player as `Active`. Wire it into
+/// Registration peer that reports every player as `Active` and authorises
+/// erasure for every player. Wire it into
 /// verification (`set_registration_contract`) in tests that commit milestones
 /// but are not about registration itself: since #1622 verification fails
 /// closed with `RegistrationNotConfigured` when no registration is wired.
@@ -118,6 +119,14 @@ impl ActiveRegistryStub {
     pub fn get_player_status(_env: Env, _player_id: u64) -> StubPlayerStatus {
         StubPlayerStatus::Active
     }
+    /// Every player is treated as pending erasure, so `purge_player_data`
+    /// tests can run without a full registration deregistration (#1807).
+    pub fn is_erasure_authorized(_env: Env, _player_id: u64) -> bool {
+        true
+    }
+
+    /// Accepts the level sync that progress pushes after every level change.
+    pub fn set_player_level(_env: Env, _player_id: u64, _level: crate::ProgressLevel) {}
 }
 
 /// Deploy an [`ActiveRegistryStub`].

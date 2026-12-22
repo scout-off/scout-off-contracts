@@ -18,7 +18,7 @@ use scoutchain_verification::{
     DataKey, VerificationContract, VerificationContractClient, VerificationError,
 };
 use soroban_sdk::{
-    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke},
     Address, Env, IntoVal, Symbol,
 };
 

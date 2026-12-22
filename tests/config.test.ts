@@ -29,6 +29,9 @@ const VALID_MIGRATION = {
   STELLAR_NETWORK: "testnet",
 };
 
+/** Alias used by the issuer/audience/admin tests below. */
+const VALID = VALID_ASYMMETRIC;
+
 const VALID_ADMIN_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
 describe("loadConfig", () => {
@@ -236,6 +239,83 @@ describe("loadConfig", () => {
         })
       ).toThrow(/must be a hostname/);
     });
+  });
+
+  describe("rate-limit and cleanup variables", () => {
+    const INT_VARS = [
+      ["GET_AUTH_IP_LIMIT", "getAuthIpLimit", 10, 1, 10000],
+      ["GET_AUTH_ACCOUNT_LIMIT", "getAuthAccountLimit", 5, 1, 10000],
+      ["POST_AUTH_IP_LIMIT", "postAuthIpLimit", 20, 1, 10000],
+      ["POST_AUTH_REFRESH_IP_LIMIT", "postAuthRefreshIpLimit", 10, 1, 10000],
+      ["ADMIN_IP_LIMIT", "adminIpLimit", 10, 1, 10000],
+      ["MAX_UNCONSUMED_CHALLENGES_PER_ACCOUNT", "maxUnconsumedChallengesPerAccount", 5, 1, 100],
+      ["CLEANUP_INTERVAL_SECONDS", "cleanupIntervalSeconds", 300, 0, 86400],
+    ] as const;
+
+    it.each(INT_VARS)("defaults %s when unset", (_name, key, def) => {
+      expect(loadConfig(VALID)[key]).toBe(def);
+    });
+
+    it.each(INT_VARS)("defaults %s when blank", (name, key, def) => {
+      expect(loadConfig({ ...VALID, [name]: "  " })[key]).toBe(def);
+    });
+
+    it.each(INT_VARS)("accepts the bounds of %s", (name, key, _def, min, max) => {
+      expect(loadConfig({ ...VALID, [name]: String(min) })[key]).toBe(min);
+      expect(loadConfig({ ...VALID, [name]: String(max) })[key]).toBe(max);
+    });
+
+    describe.each(INT_VARS)("%s", (name, _key, _def, min, max) => {
+      it.each(["abc", "-1", "1.5", "10abc", "1e3", String(max + 1)])(
+        "rejects %p",
+        (value) => {
+          expect(() => loadConfig({ ...VALID, [name]: value })).toThrow(
+            new RegExp(`${name} must be an integer between ${min} and ${max}`)
+          );
+        }
+      );
+    });
+
+    it.each(INT_VARS.filter(([, , , min]) => min === 1))("rejects 0 for %s", (name) => {
+      expect(() => loadConfig({ ...VALID, [name]: "0" })).toThrow(
+        new RegExp(`${name} must be an integer`)
+      );
+    });
+
+    it("keeps CLEANUP_INTERVAL_SECONDS=0 meaning disabled", () => {
+      expect(loadConfig({ ...VALID, CLEANUP_INTERVAL_SECONDS: "0" }).cleanupIntervalSeconds).toBe(0);
+    });
+
+    it("reports every invalid variable in one error", () => {
+      let message = "";
+      try {
+        loadConfig({
+          ...VALID,
+          GET_AUTH_IP_LIMIT: "abc",
+          ADMIN_IP_LIMIT: "-1",
+          CLEANUP_INTERVAL_SECONDS: "abc",
+        });
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).toMatch(/^Invalid environment configuration:/);
+      expect(message).toContain("GET_AUTH_IP_LIMIT must be an integer");
+      expect(message).toContain("ADMIN_IP_LIMIT must be an integer");
+      expect(message).toContain("CLEANUP_INTERVAL_SECONDS must be an integer");
+    });
+  });
+});
+
+describe("accessTokenTtlSeconds", () => {
+  const ORIGINAL_ENV = process.env;
+
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    delete process.env.ACCESS_TOKEN_TTL_SECONDS;
+  });
+
+  afterEach(() => {
+    process.env = ORIGINAL_ENV;
   });
 
   describe("token TTLs", () => {

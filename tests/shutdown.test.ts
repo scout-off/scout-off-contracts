@@ -1,152 +1,83 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  resetShutdownStateForTests,
+  shutdown,
+  type ClosableServer,
+} from "../src/shutdown";
 
-// We import the helper lazily inside tests after mocking dependencies where needed.
-// The helper is expected to be exported from src/server.ts as `gracefulShutdown`.
-import { gracefulShutdown } from '../src/server';
+type CloseImpl = (cb?: (err?: Error) => void) => void;
 
-type FakeServer = {
-  close: (cb?: (err?: Error) => void) => void;
-  keepAliveTimeout?: number;
-  headersTimeout?: number;
-};
-
-type FakePrisma = {
-  $disconnect: () => Promise<void>;
-};
-
-function makeFakeServer(closeImpl?: (cb?: (err?: Error) => void) => void): FakeServer {
-  return {
-    close: vi.fn(closeImpl ?? ((cb?: (err?: Error) => void) => cb && cb())),
-  };
+function makeServer(closeImpl?: CloseImpl) {
+  const close = jest.fn<void, Parameters<CloseImpl>>(
+    closeImpl ?? ((cb) => cb && cb())
+  );
+  return { server: { close } as ClosableServer, close };
 }
 
-function makeFakePrisma(disconnectImpl?: () => Promise<void>): FakePrisma {
-  return {
-    $disconnect: vi.fn(disconnectImpl ?? (() => Promise.resolve())),
-  };
+function makePrisma() {
+  const $disconnect = jest.fn(() => Promise.resolve());
+  return { prisma: { $disconnect }, $disconnect };
 }
 
-describe('gracefulShutdown', () => {
-  let exitSpy: ReturnType<typeof vi.spyOn>;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+function harness(closeImpl?: CloseImpl) {
+  const { server, close } = makeServer(closeImpl);
+  const { prisma, $disconnect } = makePrisma();
+  const exit = jest.fn<void, [number]>();
+  const logs: string[] = [];
+  const log = (message: string) => logs.push(message);
+  return { server, close, prisma, $disconnect, exit, logs, log };
+}
 
-  beforeEach(() => {
-    exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
-      // Throw to stop execution flow after exit is called, mimicking real exit.
-      throw new Error(`__EXIT__:${code ?? 0}`);
-    }) as never);
-    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+describe("shutdown", () => {
+  beforeEach(() => resetShutdownStateForTests());
+
+  it("closes the server, disconnects prisma, and exits 0 on a clean close", async () => {
+    const h = harness();
+    await shutdown({ ...h, signal: "SIGTERM" });
+
+    expect(h.close).toHaveBeenCalledTimes(1);
+    expect(h.$disconnect).toHaveBeenCalledTimes(1);
+    expect(h.exit).toHaveBeenCalledWith(0);
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+  it("logs each shutdown step", async () => {
+    const h = harness();
+    await shutdown({ ...h, signal: "SIGINT" });
 
-  it('closes the server, disconnects prisma, and exits with code 0 on clean close', async () => {
-    const server = makeFakeServer();
-    const prisma = makeFakePrisma();
-
-    await expect(
-      gracefulShutdown({ server: server as never, prisma: prisma as never, signal: 'SIGTERM' }),
-    ).rejects.toThrow('__EXIT__:0');
-
-    expect(server.close).toHaveBeenCalledTimes(1);
-    expect(prisma.$disconnect).toHaveBeenCalledTimes(1);
-    expect(exitSpy).toHaveBeenCalledWith(0);
-  });
-
-  it('logs each shutdown step', async () => {
-    const server = makeFakeServer();
-    const prisma = makeFakePrisma();
-
-    await expect(
-      gracefulShutdown({ server: server as never, prisma: prisma as never, signal: 'SIGINT' }),
-    ).rejects.toThrow('__EXIT__:0');
-
-    const logged = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    const logged = h.logs.join("\n");
     expect(logged).toMatch(/SIGINT/);
     expect(logged).toMatch(/clos/i);
     expect(logged).toMatch(/disconnect/i);
     expect(logged).toMatch(/exit/i);
   });
 
-  it('forces exit with non-zero code when server.close never completes (timeout)', async () => {
-    // close never invokes its callback -> simulates hanging in-flight requests.
-    const server = makeFakeServer(() => {
-      /* never call cb */
+  it("disconnects prisma and exits non-zero when close never completes", async () => {
+    const h = harness(() => {
+      /* never call cb: simulates hanging in-flight requests */
     });
-    const prisma = makeFakePrisma();
+    await shutdown({ ...h, signal: "SIGTERM", timeoutMs: 20 });
 
-    await expect(
-      gracefulShutdown({
-        server: server as never,
-        prisma: prisma as never,
-        signal: 'SIGTERM',
-        timeoutMs: 20,
-      }),
-    ).rejects.toThrow(/__EXIT__:(?!0$)\d+/);
-
-    expect(server.close).toHaveBeenCalledTimes(1);
-    // Documented behaviour: prisma is still disconnected even on timeout.
-    expect(prisma.$disconnect).toHaveBeenCalledTimes(1);
-    expect(exitSpy).toHaveBeenCalledTimes(1);
-    const exitCode = exitSpy.mock.calls[0][0] as number;
-    expect(exitCode).not.toBe(0);
+    expect(h.close).toHaveBeenCalledTimes(1);
+    expect(h.$disconnect).toHaveBeenCalledTimes(1);
+    expect(h.exit).toHaveBeenCalledTimes(1);
+    expect(h.exit.mock.calls[0][0]).not.toBe(0);
+    expect(h.logs.join("\n")).toMatch(/timed out/i);
   });
 
-  it('logs a timeout warning when close does not complete in time', async () => {
-    const server = makeFakeServer(() => {
-      /* never call cb */
-    });
-    const prisma = makeFakePrisma();
+  it("disconnects prisma and exits non-zero if close reports an error", async () => {
+    const h = harness((cb) => cb && cb(new Error("close failed")));
+    await shutdown({ ...h, signal: "SIGTERM" });
 
-    await expect(
-      gracefulShutdown({
-        server: server as never,
-        prisma: prisma as never,
-        signal: 'SIGTERM',
-        timeoutMs: 20,
-      }),
-    ).rejects.toThrow(/__EXIT__/);
-
-    const allLogs = [
-      ...logSpy.mock.calls.map((c) => String(c[0])),
-      ...errorSpy.mock.calls.map((c) => String(c[0])),
-    ].join('\n');
-    expect(allLogs).toMatch(/timeout|timed out/i);
+    expect(h.$disconnect).toHaveBeenCalledTimes(1);
+    expect(h.exit.mock.calls[0][0]).not.toBe(0);
   });
 
-  it('still disconnects prisma and exits non-zero if server.close reports an error', async () => {
-    const server = makeFakeServer((cb?: (err?: Error) => void) => {
-      if (cb) cb(new Error('close failed'));
-    });
-    const prisma = makeFakePrisma();
+  it("is idempotent: a second signal does not trigger a second shutdown", async () => {
+    const h = harness();
+    await shutdown({ ...h, signal: "SIGTERM" });
+    await shutdown({ ...h, signal: "SIGINT" });
 
-    await expect(
-      gracefulShutdown({ server: server as never, prisma: prisma as never, signal: 'SIGTERM' }),
-    ).rejects.toThrow(/__EXIT__:(?!0$)\d+/);
-
-    expect(prisma.$disconnect).toHaveBeenCalledTimes(1);
-    const exitCode = exitSpy.mock.calls[0][0] as number;
-    expect(exitCode).not.toBe(0);
-  });
-
-  it('is idempotent: a second signal does not trigger a second shutdown', async () => {
-    const server = makeFakeServer();
-    const prisma = makeFakePrisma();
-
-    await expect(
-      gracefulShutdown({ server: server as never, prisma: prisma as never, signal: 'SIGTERM' }),
-    ).rejects.toThrow('__EXIT__:0');
-
-    // Second invocation should be a no-op (already shutting down / exited).
-    await expect(
-      gracefulShutdown({ server: server as never, prisma: prisma as never, signal: 'SIGINT' }),
-    ).rejects.toThrow('__EXIT__:0');
-
-    expect(server.close).toHaveBeenCalledTimes(1);
-    expect(prisma.$disconnect).toHaveBeenCalledTimes(1);
+    expect(h.close).toHaveBeenCalledTimes(1);
+    expect(h.$disconnect).toHaveBeenCalledTimes(1);
+    expect(h.exit).toHaveBeenCalledTimes(1);
   });
 });

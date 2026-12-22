@@ -208,6 +208,7 @@ Implements the GDPR right-to-erasure. The `player_id` is permanently freed.
 |---|---|
 | **Auth** | Admin must sign |
 | **Errors** | `PlayerNotFound` · `NotInitialized` · `Unauthorized` |
+| **Cross-contract calls:** | progress.mark_player_erased · verification.mark_player_erased · scout_access.mark_player_erased — sets the erasure tombstone on each wired peer (see `begin_erasure`) |
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
@@ -3898,6 +3899,7 @@ back in while the returned `more` flag is `true`. See
 | **Guards** | `require_not_paused` then `require_initialized`, both before auth and before any state change |
 | **Returns** | `(next_cursor, more)` — `next_cursor` is the cursor to pass on the next call; `more` is `true` when at least one further page remains |
 | **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` |
+| **Cross-contract calls:** | registration.try_is_erasure_authorized — the purge fails with `ErasureNotAuthorized` unless registration confirms a pending (or completed) erasure. The same check runs in verification and scout_access. |
 | **Emits** | `player_data_purged` with `(player_id, next_cursor, more)` |
 
 Keys removed, by page:
@@ -5658,6 +5660,7 @@ pub struct TrialOffer {
 | 19 | `InvalidCooldown` | Cooldown value exceeds the maximum allowed (7 days) |
 | 20 | `ScoutCapReached` | `register_scout` / `admin_seed_scout` would exceed `MAX_SCOUTS` (10,000) live scouts — a hard stop (#1641) |
 | 21 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
+| 22 | `PlayerErased` | The player has been erased via `deregister_player`; all player-scoped writes are permanently blocked for this `player_id`. |
 
 ### `VerificationError` (verification contract)
 
@@ -5727,6 +5730,9 @@ pub struct TrialOffer {
 | 61 | `InvalidCooldown` | Cooldown value exceeds the maximum allowed (7 days). |
 | 62 | `RegistrationNotConfigured` | The registration contract is not wired (`set_registration_contract`); milestone commits fail closed rather than skipping the player check. |
 | 63 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
+| 65 | `InvalidPurgeCursor` | `purge_player_data` was called with a cursor other than the next expected cursor for this player. |
+| 66 | `PlayerErased` | The player has been erased via `registration.deregister_player`; all player-scoped writes are permanently blocked. |
+| 67 | `ErasureNotAuthorized` | `purge_player_data` was called but registration is not wired or did not confirm a pending erasure for the player (#1807). |
 
 ### `ProgressError` (progress contract)
 
@@ -5760,6 +5766,9 @@ pub struct TrialOffer {
 | 26 | `SeedTimestampRegression` | `admin_seed_history` entry's timestamp or ledger precedes the previous entry. |
 | 27 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
 | 28 | `HistoryRootMissing` | `verify_and_seal_root` could not find a stored Merkle root for the player during an idempotent seeding replay. The player exists but the expected root is absent, so this is not a `PlayerNotFound` condition. |
+| 29 | `InvalidPurgeCursor` | `purge_player_data` was called with a cursor other than the next expected cursor for this player. |
+| 30 | `PlayerErased` | The player has been erased via `registration.deregister_player`; all player-scoped writes are permanently blocked. |
+| 31 | `ErasureNotAuthorized` | `purge_player_data` was called but registration is not wired or did not confirm a pending erasure for the player (#1807). |
 
 ### `ScoutAccessError` (scout_access contract)
 
@@ -5824,6 +5833,10 @@ pub struct TrialOffer {
 | 52 | `PlayerDeactivated` | The target player has been deactivated by the registration admin and is no longer discoverable; contacts and trial offers are rejected without charging the scout. |
 | 53 | `PlayerNotFound` | The target player is not registered (unknown `player_id`). Closes #301. |
 | 58 | `InvalidTrialIndex` | `admin_seed_trial_offer` was called with a `trial_index` that is not exactly `TrialCounter + 1` for the target player. Mirrors progress's `InvalidHistoryIndex` for the same contiguity violation. |
+| 59 | `TrialEscrowOutstanding` | `purge_player_data` found an unexpired, non-zero `TrialEscrow` for the player; refund or expire it first. |
+| 60 | `InvalidPurgeCursor` | `purge_player_data` was called with a cursor other than the next expected cursor for this player. |
+| 61 | `PlayerErased` | The player has been erased via `registration.deregister_player`; all player-scoped writes are permanently blocked. |
+| 62 | `ErasureNotAuthorized` | `purge_player_data` was called but registration is not wired or did not confirm a pending erasure for the player (#1807). |
 
 ---
 
@@ -6189,6 +6202,49 @@ and [scout_access](#purge_player_data--scout_access). See
 [`docs/PLAYER_ERASURE.md`](PLAYER_ERASURE.md) for the end-to-end erasure
 procedure.
 
+#### `begin_erasure(player_id: u64) -> Result<(), ScoutChainError>` — registration
+
+Admin-only, idempotent. Deactivates the player and records
+`ErasurePending(player_id)`, which authorises the `purge_player_data`
+entrypoints on progress, verification and scout_access. `deregister_player`
+completes the erasure.
+
+#### `is_erasure_pending(player_id: u64) -> bool` — registration
+
+`true` once `begin_erasure` has been called and before `deregister_player`
+has completed the erasure.
+
+#### `is_erasure_authorized(player_id: u64) -> bool` — registration
+
+Check called by the purging contracts: `true` when erasure is pending or the
+player no longer exists (so purges can be re-run after deregistration).
+Purges fail with `ErasureNotAuthorized` when this returns `false`.
+
+#### `mark_player_erased(player_id: u64) -> Result<(), Error>` — verification, progress, scout_access
+
+Sets the `Erased(player_id)` tombstone. Called by
+`registration.deregister_player` after the purges; only the wired registration
+contract may call it (`require_auth` on its address). Afterwards every
+player-scoped write fails with `PlayerErased`.
+
+#### `get_xlm_token() -> Option<Address>` — scout_access
+
+The native XLM token contract configured at initialization; `None` before
+initialization. Used by the off-chain solvency monitor to query the contract's
+balance.
+
+#### `get_outstanding_escrows_page(offset: u32, limit: u32) -> (Vec<(u64, u32, i128)>, bool)` — scout_access
+
+Pages through outstanding trial escrows as `(player_id, trial_index, amount)`.
+`limit` is clamped to `1..=50`; the flag is `true` while more entries follow.
+The solvency monitor sums these to check escrow coverage.
+
+#### `get_scout_verification_history(scout_id: u64) -> Result<Vec<ScoutVerificationRecord>, ScoutChainError>` — registration
+
+Bounded, append-only history (last `MAX_SCOUT_VERIFICATION_HISTORY` entries,
+oldest first) of the scout's verification records; one snapshot is appended
+on every `verify_scout` and `unverify_scout`. `ScoutNotFound` for unknown IDs.
+
 #### `unverify_scout(scout_id, reason) -> Result<(), ScoutChainError>` — registration
 
 Admin-only revocation of a scout's verification (#1608). Sets
@@ -6200,5 +6256,201 @@ Admin-only revocation of a scout's verification (#1608). Sets
 Whether the scout registered to `wallet` is currently verified; `false` for
 unknown wallets. scout_access re-checks it for Pro/Elite contact, trial offers
 and renewal.
+
+---
+
+## Migration Replay Seed Entrypoints
+
+These admin-only entrypoints exist so a fresh contract deployment can be
+reconstructed from an old deployment's exported state (see
+[`docs/MIGRATION_GAPS.md`](MIGRATION_GAPS.md) and `scripts/replay-state.sh`).
+They mirror the `registration::admin_seed_player` / `admin_seed_scout`
+precedent.
+
+**Common rules for every `admin_seed_*` function below:**
+
+| | |
+|---|---|
+| **Auth** | Admin must sign (`require_admin`) |
+| **Migration window** | Must be open — `open_migration_window` / `close_migration_window` gate the seed surface. Calls made before the window is opened or after it is closed are rejected with `MigrationWindowClosed`. The window is one-time and permanently sealed once closed, so an admin cannot use seed functions post-launch to fabricate history. |
+| **Idempotency** | Re-running a seed call with identical input is a no-op with respect to counters and indexes (no duplicate index entries, no double-counted counters). |
+| **Conflicts** | Re-seeding an existing key with *different* data is rejected with `SeedConflict` rather than silently overwriting. |
+| **Pause** | `require_not_paused` then `require_initialized` run before auth, matching the guard-ordering convention. |
+
+---
+
+### progress
+
+#### `admin_seed_history(player_id: u64, entries: Vec<HistoryEntry>, expected_root: BytesN<32>) -> Result<u32, ProgressError>`
+
+Seed a player's progress history entries at their original indices. After
+loading all seeded `HistoryEntry` rows for the player, the contract recomputes
+the RFC 6962 Merkle root using the same `leaf_hashes` / tree-construction logic
+as `get_progress_root` and compares it against `expected_root`. If the
+recomputed root does not match, the call is **rejected** with
+`MerkleRootMismatch` and nothing is committed — giving operators a
+cryptographic proof that replay was faithful. Returns the number of entries
+newly written (0 on an idempotent re-run).
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `MerkleRootMismatch` · `SeedConflict` · `InvalidInput` · `Overflow` |
+
+```bash
+stellar contract invoke --id $PROGRESS_CONTRACT_ID \
+  -- admin_seed_history \
+  --player_id 1 \
+  --entries "$HISTORY_ENTRIES_JSON" \
+  --expected_root $EXPECTED_MERKLE_ROOT
+```
+
+#### `admin_finalize_history(player_id: u64, expected_root: BytesN<32>) -> Result<(), ProgressError>`
+
+Recompute the player's Merkle root from the currently seeded history and
+verify it against `expected_root`. Used as the closing check of a replay run
+(after all `admin_seed_history` batches) so a partial or out-of-order seed is
+caught before the migration window is closed. Rejects with
+`MerkleRootMismatch` on mismatch.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `MerkleRootMismatch` |
+
+```bash
+stellar contract invoke --id $PROGRESS_CONTRACT_ID \
+  -- admin_finalize_history \
+  --player_id 1 \
+  --expected_root $EXPECTED_MERKLE_ROOT
+```
+
+---
+
+### verification
+
+#### `admin_seed_milestone(milestone: Milestone, evidence_hash: String) -> Result<(), VerificationError>`
+
+Reconstruct a `Milestone` record together with its derived indexes:
+`EvidenceUsed(evidence_hash)`, `MilestoneCounter`, and the global milestone
+index. The `EvidenceUsed` uniqueness constraint is enforced during seeding —
+seeding the same evidence hash twice (even under a different player/milestone
+pair) is rejected with `EvidenceAlreadyUsed`. Re-seeding the identical
+milestone is an idempotent no-op; seeding a different milestone at an occupied
+key is rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `EvidenceAlreadyUsed` · `SeedConflict` · `InvalidInput` · `Overflow` |
+
+```bash
+stellar contract invoke --id $VERIFICATION_CONTRACT_ID \
+  -- admin_seed_milestone \
+  --milestone "$MILESTONE_JSON" \
+  --evidence_hash '"QmEvidenceHash"'
+```
+
+#### `admin_seed_dispute(dispute: MilestoneDispute) -> Result<(), VerificationError>`
+
+Reconstruct an in-flight `MilestoneDispute` record (including its status and
+any jury vote records present in the current schema). Idempotent on identical
+input; conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $VERIFICATION_CONTRACT_ID \
+  -- admin_seed_dispute \
+  --dispute "$DISPUTE_JSON"
+```
+
+---
+
+### scout_access
+
+#### `admin_seed_subscription(scout: Address, subscription: Subscription) -> Result<(), ScoutAccessError>`
+
+Reconstruct a scout's `Subscription` record and its derived indexes
+(`TierSubscribers`, expiry bucket, `MinExpiryBucketDay`). Idempotent on
+identical input; conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_subscription \
+  --scout $SCOUT_ADDRESS \
+  --subscription "$SUBSCRIPTION_JSON"
+```
+
+#### `admin_seed_contact(scout: Address, player_id: u64, record: ContactRecord) -> Result<(), ScoutAccessError>`
+
+Reconstruct a `ContactRecord` plus the `ScoutContacts` / `PlayerContacts`
+indexes and the corresponding `EvidenceAccessGrant`. Idempotent on identical
+input; conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_contact \
+  --scout $SCOUT_ADDRESS \
+  --player_id 1 \
+  --record "$CONTACT_RECORD_JSON"
+```
+
+#### `admin_seed_trial_offer(player_id: u64, index: u32, offer: TrialOffer) -> Result<(), ScoutAccessError>`
+
+Reconstruct a `TrialOffer` record and its `ScoutTrialOffers` index entry.
+Idempotent on identical input; conflicting re-seed rejected with
+`SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` · `InvalidInput` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_trial_offer \
+  --player_id 1 \
+  --index 1 \
+  --offer "$TRIAL_OFFER_JSON"
+```
+
+#### `admin_seed_auto_renew(scout: Address, enabled: bool) -> Result<(), ScoutAccessError>`
+
+Reconstruct a scout's `AutoRenew` flag. Idempotent on identical input;
+conflicting re-seed rejected with `SeedConflict`.
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Guards** | `require_not_paused` → `require_initialized` → migration window open → `require_admin` |
+| **Errors** | `ContractPaused` · `NotInitialized` · `Unauthorized` · `MigrationWindowClosed` · `SeedConflict` |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- admin_seed_auto_renew \
+  --scout $SCOUT_ADDRESS \
+  --enabled true
+```
 
 # END OF DOCS CONTRACT_REFERENCE.md — all sections, TOC entries, and Design Discussion items are complete and resolved.

@@ -34,8 +34,3 @@ CREATE INDEX IF NOT EXISTS idx_evidence_key_releases_player_created
     ON evidence_key_releases (player_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_evidence_key_releases_requester_created
     ON evidence_key_releases (requester_wallet, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS revoked_tokens (
-    jti         VARCHAR(256) PRIMARY KEY,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);

@@ -1,9 +1,11 @@
 //! Basic behaviour of `scout_access.purge_player_data` (issue #1891).
 //!
-//! Pins the current contract for a player with fewer than one page (50) of
-//! trial offers: refusal while an unexpired escrow exists, removal of the
-//! per-player keys once escrows are refunded, admin-only access, pause
-//! behaviour and the `PlayerDataPurged` event payload.
+//! Pins the current contract for a player with fewer than one page of trial
+//! offers: refusal while an unexpired escrow exists (#1824), removal of the
+//! per-player keys once escrows are refunded, admin-only access, erasure
+//! staying available while paused (#1823) and the `PlayerDataPurged` event
+//! payload. Purge is paged: trial offers, then one evidence-access grant page
+//! per call, with scalar keys removed on the final call (#1785).
 
 mod common;
 
@@ -130,6 +132,19 @@ fn expire_and_refund(h: &Harness) {
     assert_eq!(h.scout_access.expire_trial_offers(&10u32), 2);
 }
 
+/// Drive `purge_player_data` to completion; returns the number of calls.
+fn purge_all(h: &Harness) -> u32 {
+    let mut cursor = 0u32;
+    for calls in 1..=10u32 {
+        let (next, more) = h.scout_access.purge_player_data(&PLAYER_ID, &cursor);
+        if !more {
+            return calls;
+        }
+        cursor = next;
+    }
+    panic!("purge did not complete");
+}
+
 fn has_key(h: &Harness, key: &DataKey) -> bool {
     h.env.as_contract(&h.scout_access.address, || {
         h.env.storage().persistent().has(key)
@@ -142,7 +157,7 @@ fn purge_refused_while_unexpired_escrow_exists() {
     contact_and_log_two_offers(&h);
 
     let result = h.scout_access.try_purge_player_data(&PLAYER_ID, &0u32);
-    assert_eq!(result, Err(Ok(ScoutAccessError::TrialOfferNotFound)));
+    assert_eq!(result, Err(Ok(ScoutAccessError::TrialEscrowOutstanding)));
 
     // Nothing was touched.
     assert_eq!(h.scout_access.get_trial_count(&PLAYER_ID), 2);
@@ -156,8 +171,11 @@ fn purge_succeeds_after_escrows_are_refunded() {
     contact_and_log_two_offers(&h);
     expire_and_refund(&h);
 
+    // Page 1 removes both trial offers; the grant page follows.
     let (next_cursor, more) = h.scout_access.purge_player_data(&PLAYER_ID, &0u32);
     assert_eq!(next_cursor, 2);
+    assert!(more);
+    let (_, more) = h.scout_access.purge_player_data(&PLAYER_ID, &next_cursor);
     assert!(!more);
 
     for idx in 1..=2u32 {
@@ -169,7 +187,7 @@ fn purge_succeeds_after_escrows_are_refunded() {
 }
 
 #[test]
-fn purge_clears_player_contacts_and_grant_count_on_first_page() {
+fn purge_clears_player_contacts_and_grant_count_on_final_page() {
     let h = setup();
     contact_and_log_two_offers(&h);
     assert_eq!(h.scout_access.get_player_contacts(&PLAYER_ID).len(), 2);
@@ -177,7 +195,13 @@ fn purge_clears_player_contacts_and_grant_count_on_first_page() {
     assert!(has_key(&h, &DataKey::EvidenceAccessGrantCount(PLAYER_ID)));
     expire_and_refund(&h);
 
-    h.scout_access.purge_player_data(&PLAYER_ID, &0u32);
+    // Scalars survive the non-final page (#1785)...
+    let (cursor, more) = h.scout_access.purge_player_data(&PLAYER_ID, &0u32);
+    assert!(more);
+    assert!(has_key(&h, &DataKey::PlayerContacts(PLAYER_ID)));
+    // ...and are removed by the final one.
+    let (_, more) = h.scout_access.purge_player_data(&PLAYER_ID, &cursor);
+    assert!(!more);
 
     assert_eq!(h.scout_access.get_player_contacts(&PLAYER_ID).len(), 0);
     assert!(!has_key(&h, &DataKey::PlayerContacts(PLAYER_ID)));
@@ -210,20 +234,16 @@ fn purge_rejects_non_admin() {
 }
 
 #[test]
-fn purge_rejected_while_paused() {
+fn purge_allowed_while_paused() {
     let h = setup();
     contact_and_log_two_offers(&h);
     expire_and_refund(&h);
 
+    // Erasure is a compliance operation and stays available while paused
+    // (#1823, docs/PLAYER_ERASURE.md).
     h.scout_access.pause_contract();
-    let result = h.scout_access.try_purge_player_data(&PLAYER_ID, &0u32);
-    assert_eq!(result, Err(Ok(ScoutAccessError::ContractPaused)));
-    assert_eq!(h.scout_access.get_trial_count(&PLAYER_ID), 2);
-
-    // Works again after unpausing.
-    h.scout_access.unpause_contract();
-    let (_, more) = h.scout_access.purge_player_data(&PLAYER_ID, &0u32);
-    assert!(!more);
+    purge_all(&h);
+    assert_eq!(h.scout_access.get_trial_count(&PLAYER_ID), 0);
 }
 
 #[test]
@@ -250,14 +270,15 @@ fn purge_emits_event_with_entries_removed() {
         })
         .expect("player_data_purged must be emitted");
 
-    // PlayerContacts + EvidenceAccessGrantCount + TrialCounter (3) plus the two
-    // TrialOffer records; both escrows were already removed by the refund sweep.
+    // The first page removes the two TrialOffer records (both escrows were
+    // already removed by the refund sweep); the grant page and the scalar
+    // keys follow on the next call.
     let expected: soroban_sdk::Val = soroban_sdk::events::Event::data(
         &PlayerDataPurged {
             admin: h.admin.clone(),
             player_id: PLAYER_ID,
-            entries_removed: 5,
-            more: false,
+            entries_removed: 2,
+            more: true,
         },
         &h.env,
     );

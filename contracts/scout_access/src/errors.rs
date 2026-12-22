@@ -236,6 +236,22 @@ pub enum ScoutAccessError {
     /// The player has been erased via `registration.deregister_player`; all
     /// player-scoped writes are permanently blocked for this player_id.
     PlayerErased = 61,
+    /// `purge_player_data` was called but the registration contract is not
+    /// wired or did not confirm a pending erasure for the player (#1807).
+    ErasureNotAuthorized = 62,
+
+    // ── Migration seeding invariants (issue #1038) ──
+    /// An `admin_seed_*` entrypoint was called with data that violates a
+    /// reconstructed on-chain invariant (e.g. a contact record whose
+    /// `ScoutContacts`/`PlayerContacts` index entry is inconsistent, or a
+    /// subscription whose tier/expiry combination is impossible). The seed is
+    /// rejected and nothing is committed.
+    SeedInvariantViolation = 63,
+    /// An `admin_seed_*` entrypoint was called with a counter value that does
+    /// not match the next expected value (e.g. `TrialCounter` contiguity
+    /// violation during trial-offer replay). Mirrors progress's
+    /// `InvalidHistoryIndex`.
+    SeedCounterMismatch = 64,
 }
 
 impl AdminError for ScoutAccessError {
@@ -320,5 +336,28 @@ mod tests {
     #[test]
     fn trial_escrow_outstanding_is_code_59() {
         assert_eq!(ScoutAccessError::TrialEscrowOutstanding as u32, 59);
+    }
+
+    #[test]
+    fn seed_invariant_violation_is_code_63() {
+        assert_eq!(ScoutAccessError::SeedInvariantViolation as u32, 63);
+    }
+
+    #[test]
+    fn seed_counter_mismatch_is_code_64() {
+        assert_eq!(ScoutAccessError::SeedCounterMismatch as u32, 64);
+    }
+
+    #[test]
+    fn migration_seed_error_codes_are_stable() {
+        assert_eq!(ScoutAccessError::MigrationNotActive as u32, 29);
+        assert_eq!(ScoutAccessError::SubscriptionAlreadyExists as u32, 30);
+        assert_eq!(ScoutAccessError::ContactAlreadyExists as u32, 31);
+        assert_eq!(ScoutAccessError::TrialOfferAlreadyExists as u32, 32);
+        assert_eq!(ScoutAccessError::AutoRenewAlreadyExists as u32, 33);
+        assert_eq!(ScoutAccessError::FeeConfigHistoryAlreadyExists as u32, 34);
+        assert_eq!(ScoutAccessError::SubscriptionRecordEvicted as u32, 35);
+        assert_eq!(ScoutAccessError::MigrationWindowSealed as u32, 45);
+        assert_eq!(ScoutAccessError::InvalidTrialIndex as u32, 58);
     }
 }

@@ -7,7 +7,7 @@
 //! 4. A replaced proposal cannot be accepted by the old proposed address.
 
 use scoutchain_registration::{RegistrationContract, RegistrationContractClient};
-use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
+use soroban_sdk::testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke};
 use soroban_sdk::{vec, Address, Env, Symbol, Val, Vec};
 
 struct Harness {
@@ -168,14 +168,9 @@ fn test_transfer_admin_only_proposes() {
     let third = Address::generate(&h.env);
     propose(&h, &third);
 
-    // The pending admin is the one proposed via transfer_admin.
-    auth(
-        &h.env,
-        &new_admin,
-        &h.contract_id,
-        "accept_admin",
-        vec![&h.env],
-    );
+    // The latest proposal replaces the pending admin, and the original admin
+    // was still able to make it.
+    auth(&h.env, &third, &h.contract_id, "accept_admin", vec![&h.env]);
     let result = h.client.try_accept_admin();
     assert!(result.is_ok());
 }
@@ -194,14 +189,8 @@ fn test_transfer_admin_requires_accept() {
     let third = Address::generate(&h.env);
     propose(&h, &third);
 
-    // With the pending admin's auth, accept_admin succeeds.
-    auth(
-        &h.env,
-        &new_admin,
-        &h.contract_id,
-        "accept_admin",
-        vec![&h.env],
-    );
+    // The latest proposal (`third`) is now pending; it can accept.
+    auth(&h.env, &third, &h.contract_id, "accept_admin", vec![&h.env]);
     let result2 = h.client.try_accept_admin();
     assert!(result2.is_ok());
 }
@@ -236,13 +225,12 @@ fn test_transfer_admin_emits_propose_event() {
     propose(&h2, &new_admin2);
     let propose_events = h2.env.events().all();
 
+    let transfer_events = transfer_events.events();
+    let propose_events = propose_events.events();
     assert_eq!(transfer_events.len(), propose_events.len());
-    for i in 0..transfer_events.len() {
-        let (t_contract, t_topics, t_data) = transfer_events.get(i).unwrap();
-        let (p_contract, p_topics, p_data) = propose_events.get(i).unwrap();
-        assert_eq!(t_contract, p_contract);
-        assert_eq!(t_topics, p_topics);
-        assert_eq!(t_data, p_data);
+    for (t, p) in transfer_events.iter().zip(propose_events.iter()) {
+        assert_eq!(t.contract_id, p.contract_id);
+        assert_eq!(t.body, p.body);
     }
 }
 

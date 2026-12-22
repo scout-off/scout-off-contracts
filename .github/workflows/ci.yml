@@ -129,6 +129,13 @@ jobs:
     env:
       DATABASE_URL: postgresql://scoutchain:scoutchain@localhost:5432/scoutchain_test
       JWT_SECRET: ci-test-secret-do-not-use-in-production
+      # Test-only auth config so dist/config.js validates in the start-path
+      # check (same values as tests/setupEnv.ts; never used in production).
+      JWT_ALLOW_HS256_MIGRATION: "true"
+      SEP10_SIGNING_SECRET: SCQAXBYFEN4M237TXXDUHGDHAGOO4M5E65RWCGCL5NXGCNK57CNRZF5M
+      HOME_DOMAIN: scoutchain.test
+      WEB_AUTH_DOMAIN: auth.scoutchain.test
+      STELLAR_NETWORK: testnet
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -3,7 +3,7 @@ import jwt from "jsonwebtoken";
 import request from "supertest";
 import { Keypair } from "@stellar/stellar-base";
 import sodium from "libsodium-wrappers";
-import { createApp } from "../src/app";
+import { createApp } from "../src/evidenceApp";
 import type { EvidenceDatabase } from "../src/routes/evidence";
 import {
   decryptEvidenceDataKey,

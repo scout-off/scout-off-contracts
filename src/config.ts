@@ -63,6 +63,10 @@ export const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 
+const MAX_RATE_LIMIT = 10_000;
+const MAX_UNCONSUMED_CHALLENGES = 100;
+const MAX_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60; // 24 hours
+
 /**
  * Validate and parse the backend's environment variables.
  *
@@ -123,13 +127,47 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
   const trustProxy = env.TRUST_PROXY?.trim()?.toLowerCase() === "true";
   
-  const getAuthIpLimit = parseInt(env.GET_AUTH_IP_LIMIT || "10", 10);
-  const getAuthAccountLimit = parseInt(env.GET_AUTH_ACCOUNT_LIMIT || "5", 10);
-  const postAuthIpLimit = parseInt(env.POST_AUTH_IP_LIMIT || "20", 10);
-  const postAuthRefreshIpLimit = parseInt(env.POST_AUTH_REFRESH_IP_LIMIT || "10", 10);
-  const adminIpLimit = parseInt(env.ADMIN_IP_LIMIT || "10", 10);
-  const maxUnconsumedChallengesPerAccount = parseInt(env.MAX_UNCONSUMED_CHALLENGES_PER_ACCOUNT || "5", 10);
-  const cleanupIntervalSeconds = parseInt(env.CLEANUP_INTERVAL_SECONDS || "300", 10); // 5 minutes default
+  /**
+   * Parse a non-negative integer variable within [min, max].
+   *
+   * Unset or blank values use `def`. Anything that is not a plain run of
+   * digits (e.g. "abc", "-1", "1.5") or falls outside the bounds is reported
+   * in `errors` so the server refuses to start; `def` is returned only so
+   * parsing can continue and collect the remaining errors.
+   */
+  const intVar = (name: string, def: number, min: number, max: number): number => {
+    const raw = env[name]?.trim();
+    if (!raw) return def;
+    if (!/^\d+$/.test(raw)) {
+      errors.push(`${name} must be an integer between ${min} and ${max}`);
+      return def;
+    }
+    const value = Number(raw);
+    if (value < min || value > max) {
+      errors.push(`${name} must be an integer between ${min} and ${max}`);
+      return def;
+    }
+    return value;
+  };
+
+  const getAuthIpLimit = intVar("GET_AUTH_IP_LIMIT", 10, 1, MAX_RATE_LIMIT);
+  const getAuthAccountLimit = intVar("GET_AUTH_ACCOUNT_LIMIT", 5, 1, MAX_RATE_LIMIT);
+  const postAuthIpLimit = intVar("POST_AUTH_IP_LIMIT", 20, 1, MAX_RATE_LIMIT);
+  const postAuthRefreshIpLimit = intVar("POST_AUTH_REFRESH_IP_LIMIT", 10, 1, MAX_RATE_LIMIT);
+  const adminIpLimit = intVar("ADMIN_IP_LIMIT", 10, 1, MAX_RATE_LIMIT);
+  const maxUnconsumedChallengesPerAccount = intVar(
+    "MAX_UNCONSUMED_CHALLENGES_PER_ACCOUNT",
+    5,
+    1,
+    MAX_UNCONSUMED_CHALLENGES,
+  );
+  // 0 disables the cleanup job; default is 5 minutes.
+  const cleanupIntervalSeconds = intVar(
+    "CLEANUP_INTERVAL_SECONDS",
+    300,
+    0,
+    MAX_CLEANUP_INTERVAL_SECONDS,
+  );
 
   const network = env.STELLAR_NETWORK?.trim() || "testnet";
   const networkIsSupported = (SUPPORTED_NETWORKS as readonly string[]).includes(network);
@@ -313,17 +351,3 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 }
 
 export const config = loadConfig();
-
-/**
- * Single verification path for backend-issued JWTs.
- *
- * Enforces the HS256 algorithm plus the configured `iss` and `aud` claims so
- * tokens minted by any other service sharing JWT_SECRET are rejected.
- */
-export function verifyJwt(token: string): JwtPayload {
-  return jwt.verify(token, config.jwtSecret, {
-    algorithms: ["HS256"],
-    issuer: config.jwtIssuer,
-    audience: config.jwtAudience,
-  }) as JwtPayload;
-}

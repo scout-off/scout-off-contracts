@@ -277,7 +277,15 @@ fn test_erasure_blocks_on_outstanding_escrow() {
     // Advance time past escrow expiry.
     env.ledger().with_mut(|l| l.timestamp += 7_200);
 
-    // Now the escrow is expired — purge should succeed.
-    let (_, more) = h.scout_access.purge_player_data(&player_id, &0u32);
-    assert!(!more, "purge should complete after escrow expired");
+    // Now the escrow is expired — purge should succeed. It is paged (trial
+    // offers, then evidence-access grants), so drive it to completion.
+    let mut cursor = 0u32;
+    for _ in 0..10 {
+        let (next, more) = h.scout_access.purge_player_data(&player_id, &cursor);
+        if !more {
+            return;
+        }
+        cursor = next;
+    }
+    panic!("purge should complete after escrow expired");
 }

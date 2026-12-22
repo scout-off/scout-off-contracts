@@ -834,16 +834,16 @@ fn test_admin_rescue_orphan_trial_escrow_rejects_self_recipient() {
     });
 
     let contract_addr = h.scout_access.address.clone();
-    let result = h.scout_access.try_admin_rescue_orphan_trial_escrow(
-        &player_id,
-        &index,
-        &contract_addr,
-    );
+    let result =
+        h.scout_access
+            .try_admin_rescue_orphan_trial_escrow(&player_id, &index, &contract_addr);
     assert_eq!(result, Err(Ok(ScoutAccessError::InvalidInput)));
 
     // The escrow record must still be present.
     assert!(
-        h.scout_access.get_trial_escrow(&player_id, &index).is_some(),
+        h.scout_access
+            .get_trial_escrow(&player_id, &index)
+            .is_some(),
         "escrow record must not be removed when rescue is rejected"
     );
 
@@ -889,7 +889,9 @@ fn test_admin_rescue_orphan_trial_escrow_clears_state() {
         "trial_escrow_orphan_rescued event must be emitted"
     );
     assert!(
-        h.scout_access.get_trial_escrow(&player_id, &index).is_none(),
+        h.scout_access
+            .get_trial_escrow(&player_id, &index)
+            .is_none(),
         "escrow record must be removed after a successful rescue"
     );
 
@@ -939,7 +941,7 @@ fn test_purge_player_data_blocked_by_outstanding_trial_escrow() {
     log_offer(&h, &scout, player_id, CID_1, CID_2);
 
     // Escrow is still active: purge must refuse with the dedicated error.
-    let blocked = h.scout_access.try_purge_player_data(&player_id);
+    let blocked = h.scout_access.try_purge_player_data(&player_id, &0u32);
     assert_eq!(
         blocked,
         Err(Ok(ScoutAccessError::TrialEscrowOutstanding)),
@@ -950,10 +952,16 @@ fn test_purge_player_data_blocked_by_outstanding_trial_escrow() {
     h.env.ledger().with_mut(|l| l.timestamp += EXPIRY_SECS + 1);
     h.scout_access.expire_trial_offers(&20u32);
 
-    let purged = h.scout_access.try_purge_player_data(&player_id);
-    assert_eq!(
-        purged,
-        Ok(Ok(())),
-        "purge must succeed once the escrow has expired and been refunded"
-    );
+    // Purge is paged (trial offers, then evidence-access grants).
+    let mut cursor = 0u32;
+    loop {
+        let purged = h.scout_access.try_purge_player_data(&player_id, &cursor);
+        let Ok(Ok((next, more))) = purged else {
+            panic!("purge must succeed once the escrow has expired and been refunded: {purged:?}");
+        };
+        if !more {
+            break;
+        }
+        cursor = next;
+    }
 }

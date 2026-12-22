@@ -201,7 +201,7 @@ fn test_set_registration_contract_rejects_wrong_contract_kind() {
     let result = progress.try_set_registration_contract(&ver_id);
 
     assert!(
-        matches!(result, Err(Ok(ProgressError::InvalidContractKind))),
+        matches!(result, Err(Ok(ProgressError::InvalidPeerContract))),
         "set_registration_contract must reject a verification contract: {result:?}"
     );
 

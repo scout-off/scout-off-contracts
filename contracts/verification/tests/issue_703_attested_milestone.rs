@@ -473,8 +473,8 @@ fn get_attestation_key_returns_none_for_validator_without_key() {
     );
 
     assert_eq!(
-        client.get_attestation_key(&validator),
-        None,
+        client.try_get_attestation_key(&validator),
+        Err(Ok(VerificationError::AttestationKeyNotFound)),
         "a validator that never registered a key must return None"
     );
 }
@@ -488,7 +488,7 @@ fn get_attestation_key_returns_registered_key() {
 
     assert_eq!(
         client.get_attestation_key(&validator),
-        Some(pubkey_bytesn(&env, &sk)),
+        pubkey_bytesn(&env, &sk),
         "the view must return the registered ed25519 key bytes"
     );
 }
@@ -502,14 +502,14 @@ fn get_attestation_key_returns_new_key_after_reregistration() {
     register_validator_with_key(&env, &client, &validator, &old_sk);
     assert_eq!(
         client.get_attestation_key(&validator),
-        Some(pubkey_bytesn(&env, &old_sk))
+        pubkey_bytesn(&env, &old_sk)
     );
 
     client.register_attestation_key(&validator, &pubkey_bytesn(&env, &new_sk));
 
     assert_eq!(
         client.get_attestation_key(&validator),
-        Some(pubkey_bytesn(&env, &new_sk)),
+        pubkey_bytesn(&env, &new_sk),
         "re-registration must replace the previously stored key"
     );
 }
@@ -520,8 +520,8 @@ fn get_attestation_key_returns_none_for_unknown_wallet() {
     let unknown = Address::generate(&env);
 
     assert_eq!(
-        client.get_attestation_key(&unknown),
-        None,
+        client.try_get_attestation_key(&unknown),
+        Err(Ok(VerificationError::AttestationKeyNotFound)),
         "an unknown wallet must return None"
     );
 }

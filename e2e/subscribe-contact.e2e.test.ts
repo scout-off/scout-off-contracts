@@ -13,6 +13,7 @@
  *   8. Scout calls pay_to_contact successfully.
  *   9. Assert on-chain state via backend /api/tokens/me (role check).
  *
+ * Opt-in: set E2E_ONCHAIN=1 (needs built bindings and a running indexer).
  * Requires the local stack (scripts/dev-up.sh) to be running and .env.contracts
  * to be populated. Self-skips if the backend or RPC is not reachable, or if
  * .env.contracts is not present.
@@ -38,9 +39,26 @@ function loadEnvContracts(): Record<string, string> | null {
   return env;
 }
 
+// The generated @scoutchain/bindings-* packages are not built in the default
+// E2E job, and the role assertions need the indexer to have ingested the
+// on-chain registrations. Opt in explicitly once both are available.
+const ONCHAIN_ENABLED = process.env.E2E_ONCHAIN === "1";
+
+/** Load a generated binding package at runtime (non-literal so tsc does not
+ * require it to be installed when the suite is skipped). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function loadBinding(name: string): Promise<any> {
+  return import(name);
+}
+
 let skipAll = false;
 
 beforeAll(async () => {
+  if (!ONCHAIN_ENABLED) {
+    console.warn("E2E: E2E_ONCHAIN!=1 — skipping subscribe-contact suite.");
+    skipAll = true;
+    return;
+  }
   if (!(await isBackendReachable())) {
     console.warn("E2E: backend not reachable — skipping subscribe-contact suite.");
     skipAll = true;
@@ -82,7 +100,7 @@ describe("register → subscribe → pay_to_contact flow", () => {
   });
 
   maybeIt("registers the player on-chain via registration contract", async () => {
-    const { Client } = await import("@scoutchain/bindings-registration");
+    const { Client } = await loadBinding("@scoutchain/bindings-registration");
     const client = new (Client as new (opts: object) => {
       register_player: (args: { wallet: string; metadata_uri: string }) => Promise<unknown>;
     })({
@@ -104,7 +122,7 @@ describe("register → subscribe → pay_to_contact flow", () => {
   });
 
   maybeIt("registers the scout on-chain via registration contract", async () => {
-    const { Client } = await import("@scoutchain/bindings-registration");
+    const { Client } = await loadBinding("@scoutchain/bindings-registration");
     const client = new (Client as new (opts: object) => {
       register_scout: (args: { wallet: string; metadata_uri: string }) => Promise<unknown>;
     })({
@@ -126,7 +144,7 @@ describe("register → subscribe → pay_to_contact flow", () => {
   });
 
   maybeIt("subscribes the scout to Basic tier", async () => {
-    const { Client } = await import("@scoutchain/bindings-scout-access");
+    const { Client } = await loadBinding("@scoutchain/bindings-scout-access");
     const client = new (Client as new (opts: object) => {
       subscribe: (args: { scout: string; tier: unknown }) => Promise<unknown>;
     })({
@@ -148,7 +166,7 @@ describe("register → subscribe → pay_to_contact flow", () => {
   });
 
   maybeIt("pay_to_contact on Basic tier fails with TierNotPermitted (or similar)", async () => {
-    const { Client } = await import("@scoutchain/bindings-scout-access");
+    const { Client } = await loadBinding("@scoutchain/bindings-scout-access");
     const client = new (Client as new (opts: object) => {
       pay_to_contact: (args: { scout: string; player_id: bigint }) => Promise<unknown>;
     })({

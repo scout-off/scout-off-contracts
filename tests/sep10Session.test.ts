@@ -25,6 +25,18 @@ function table(store: Map<string, any>, key: string) {
       return data;
     },
     findUnique: async ({ where }: any) => store.get(where[key]) ?? null,
+    findMany: async ({ where }: any) =>
+      [...store.values()].filter((row) => matches(row, where)),
+    deleteMany: async ({ where }: any) => {
+      let count = 0;
+      for (const [k, row] of store) {
+        if (matches(row, where)) {
+          store.delete(k);
+          count++;
+        }
+      }
+      return { count };
+    },
     updateMany: async ({ where, data }: any) => {
       let count = 0;
       for (const row of store.values()) {
@@ -42,7 +54,7 @@ jest.mock("../src/db", () => ({
   prisma: {
     sep10Challenge: table(db.challenges, "hash"),
     refreshToken: table(db.refresh, "tokenHash"),
-    revokedToken: { findFirst: async () => null },
+    revokedToken: { findUnique: async () => null },
     admin: { findUnique: async () => null },
     validator: {
       findUnique: async ({ where }: any) => db.validators.get(where.wallet) ?? null,
@@ -134,6 +146,7 @@ describe("session tokens", () => {
   });
 
   it("reports the refresh token's lifetime alongside the access token", async () => {
+    db.validators.set(client.publicKey(), { wallet: client.publicKey(), active: true });
     const res = await login(sign(await getChallenge())).expect(200);
 
     expect(typeof res.body.refreshExpiresIn).toBe("number");
@@ -143,6 +156,7 @@ describe("session tokens", () => {
 
   it("reflects a configured refresh-token lifetime", async () => {
     process.env.REFRESH_TOKEN_TTL_SECONDS = "120";
+    db.validators.set(client.publicKey(), { wallet: client.publicKey(), active: true });
     try {
       const res = await login(sign(await getChallenge())).expect(200);
       expect(res.body.refreshExpiresIn).toBe(120);
@@ -173,7 +187,8 @@ describe("session tokens", () => {
       .expect(200);
     expect((jwt.decode(refreshed.body.token) as any).role).toBe("unknown");
     expect(refreshed.body.refreshToken).not.toBe(first.body.refreshToken);
-    expect(refreshed.body.refreshExpiresIn).toBe(604800);
+    // Downgraded to `unknown`, so the short unknown-role refresh TTL applies (#1821).
+    expect(refreshed.body.refreshExpiresIn).toBe(3600);
 
     // The rotated-out token cannot be used again.
     await request(app)

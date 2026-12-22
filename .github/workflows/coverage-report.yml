@@ -86,8 +86,10 @@ jobs:
         with:
           node-version: "20"
           cache: npm
+          # package-lock.json is gitignored (only package.json is tracked).
+          cache-dependency-path: package.json
 
-      - run: npm ci
+      - run: npm install --no-audit --no-fund
 
       - name: Run jest with coverage and thresholds
         run: npx jest --config jest.coverage.config.js --coverage --coverageReporters=text-summary --coverageReporters=lcov --coverageReporters=json-summary | tee coverage-summary.txt

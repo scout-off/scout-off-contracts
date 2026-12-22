@@ -77,6 +77,7 @@ export async function updateProfile(params: UpdateProfileParams): Promise<Update
   const client = new RegistrationClient({
     ...networks[network],
     rpcUrl,
+    allowHttp: rpcUrl.startsWith("http://"),
     publicKey,
     signTransaction,
   });

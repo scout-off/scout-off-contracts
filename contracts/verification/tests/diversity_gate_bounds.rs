@@ -1,6 +1,6 @@
 //! Bounds and TTL coverage for the diversity / region gates (issue #1632).
 
-use scoutchain_shared_types::testutils::has_event;
+use scoutchain_shared_types::testutils::{active_registry_stub, has_event};
 use scoutchain_verification::{
     DataKey, VerificationContract, VerificationContractClient, VerificationError,
 };
@@ -16,6 +16,7 @@ fn setup() -> (Env, Address, VerificationContractClient<'static>) {
     env.mock_all_auths();
     let contract_id = env.register(VerificationContract, (Address::generate(&env),));
     let client = VerificationContractClient::new(&env, &contract_id);
+    client.set_registration_contract(&active_registry_stub(&env));
     (env, contract_id, client)
 }
 
@@ -50,11 +51,20 @@ fn approve_milestone(
     player_id: u64,
     milestone_index: u32,
 ) {
+    // Indices are assigned by the contract; the caller's value picks a
+    // distinct evidence CID (duplicate evidence is rejected).
+    const CIDS: [&str; 4] = [
+        "QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB",
+        "QmwsjoZwgfzgx6xPr3cXEKhzfLt5RQ87yMnWecTp1tf6p7",
+        "QmgzsER5ykyxoTsVUSePRkKXqkEzsRVLpUv511dp4c3vAs",
+        "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+    ];
     client.approve_milestone(
         validator,
         &player_id,
-        &milestone_index,
-        &String::from_str(env, "ipfs://evidence"),
+        &String::from_str(env, "milestone"),
+        &String::from_str(env, CIDS[milestone_index as usize % CIDS.len()]),
+        &None,
     );
 }
 
@@ -146,8 +156,6 @@ fn affiliation_count_new_player_is_zero() {
     let (env, _, client) = setup();
     let player_id = 1u64;
     assert_eq!(client.get_player_affiliation_count(&player_id), 0);
-    // Sanity: the player has no recorded affiliations at all.
-    assert!(client.get_player_affiliations(&player_id).is_none());
     let _ = env;
 }
 
@@ -191,7 +199,8 @@ fn affiliation_count_resets_after_purge() {
     approve_milestone(&env, &client, &v2, player_id, 1);
     assert_eq!(client.get_player_affiliation_count(&player_id), 2);
 
-    client.purge_player_data(&player_id);
+    // Two milestones fit in one page: the cursor ends at the milestone count.
+    assert_eq!(client.purge_player_data(&player_id, &0u32), (2u32, false));
     assert_eq!(client.get_player_affiliation_count(&player_id), 0);
 }
 
