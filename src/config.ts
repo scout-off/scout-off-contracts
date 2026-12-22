@@ -41,6 +41,7 @@ export interface Config {
   adminIpLimit: number;
   maxUnconsumedChallengesPerAccount: number;
   cleanupIntervalSeconds: number;
+  cleanupEnabled: boolean;
 }
 
 export interface JwtPayload {
@@ -125,6 +126,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const adminIpLimit = parseInt(env.ADMIN_IP_LIMIT || "10", 10);
   const maxUnconsumedChallengesPerAccount = parseInt(env.MAX_UNCONSUMED_CHALLENGES_PER_ACCOUNT || "5", 10);
   const cleanupIntervalSeconds = parseInt(env.CLEANUP_INTERVAL_SECONDS || "300", 10); // 5 minutes default
+  const cleanupEnabled = env.CLEANUP_ENABLED?.trim()?.toLowerCase() === "true";
 
   const network = env.STELLAR_NETWORK?.trim() || "testnet";
   const networkIsSupported = (SUPPORTED_NETWORKS as readonly string[]).includes(network);
@@ -268,6 +270,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminIpLimit,
     maxUnconsumedChallengesPerAccount,
     cleanupIntervalSeconds,
+    cleanupEnabled,
     unknownRefreshTokenTtlSeconds,
   };
 }

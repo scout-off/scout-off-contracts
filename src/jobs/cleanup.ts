@@ -1,4 +1,4 @@
-import { prisma } from "../db";
+import { prisma as defaultPrisma } from "../db";
 import { config } from "../config";
 
 /**
@@ -8,77 +8,153 @@ import { config } from "../config";
 const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 
 /**
- * Cleanup policy intervals (in days/seconds)
+ * Cleanup policy intervals (in days), per migrations/016_cleanup_jobs.sql.
  */
 const CHALLENGE_CLEANUP_DAYS = 1;
 const REFRESH_TOKEN_CLEANUP_DAYS = 1;
-const REFRESH_TOKEN_REVOKED_CLEANUP_DAYS = 1;
+
+/** Rows deleted per batch; keeps each DELETE statement short. */
+const CLEANUP_BATCH_SIZE = 500;
+
+/** Minimal Prisma surface the cleanup job needs (keeps it unit-testable). */
+export interface CleanupPrisma {
+  sep10Challenge: {
+    findMany(args: {
+      where: { expiresAt: { lt: Date } };
+      select: { hash: true };
+      take: number;
+    }): Promise<Array<{ hash: string }>>;
+    deleteMany(args: { where: { hash: { in: string[] } } }): Promise<{ count: number }>;
+  };
+  refreshToken: {
+    findMany(args: {
+      where: {
+        OR: Array<{ expiresAt: { lt: Date } } | { revokedAt: { lt: Date } }>;
+      };
+      select: { tokenHash: true };
+      take: number;
+    }): Promise<Array<{ tokenHash: string }>>;
+    deleteMany(args: { where: { tokenHash: { in: string[] } } }): Promise<{ count: number }>;
+  };
+  revokedToken: {
+    findMany(args: {
+      where: {
+        OR: Array<
+          | { expiresAt: { lt: Date } }
+          | { expiresAt: null; createdAt: { lt: Date } }
+        >;
+      };
+      select: { jti: true };
+      take: number;
+    }): Promise<Array<{ jti: string }>>;
+    deleteMany(args: { where: { jti: { in: string[] } } }): Promise<{ count: number }>;
+  };
+}
+
+function daysBefore(now: Date, days: number): Date {
+  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+}
 
 /**
- * Delete expired SEP-10 challenges that are older than the cleanup window.
+ * Delete expired SEP-10 challenges older than the cleanup window, in batches.
  */
-async function cleanupSep10Challenges(): Promise<number> {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - CHALLENGE_CLEANUP_DAYS);
+async function cleanupSep10Challenges(prisma: CleanupPrisma, now: Date): Promise<number> {
+  const cutoff = daysBefore(now, CHALLENGE_CLEANUP_DAYS);
+  let deleted = 0;
 
-  const result = await prisma.sep10Challenge.deleteMany({
-    where: {
-      expiresAt: { lt: cutoff },
-    },
-  });
+  for (;;) {
+    const rows = await prisma.sep10Challenge.findMany({
+      where: { expiresAt: { lt: cutoff } },
+      select: { hash: true },
+      take: CLEANUP_BATCH_SIZE,
+    });
+    if (rows.length === 0) break;
 
-  return result.count;
+    const { count } = await prisma.sep10Challenge.deleteMany({
+      where: { hash: { in: rows.map((r) => r.hash) } },
+    });
+    deleted += count;
+    if (rows.length < CLEANUP_BATCH_SIZE) break;
+  }
+
+  return deleted;
 }
 
 /**
  * Delete expired refresh tokens and revoked refresh tokens older than the cleanup window.
  */
-async function cleanupRefreshTokens(): Promise<number> {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - REFRESH_TOKEN_CLEANUP_DAYS);
+async function cleanupRefreshTokens(prisma: CleanupPrisma, now: Date): Promise<number> {
+  const cutoff = daysBefore(now, REFRESH_TOKEN_CLEANUP_DAYS);
+  let deleted = 0;
 
-  // Delete tokens that expired or were revoked more than the cleanup window ago
-  const result = await prisma.refreshToken.deleteMany({
-    where: {
-      OR: [
-        { expiresAt: { lt: cutoff } },
-        { revokedAt: { lt: cutoff } },
-      ],
-    },
-  });
+  for (;;) {
+    const rows = await prisma.refreshToken.findMany({
+      where: {
+        OR: [{ expiresAt: { lt: cutoff } }, { revokedAt: { lt: cutoff } }],
+      },
+      select: { tokenHash: true },
+      take: CLEANUP_BATCH_SIZE,
+    });
+    if (rows.length === 0) break;
 
-  return result.count;
+    const { count } = await prisma.refreshToken.deleteMany({
+      where: { tokenHash: { in: rows.map((r) => r.tokenHash) } },
+    });
+    deleted += count;
+    if (rows.length < CLEANUP_BATCH_SIZE) break;
+  }
+
+  return deleted;
 }
 
 /**
- * Delete revoked tokens where the expiry has passed.
- * Falls back to created_at + max_ttl if expires_at is NULL.
+ * Delete revoked tokens whose expiry has passed.
+ * Falls back to created_at + max_ttl when expires_at is NULL.
  */
-async function cleanupRevokedTokens(): Promise<number> {
-  const now = new Date();
-  const maxTtlMs = MAX_ACCESS_TOKEN_TTL_SECONDS * 1000;
+async function cleanupRevokedTokens(prisma: CleanupPrisma, now: Date): Promise<number> {
+  const fallbackCutoff = new Date(now.getTime() - MAX_ACCESS_TOKEN_TTL_SECONDS * 1000);
+  let deleted = 0;
 
-  // Delete tokens where expires_at < now, OR (expires_at is NULL and created_at + maxTtl < now)
-  const result = await prisma.$executeRaw`
-    DELETE FROM revoked_tokens
-    WHERE expires_at < ${now}
-       OR (expires_at IS NULL AND created_at + INTERVAL '1 second' * ${MAX_ACCESS_TOKEN_TTL_SECONDS} < ${now})
-  `;
+  for (;;) {
+    const rows = await prisma.revokedToken.findMany({
+      where: {
+        OR: [
+          { expiresAt: { lt: now } },
+          { expiresAt: null, createdAt: { lt: fallbackCutoff } },
+        ],
+      },
+      select: { jti: true },
+      take: CLEANUP_BATCH_SIZE,
+    });
+    if (rows.length === 0) break;
 
-  return result as number;
+    const { count } = await prisma.revokedToken.deleteMany({
+      where: { jti: { in: rows.map((r) => r.jti) } },
+    });
+    deleted += count;
+    if (rows.length < CLEANUP_BATCH_SIZE) break;
+  }
+
+  return deleted;
 }
 
 /**
  * Run all cleanup jobs and return summary of deleted rows.
+ *
+ * @param prisma Prisma client (or fake) to run against. Defaults to the app client.
+ * @param now    Reference time; defaults to the current time.
  */
-export async function runCleanup(): Promise<{
+export async function runCleanup(
+  prisma: CleanupPrisma = defaultPrisma as unknown as CleanupPrisma,
+  now: Date = new Date(),
+): Promise<{
   sep10Challenges: number;
   refreshTokens: number;
   revokedTokens: number;
 }> {
-  const sep10Challenges = await cleanupSep10Challenges();
-  const refreshTokens = await cleanupRefreshTokens();
-  const revokedTokens = await cleanupRevokedTokens();
+  const sep10Challenges = await cleanupSep10Challenges(prisma, now);
+  const refreshTokens = await cleanupRefreshTokens(prisma, now);
+  const revokedTokens = await cleanupRevokedTokens(prisma, now);
 
   return {
     sep10Challenges,
@@ -95,6 +171,11 @@ export async function runCleanup(): Promise<{
  * @param intervalSeconds Interval in seconds between runs. Uses config.cleanupIntervalSeconds if not provided.
  */
 export function startCleanupJob(intervalSeconds?: number) {
+  if (!config.cleanupEnabled) {
+    console.log("Cleanup job disabled (CLEANUP_ENABLED is not true)");
+    return;
+  }
+
   const interval = intervalSeconds ?? config.cleanupIntervalSeconds;
 
   if (interval <= 0) {
@@ -113,7 +194,7 @@ export function startCleanupJob(intervalSeconds?: number) {
       console.error("Cleanup job failed on startup:", error);
     });
 
-  // Then run on interval
+  // Then run on interval. unref() so the timer never keeps the process alive.
   const intervalId = setInterval(async () => {
     try {
       const result = await runCleanup();
@@ -122,17 +203,21 @@ export function startCleanupJob(intervalSeconds?: number) {
       console.error("Cleanup job failed:", error);
     }
   }, interval * 1000);
+  intervalId.unref();
 
-  // Handle graceful shutdown
-  process.on("SIGTERM", () => {
-    console.log("Received SIGTERM, stopping cleanup job");
-    clearInterval(intervalId);
-    process.exit(0);
-  });
+  return intervalId;
+}
 
-  process.on("SIGINT", () => {
-    console.log("Received SIGINT, stopping cleanup job");
-    clearInterval(intervalId);
-    process.exit(0);
-  });
+// Allow `npm run cleanup` (ts-node src/jobs/cleanup.ts) to run the job once.
+if (require.main === module) {
+  runCleanup()
+    .then((result) => {
+      console.log(`Cleanup complete: ${JSON.stringify(result)}`);
+      return defaultPrisma.$disconnect();
+    })
+    .then(() => process.exit(0))
+    .catch((error) => {
+      console.error("Cleanup job failed:", error);
+      process.exit(1);
+    });
 }
