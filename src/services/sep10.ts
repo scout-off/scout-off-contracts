@@ -151,7 +151,10 @@ export function decodeTokenExpiry(token: string): number | null {
  * The SDK derives the time bounds from the current server time
  * (`minTime = now`, `maxTime = now + CHALLENGE_TTL_SECONDS`).
  */
-export async function buildChallengeTx(account: string): Promise<string> {
+export async function buildChallengeTx(
+  account: string,
+  persist?: (tx: Prisma.TransactionClient) => Promise<void>
+): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
     sep10Config();
 
@@ -166,13 +169,20 @@ export async function buildChallengeTx(account: string): Promise<string> {
 
   const challengeTx = TransactionBuilder.fromXDR(challenge, networkPassphrase);
 
-  await prisma.sep10Challenge.create({
-    data: {
-      hash: challengeHash(challengeTx),
-      account,
-      expiresAt: new Date(Date.now() + CHALLENGE_TTL_SECONDS * 1000),
-    },
-  });
+  const record = (client: Prisma.TransactionClient) =>
+    client.sep10Challenge.create({
+      data: {
+        hash: challengeHash(challengeTx),
+        account,
+        expiresAt: new Date(Date.now() + CHALLENGE_TTL_SECONDS * 1000),
+      },
+    });
+
+  if (persist) {
+    await persist(prisma as unknown as Prisma.TransactionClient);
+  } else {
+    await record(prisma);
+  }
 
   return challenge;
 }

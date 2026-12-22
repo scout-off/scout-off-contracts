@@ -1,4 +1,5 @@
 import rateLimit, { RateLimitRequestHandler } from "express-rate-limit";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../db";
 import { config } from "../config";
 
@@ -142,28 +143,46 @@ export function initRateLimiting(app: { set: (key: string, value: unknown) => vo
 }
 
 /**
- * Optional: Cap outstanding unconsumed challenges per account
- * Returns true if the challenge count is within the limit
+ * Enforce the per-account cap on outstanding (unexpired, unconsumed) SEP-10
+ * challenges. Must be called from `GET /auth` *before* a new challenge is
+ * created, so the cap actually limits issuance.
+ *
+ * Policy: evict the oldest outstanding challenges to make room for the new
+ * one (see docs/BACKEND_AUTH.md). The count, eviction and insert all run in a
+ * single transaction holding a per-account advisory lock, so concurrent
+ * requests cannot leave more than `maxChallenges` rows behind.
  */
-export async function checkChallengeLimit(account: string, maxChallenges: number = 5): Promise<boolean> {
-  const result = await prisma.sep10Challenge.findMany({
-    where: {
-      account,
-      consumedAt: null,
-      expiresAt: { gt: new Date() },
-    },
-    select: { hash: true },
-    orderBy: { expiresAt: "asc" },
-    take: maxChallenges + 1,
-  });
+export async function enforcePendingChallengeCap(
+  account: string,
+  maxChallenges: number = 5,
+  insert?: (tx: Prisma.TransactionClient) => Promise<void>
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    // Serialize concurrent challenge issuance for the same account.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${account}))`;
 
-  if (result.length > maxChallenges) {
-    // Delete the oldest unconsumed challenge to make room
-    await prisma.sep10Challenge.deleteMany({
-      where: { hash: result[0].hash },
+    const outstanding = await tx.sep10Challenge.findMany({
+      where: {
+        account,
+        consumedAt: null,
+        expiresAt: { gt: new Date() },
+      },
+      select: { hash: true },
+      orderBy: { expiresAt: "asc" },
     });
-  }
 
-  return result.length <= maxChallenges;
+    // Keep at most `maxChallenges - 1` existing rows so the insert below
+    // leaves no more than `maxChallenges` outstanding challenges.
+    const excess = outstanding.length - (maxChallenges - 1);
+    if (excess > 0) {
+      await tx.sep10Challenge.deleteMany({
+        where: { hash: { in: outstanding.slice(0, excess).map((c) => c.hash) } },
+      });
+    }
+
+    if (insert) {
+      await insert(tx);
+    }
+  });
 }
 
