@@ -29,6 +29,11 @@ import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
 import { applyHttpHardening } from "./httpHardening";
 import { AccountQuery } from "./requestValidation";
+import { createEvidenceRouter } from "./routes/evidence";
+import {
+  createSorobanGrantChecker,
+  grantCheckerConfigFromEnv,
+} from "./services/evidenceGrantChecker";
 
 const app = express();
 
@@ -459,5 +464,38 @@ app.get(
     }
   }
 );
+
+// Evidence key-release API (#1775). Mounted only when EVIDENCE_MASTER_KEY is
+// configured; the shared requireAuth middleware verifies EdDSA tokens and
+// enforces jti/session revocation.
+if (config.evidenceMasterKey) {
+  try {
+    const grantChecker = createSorobanGrantChecker(
+      grantCheckerConfigFromEnv(process.env, config.networkPassphrase)
+    );
+    app.use(
+      "/api/evidence",
+      createEvidenceRouter({
+        database: {
+          query: async <Row extends Record<string, unknown>>(
+            text: string,
+            values?: unknown[]
+          ) => {
+            const rows = await prisma.$queryRawUnsafe<Row[]>(text, ...(values ?? []));
+            return { rows, rowCount: rows.length };
+          },
+        },
+        grantChecker,
+        masterKey: config.evidenceMasterKey,
+        authenticate: requireAuth,
+      })
+    );
+  } catch (error) {
+    logger.error(
+      { error: error instanceof Error ? error.message : String(error) },
+      "Evidence API disabled: invalid Soroban grant checker configuration"
+    );
+  }
+}
 
 export { app };
