@@ -282,16 +282,24 @@ fn cost_validator_milestones_page_5000_entries() {
     env.cost_estimate().budget().reset_default();
     let first = client.get_validator_milestones_page_v2(&validator, &0u32, &50u32);
     let cpu_first = env.cost_estimate().budget().cpu_instruction_cost();
-    println!("cost_budget: verification::get_validator_milestones_page(5000, offset 0) = {cpu_first}");
+    println!(
+        "cost_budget: verification::get_validator_milestones_page(5000, offset 0) = {cpu_first}"
+    );
     assert_eq!(first.total, COUNT);
     assert_eq!(first.entries.len(), 50);
-    assert_cpu_budget(&env, "get_validator_milestones_page(5000, offset 0)", GET_VALIDATOR_MILESTONES_PAGE_CPU_BUDGET);
+    assert_cpu_budget(
+        &env,
+        "get_validator_milestones_page(5000, offset 0)",
+        GET_VALIDATOR_MILESTONES_PAGE_CPU_BUDGET,
+    );
 
     env.cost_estimate().budget().reset_default();
     let far = client.get_validator_milestones_page_v2(&validator, &4_950u32, &50u32);
     let legacy = client.get_validator_milestones_page(&validator, &4_950u32, &50u32);
     let cpu_far = env.cost_estimate().budget().cpu_instruction_cost();
-    println!("cost_budget: verification::get_validator_milestones_page(5000, offset 4950) = {cpu_far}");
+    println!(
+        "cost_budget: verification::get_validator_milestones_page(5000, offset 4950) = {cpu_far}"
+    );
     assert_eq!(far.total, COUNT);
     assert_eq!(far.entries.len(), 50);
     assert_eq!(far.entries, legacy);

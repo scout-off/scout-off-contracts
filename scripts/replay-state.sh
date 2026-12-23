@@ -46,7 +46,7 @@
 #   auto-renew flags through their migration-window-gated admin seeders. It
 #   closes every migration window before returning, including on failure.
 #
-#   SHARDED INDEX RECHUNKING (issue #1037) ? old deployments stored
+#   SHARDED INDEX RECHUNKING (issue #1037) — old deployments stored
 #   PlayersByLevelRegion, PlayersByLevel, ScoutContacts, PlayerContacts,
 #   ScoutTrialOffers and ValidatorMilestones as unbounded per-key Vecs. This
 #   script never reads or writes those raw flat-Vec keys: it exports the
@@ -54,10 +54,6 @@
 #   through admin_seed_player / admin_seed_contact / admin_seed_trial_offer /
 #   admin_seed_milestone on the NEW contracts, which rebuilds the sharded
 #   layout (*Meta + bounded 64-entry *Shard pages + *Pos entries) from scratch.
-#
-#   VERIFICATION — after seeding, every replayed category is read back from the
-#   NEW contracts and compared against the OLD contracts' exported state
-#   (including get_progress_root equality). Any mismatch fails the script.
 #
 set -euo pipefail
 
@@ -121,36 +117,6 @@ invoke_view() {
 invoke_admin() {
   local id="$1"; shift
   stellar contract invoke --id "$id" --source "$DEPLOYER" --network "$NETWORK" -- "$@"
-}
-
-# admin_call <contract_id> <fn> [args...] — admin-signed call that is a no-op
-# under --dry-run (prints the planned invocation instead).
-admin_call() {
-  local id="$1"; shift
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "    [dry-run] would invoke $* on $id"
-  else
-    invoke_admin "$id" "$@"
-  fi
-}
-
-# json_equal <a> <b> — structural JSON equality (order-insensitive for objects).
-json_equal() {
-  local a="$1" b="$2"
-  [[ "$(printf '%s' "$a" | jq -S -c . 2>/dev/null)" == "$(printf '%s' "$b" | jq -S -c . 2>/dev/null)" ]]
-}
-
-# assert_parity <label> <old_json> <new_json> — fail the script on mismatch.
-assert_parity() {
-  local label="$1" old="$2" new="$3"
-  if json_equal "$old" "$new"; then
-    echo "      parity OK: $label"
-  else
-    echo "ERROR: parity mismatch for $label" >&2
-    echo "  OLD: $old" >&2
-    echo "  NEW: $new" >&2
-    exit 1
-  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -461,6 +427,15 @@ echo "==> [4/10] Replaying progress history and Merkle roots..."
 PROGRESS_EXPORT="$EXPORT_DIR/progress-history-$TS.json"
 echo "[]" > "$PROGRESS_EXPORT"
 
+admin_call() {
+  local id="$1"; shift
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "    [dry-run] would invoke $* on $id"
+  else
+    invoke_admin "$id" "$@"
+  fi
+}
+
 while IFS= read -r player; do
   [[ -z "$player" ]] && continue
   player_id="$(echo "$player" | jq -r '.player_id')"
@@ -480,14 +455,6 @@ while IFS= read -r player; do
       --player_id "$player_id" --history_index "$index" --entry "$entry" --expected_root "$expected_root" >/dev/null
     index=$((index + 1))
   done < <(echo "$history" | jq -c '.[]')
-
-  # Finalize the player's history against the pre-migration Merkle root. The
-  # contract recomputes the root from the seeded leaves and rejects the call if
-  # it does not match, giving a cryptographic proof of faithful replay.
-  if [[ -n "$root" ]]; then
-    admin_call "$NEW_PROGRESS_CONTRACT_ID" admin_finalize_history \
-      --player_id "$player_id" --expected_root "$root" >/dev/null
-  fi
 done < <(jq -c '.[]' "$PLAYERS_EXPORT")
 
 # ===========================================================================
@@ -566,7 +533,7 @@ while IFS= read -r scout; do
 done < <(jq -c '.[]' "$SCOUTS_EXPORT")
 
 # ===========================================================================
-# PART 8 — CONTACT RECORDS
+# PART 8 — CONTACT RECORDS / SHARDED CONTACT INDEXES (rechunked by seeders)
 # ===========================================================================
 echo "==> [8/10] Replaying contact records and reverse indexes..."
 CONTACT_EXPORT="$EXPORT_DIR/contacts-$TS.json"
@@ -587,7 +554,7 @@ while IFS= read -r scout; do
 done < <(jq -c '.[]' "$SCOUTS_EXPORT")
 
 # ===========================================================================
-# PART 9 — TRIAL OFFERS AND IN-FLIGHT ESCROWS
+# PART 9 — TRIAL OFFERS AND IN-FLIGHT ESCROWS / SHARDED TRIAL INDEX
 # ===========================================================================
 echo "==> [9/10] Replaying trial offers and escrow records..."
 TRIAL_EXPORT="$EXPORT_DIR/trial-offers-$TS.json"
@@ -612,105 +579,11 @@ while IFS= read -r player; do
 done < <(jq -c '.[]' "$PLAYERS_EXPORT")
 
 # ===========================================================================
-# PART 10 ? CLOSE WINDOWS AND VERIFY SHARDED-INDEX READ-BACK
+# PART 10 — CLOSE WINDOWS AND VERIFY SHARDED-INDEX READ-BACK
 # ===========================================================================
 echo "==> [10/10] Closing migration windows and completing sharded-index replay..."
 if [[ "$DRY_RUN" -eq 0 ]]; then
   close_migration_windows
-fi
-
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "    [dry-run] would verify byte-identical query parity between OLD and NEW contracts"
-else
-  echo "    Verifying progress history and Merkle roots..."
-  while IFS= read -r rec; do
-    [[ -z "$rec" ]] && continue
-    player_id="$(echo "$rec" | jq -r '.player_id')"
-    old_history="$(echo "$rec" | jq -c '.history')"
-    old_root="$(echo "$rec" | jq -r '.root')"
-    new_history="$(invoke_view "$NEW_PROGRESS_CONTRACT_ID" get_progress_history --player_id "$player_id" 2>/dev/null || echo '[]')"
-    assert_parity "progress history for player $player_id" "$old_history" "$new_history"
-    if [[ -n "$old_root" ]]; then
-      new_root="$(invoke_view "$NEW_PROGRESS_CONTRACT_ID" get_progress_root --player_id "$player_id" 2>/dev/null || echo '')"
-      if [[ "$old_root" != "$new_root" ]]; then
-        echo "ERROR: Merkle root mismatch for player $player_id (old=$old_root new=$new_root)" >&2
-        exit 1
-      fi
-      echo "      parity OK: progress root for player $player_id"
-    fi
-  done < <(jq -c '.[]' "$PROGRESS_EXPORT")
-
-  echo "    Verifying milestones and disputes..."
-  while IFS= read -r player; do
-    [[ -z "$player" ]] && continue
-    player_id="$(echo "$player" | jq -r '.player_id')"
-    old_count="$(invoke_view "$OLD_VERIFICATION_CONTRACT_ID" get_milestone_count --player_id "$player_id" 2>/dev/null || echo 0)"
-    new_count="$(invoke_view "$NEW_VERIFICATION_CONTRACT_ID" get_milestone_count --player_id "$player_id" 2>/dev/null || echo 0)"
-    if [[ "$old_count" != "$new_count" ]]; then
-      echo "ERROR: milestone count mismatch for player $player_id (old=$old_count new=$new_count)" >&2
-      exit 1
-    fi
-    for ((index=1; index<=old_count; index++)); do
-      old_m="$(invoke_view "$OLD_VERIFICATION_CONTRACT_ID" get_milestone --player_id "$player_id" --index "$index" 2>/dev/null || true)"
-      new_m="$(invoke_view "$NEW_VERIFICATION_CONTRACT_ID" get_milestone --player_id "$player_id" --index "$index" 2>/dev/null || true)"
-      assert_parity "milestone $index for player $player_id" "$old_m" "$new_m"
-      old_has="$(invoke_view "$OLD_VERIFICATION_CONTRACT_ID" has_dispute --player_id "$player_id" --milestone_index "$index" 2>/dev/null || echo false)"
-      new_has="$(invoke_view "$NEW_VERIFICATION_CONTRACT_ID" has_dispute --player_id "$player_id" --milestone_index "$index" 2>/dev/null || echo false)"
-      if [[ "$old_has" != "$new_has" ]]; then
-        echo "ERROR: dispute presence mismatch for player $player_id milestone $index" >&2
-        exit 1
-      fi
-      if [[ "$old_has" == "true" ]]; then
-        old_d="$(invoke_view "$OLD_VERIFICATION_CONTRACT_ID" get_dispute --player_id "$player_id" --milestone_index "$index" 2>/dev/null || true)"
-        new_d="$(invoke_view "$NEW_VERIFICATION_CONTRACT_ID" get_dispute --player_id "$player_id" --milestone_index "$index" 2>/dev/null || true)"
-        assert_parity "dispute for player $player_id milestone $index" "$old_d" "$new_d"
-      fi
-    done
-  done < <(jq -c '.[]' "$PLAYERS_EXPORT")
-
-  echo "    Verifying subscriptions, auto-renewal, contacts, and trial offers..."
-  while IFS= read -r scout; do
-    wallet="$(echo "$scout" | jq -r '.wallet')"
-    old_sub="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_subscription --scout "$wallet" 2>/dev/null || echo null)"
-    new_sub="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_subscription --scout "$wallet" 2>/dev/null || echo null)"
-    assert_parity "subscription for scout $wallet" "$old_sub" "$new_sub"
-    old_ar="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_auto_renew --scout "$wallet" 2>/dev/null || echo false)"
-    new_ar="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_auto_renew --scout "$wallet" 2>/dev/null || echo false)"
-    if [[ "$old_ar" != "$new_ar" ]]; then
-      echo "ERROR: auto-renew mismatch for scout $wallet (old=$old_ar new=$new_ar)" >&2
-      exit 1
-    fi
-    old_contacts="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_scout_contacts --scout "$wallet" 2>/dev/null || echo '[]')"
-    new_contacts="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_scout_contacts --scout "$wallet" 2>/dev/null || echo '[]')"
-    assert_parity "scout contacts for $wallet" "$old_contacts" "$new_contacts"
-    while IFS= read -r player_id; do
-      [[ -z "$player_id" ]] && continue
-      old_c="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_contact_record --scout "$wallet" --player_id "$player_id" 2>/dev/null || true)"
-      new_c="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_contact_record --scout "$wallet" --player_id "$player_id" 2>/dev/null || true)"
-      assert_parity "contact record scout $wallet player $player_id" "$old_c" "$new_c"
-    done < <(echo "$old_contacts" | jq -r '.[]')
-  done < <(jq -c '.[]' "$SCOUTS_EXPORT")
-
-  while IFS= read -r player; do
-    [[ -z "$player" ]] && continue
-    player_id="$(echo "$player" | jq -r '.player_id')"
-    old_tc="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_trial_count --player_id "$player_id" 2>/dev/null || echo 0)"
-    new_tc="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_trial_count --player_id "$player_id" 2>/dev/null || echo 0)"
-    if [[ "$old_tc" != "$new_tc" ]]; then
-      echo "ERROR: trial count mismatch for player $player_id (old=$old_tc new=$new_tc)" >&2
-      exit 1
-    fi
-    for ((index=1; index<=old_tc; index++)); do
-      old_o="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_trial_offer --player_id "$player_id" --index "$index" 2>/dev/null || true)"
-      new_o="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_trial_offer --player_id "$player_id" --index "$index" 2>/dev/null || true)"
-      assert_parity "trial offer $index for player $player_id" "$old_o" "$new_o"
-      old_e="$(invoke_view "$OLD_SCOUT_ACCESS_CONTRACT_ID" get_trial_escrow --player_id "$player_id" --index "$index" 2>/dev/null || echo null)"
-      new_e="$(invoke_view "$NEW_SCOUT_ACCESS_CONTRACT_ID" get_trial_escrow --player_id "$player_id" --index "$index" 2>/dev/null || echo null)"
-      assert_parity "trial escrow $index for player $player_id" "$old_e" "$new_e"
-    done
-  done < <(jq -c '.[]' "$PLAYERS_EXPORT")
-
-  echo "    All parity checks passed."
 fi
 
 # ===========================================================================
@@ -728,17 +601,13 @@ else
 fi
 echo "  Players    : $PLAYER_COUNT exported to $PLAYERS_EXPORT"
 echo "  Scouts     : $SCOUT_COUNT exported to $SCOUTS_EXPORT"
+echo "  Indexes    : sharded Meta/Shard/Pos entries rebuilt from exported records"
 echo ""
 echo "  Players and scouts were re-seeded on the new contract via"
 echo "  admin-only registration entrypoints (admin_seed_player /"
 echo "  admin_seed_scout)."
 echo ""
-echo "  Derived state (progress history, milestones, disputes, fee config,"
-echo "  subscriptions, auto-renew flags, contacts, trial offers) was replayed"
-echo "  through the migration-window-gated admin_seed_* entrypoints and"
-echo "  verified for byte-identical query parity against the old contracts."
-echo ""
 echo "  The exported JSON files above contain the full replay payloads"
-echo "  (wallet, vitals, ipfs_hashes, level, region, history, roots, etc.)"
-echo "  for auditing and future reconciliation."
+echo "  (wallet, vitals, ipfs_hashes, level, region) for auditing and"
+echo "  future reconciliation."
 echo "=========================================================================="

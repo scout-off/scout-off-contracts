@@ -300,7 +300,9 @@ fn cost_large_bucket_5000_sharded_index() {
                         registered_at: 1,
                         updated_at: 1,
                     };
-                    env.storage().persistent().set(&DataKey::Player(id), &profile);
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::Player(id), &profile);
                     env.storage()
                         .persistent()
                         .set(&DataKey::PlayerLevel(id), &ProgressLevel::Unverified);

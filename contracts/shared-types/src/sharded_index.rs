@@ -71,7 +71,9 @@ fn store_meta<S: ShardedIndexSpec>(
         env.storage().persistent().remove(&key);
     } else {
         env.storage().persistent().set(&key, meta);
-        env.storage().persistent().extend_ttl(&key, ttl_min, ttl_max);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ttl_min, ttl_max);
     }
 }
 
@@ -92,7 +94,9 @@ fn write_shard<S: ShardedIndexSpec>(
 ) {
     let key = S::shard_key(id, shard);
     env.storage().persistent().set(&key, items);
-    env.storage().persistent().extend_ttl(&key, ttl_min, ttl_max);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, ttl_min, ttl_max);
 }
 
 fn read_pos<S: ShardedIndexSpec>(env: &Env, id: &S::Id, item: &S::Item) -> Option<ShardedIndexPos> {
@@ -109,7 +113,9 @@ fn write_pos<S: ShardedIndexSpec>(
 ) {
     let key = S::pos_key(id, item);
     env.storage().persistent().set(&key, pos);
-    env.storage().persistent().extend_ttl(&key, ttl_min, ttl_max);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, ttl_min, ttl_max);
 }
 
 /// Number of live members in `id`.
@@ -459,12 +465,7 @@ pub fn page<S: ShardedIndexSpec>(
 
 /// Materialize the whole logical collection. Used only by legacy unbounded
 /// getters kept for backwards compatibility.
-pub fn all<S: ShardedIndexSpec>(
-    env: &Env,
-    id: &S::Id,
-    ttl_min: u32,
-    ttl_max: u32,
-) -> Vec<S::Item> {
+pub fn all<S: ShardedIndexSpec>(env: &Env, id: &S::Id, ttl_min: u32, ttl_max: u32) -> Vec<S::Item> {
     let mut out = Vec::new(env);
     let meta = read_meta::<S>(env, id);
     if meta.len == 0 {
@@ -478,12 +479,10 @@ pub fn all<S: ShardedIndexSpec>(
     }
     for shard_idx in 0..meta.shard_count {
         let key = S::shard_key(id, shard_idx);
-        if let Some(shard) = env
-            .storage()
-            .persistent()
-            .get::<S::Key, Vec<S::Item>>(&key)
-        {
-            env.storage().persistent().extend_ttl(&key, ttl_min, ttl_max);
+        if let Some(shard) = env.storage().persistent().get::<S::Key, Vec<S::Item>>(&key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, ttl_min, ttl_max);
             for i in 0..shard.len() {
                 out.push_back(shard.get(i).unwrap());
             }

@@ -236,10 +236,9 @@ fn cost_large_scout_contacts_index_5000() {
             for i in start..end {
                 ids.push_back(i as u64 + 1);
             }
-            env.storage().persistent().set(
-                &DataKey::ScoutContactsShard(scout.clone(), shard_idx),
-                &ids,
-            );
+            env.storage()
+                .persistent()
+                .set(&DataKey::ScoutContactsShard(scout.clone(), shard_idx), &ids);
         }
         env.storage().persistent().set(
             &DataKey::ScoutContactsMeta(scout.clone()),

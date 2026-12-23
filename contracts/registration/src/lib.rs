@@ -10,7 +10,7 @@ mod types;
 
 pub use types::DataKey;
 use types::{
-    ContractHealth, PlayersByLevelIndex, PlayersByLevelRegionIndex, PlayerSummary, ProgressLevel,
+    ContractHealth, PlayerSummary, PlayersByLevelIndex, PlayersByLevelRegionIndex, ProgressLevel,
     RegistrationWiringState, ScoutProfile, ScoutVerificationRecord, StoredPlayerProfile,
 };
 // Re-exported so external integration tests (e.g. tests/integration_progress_sync.rs)
@@ -4382,10 +4382,7 @@ mod tests {
                 "player must be in PlayersByLevel(Unverified) before deregister"
             );
             // PlayersByLevelRegion(Unverified, "NG")
-            let comp_id = (
-                ProgressLevel::Unverified,
-                String::from_str(&env, "NG"),
-            );
+            let comp_id = (ProgressLevel::Unverified, String::from_str(&env, "NG"));
             let comp = sharded_index::all::<PlayersByLevelRegionIndex>(
                 &env,
                 &comp_id,

@@ -333,7 +333,10 @@ fn property_filter_players_randomized_add_remove() {
             assert_eq!(actual, expected, "filter_players membership diverged");
             assert_eq!(
                 actual.len(),
-                actual.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                actual
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
                 "duplicate ids across pages"
             );
         }

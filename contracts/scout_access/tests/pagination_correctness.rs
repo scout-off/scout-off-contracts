@@ -255,8 +255,7 @@ fn property_sharded_contact_and_trial_indexes_randomized() {
             .wrapping_add(1_448_963_407u64.wrapping_mul(1_000_000_000));
         seed
     };
-    let scouts: std::vec::Vec<Address> =
-        (0..3).map(|_| Address::generate(&h.env)).collect();
+    let scouts: std::vec::Vec<Address> = (0..3).map(|_| Address::generate(&h.env)).collect();
     let player_count = 16u64;
     let mut scout_contacts: std::vec::Vec<std::vec::Vec<u64>> =
         std::vec::Vec::from_iter((0..scouts.len()).map(|_| std::vec::Vec::new()));
@@ -309,8 +308,7 @@ fn property_sharded_contact_and_trial_indexes_randomized() {
     for player_id in (2..=player_count).step_by(2) {
         let mut cursor = 0u32;
         loop {
-            let (next_cursor, more) =
-                h.client.purge_player_data(&player_id, &cursor);
+            let (next_cursor, more) = h.client.purge_player_data(&player_id, &cursor);
             cursor = next_cursor;
             if !more {
                 break;
@@ -368,12 +366,14 @@ fn property_sharded_contact_and_trial_indexes_randomized() {
 
     for player_id in 1..=player_count {
         let raw = h.client.get_player_contacts(&player_id);
-        let actual: std::vec::Vec<Address> =
-            (0..raw.len()).map(|i| raw.get(i).unwrap()).collect();
+        let actual: std::vec::Vec<Address> = (0..raw.len()).map(|i| raw.get(i).unwrap()).collect();
         let expected = &player_contacts[(player_id - 1) as usize];
         assert_eq!(actual.len(), expected.len());
         for addr in expected {
-            assert!(actual.contains(addr), "missing inbound contact for player {player_id}");
+            assert!(
+                actual.contains(addr),
+                "missing inbound contact for player {player_id}"
+            );
         }
     }
 }
