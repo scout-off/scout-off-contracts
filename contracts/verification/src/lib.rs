@@ -4177,6 +4177,698 @@ impl VerificationContract {
     }
 
     // -------------------------------------------------------------------------
+    // Cross-contract state migration replay (issue #1038)
+    // -------------------------------------------------------------------------
+
+    /// Open the one-time migration window that permits `admin_seed_*` calls.
+    ///
+    /// The seed entrypoints bypass normal validator/player auth by design, so
+    /// they are gated behind an explicit, admin-controlled window. Once closed
+    /// (via `close_migration_window`) the window can never be reopened, so an
+    /// admin key cannot fabricate milestone approvals or disputes post-launch.
+    pub fn open_migration_window(env: Env) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowClosed)
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::MigrationWindowClosed);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowOpen, &true);
+        Ok(())
+    }
+
+    /// Permanently close the migration window. Irreversible.
+    pub fn close_migration_window(env: Env) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowOpen, &false);
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowClosed, &true);
+        Ok(())
+    }
+
+    /// Returns `true` while the migration seed window is open.
+    pub fn is_migration_window_open(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowOpen)
+            .unwrap_or(false)
+    }
+
+    fn require_migration_window(env: &Env) -> Result<(), VerificationError> {
+        if env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowClosed)
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::MigrationWindowClosed);
+        }
+        if !env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowOpen)
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::MigrationWindowNotOpen);
+        }
+        Ok(())
+    }
+
+    /// Admin-only, migration-window-gated replay of a `Milestone` record and
+    /// all of its derived indexes (`EvidenceUsed`, `MilestoneCounter`, the
+    /// global milestone index, and the per-validator milestone index).
+    ///
+    /// Idempotent: replaying the identical record is a no-op. A conflicting
+    /// record for the same `(player_id, milestone_index)` returns
+    /// `MilestoneAlreadyExists`. Seeding an evidence hash that is already
+    /// bound to a different `(player_id, milestone_index)` returns
+    /// `EvidenceHashAlreadyUsed`.
+    pub fn admin_seed_milestone(
+        env: Env,
+        player_id: u64,
+        milestone_index: u32,
+        milestone: Milestone,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_migration_window(&env)?;
+
+        if milestone_index == 0 {
+            return Err(VerificationError::InvalidInput);
+        }
+        if milestone.player_id != player_id || milestone.milestone_index != milestone_index {
+            return Err(VerificationError::InvalidInput);
+        }
+
+        let milestone_key = DataKey::Milestone(player_id, milestone_index);
+        let existing: Option<Milestone> = env.storage().persistent().get(&milestone_key);
+        if let Some(existing_milestone) = existing {
+            if existing_milestone == milestone {
+                // Identical replay: no-op, do not touch counters or indexes.
+                return Ok(());
+            }
+            return Err(VerificationError::MilestoneAlreadyExists);
+        }
+
+        // Enforce EvidenceUsed uniqueness before any write.
+        let evidence_key = DataKey::EvidenceUsed(evidence_hash.clone());
+        if let Some((used_player, used_index)) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, (u64, u32)>(&evidence_key)
+        {
+            if used_player != player_id || used_index != milestone_index {
+                return Err(VerificationError::EvidenceHashAlreadyUsed);
+            }
+        }
+
+        // Validate the validator exists so the per-validator index is sound.
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Validator(milestone.validator.clone()))
+        {
+            return Err(VerificationError::ValidatorNotFound);
+        }
+
+        // Commit the milestone record.
+        env.storage().persistent().set(&milestone_key, &milestone);
+        env.storage()
+            .persistent()
+            .extend_ttl(&milestone_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Commit the EvidenceUsed uniqueness index.
+        env.storage()
+            .persistent()
+            .set(&evidence_key, &(player_id, milestone_index));
+        env.storage()
+            .persistent()
+            .extend_ttl(&evidence_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Update MilestoneCounter for the player without double-counting.
+        let counter_key = DataKey::MilestoneCounter(player_id);
+        let current_counter: u32 = env.storage().persistent().get(&counter_key).unwrap_or(0u32);
+        if milestone_index > current_counter {
+            env.storage()
+                .persistent()
+                .set(&counter_key, &milestone_index);
+            env.storage()
+                .persistent()
+                .extend_ttl(&counter_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+
+        // Update the global milestone index (deduped).
+        let global_key = DataKey::GlobalMilestoneIndex;
+        let mut global_index: Vec<GlobalMilestoneEntry> = env
+            .storage()
+            .persistent()
+            .get(&global_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut already_indexed = false;
+        for i in 0..global_index.len() {
+            let entry = global_index.get(i).unwrap();
+            if entry.player_id == player_id && entry.milestone_index == milestone_index {
+                already_indexed = true;
+                break;
+            }
+        }
+        if !already_indexed {
+            if global_index.len() >= MAX_GLOBAL_MILESTONE_INDEX {
+                return Err(VerificationError::GlobalMilestoneIndexFull);
+            }
+            global_index.push_back(GlobalMilestoneEntry {
+                player_id,
+                milestone_index,
+            });
+            env.storage().persistent().set(&global_key, &global_index);
+            env.storage().persistent().extend_ttl(
+                &global_key,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+
+        // Update the per-validator milestone index (deduped).
+        let validator_index_key = DataKey::ValidatorMilestones(milestone.validator.clone());
+        let mut validator_index: Vec<MilestoneRef> = env
+            .storage()
+            .persistent()
+            .get(&validator_index_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut validator_has_entry = false;
+        for i in 0..validator_index.len() {
+            let entry = validator_index.get(i).unwrap();
+            if entry.player_id == player_id && entry.milestone_index == milestone_index {
+                validator_has_entry = true;
+                break;
+            }
+        }
+        if !validator_has_entry {
+            validator_index.push_back(MilestoneRef {
+                player_id,
+                milestone_index,
+            });
+            env.storage()
+                .persistent()
+                .set(&validator_index_key, &validator_index);
+            env.storage().persistent().extend_ttl(
+                &validator_index_key,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Admin-only, migration-window-gated replay of a `MilestoneDispute` record
+    /// and its derived indexes/counters (`DisputeRound`, `PlayerDisputes`,
+    /// `PlayerOpenDisputeCount`, `OpenDisputeIndex`, `ActiveDisputesCount`).
+    ///
+    /// Idempotent: replaying the identical dispute is a no-op. A conflicting
+    /// dispute for the same `(player_id, milestone_index, round)` returns
+    /// `DisputeAlreadyExists`.
+    pub fn admin_seed_dispute(
+        env: Env,
+        player_id: u64,
+        milestone_index: u32,
+        dispute: MilestoneDispute,
+    ) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_migration_window(&env)?;
+
+        if dispute.player_id != player_id || dispute.milestone_index != milestone_index {
+            return Err(VerificationError::InvalidInput);
+        }
+        if dispute.round >= MAX_DISPUTE_ROUNDS {
+            return Err(VerificationError::InvalidInput);
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Milestone(player_id, milestone_index))
+        {
+            return Err(VerificationError::MilestoneNotFound);
+        }
+
+        let dispute_key =
+            DataKey::MilestoneDispute(player_id, milestone_index, dispute.round);
+        let existing: Option<MilestoneDispute> = env.storage().persistent().get(&dispute_key);
+        if let Some(existing_dispute) = existing {
+            if existing_dispute == dispute {
+                // Identical replay: no-op.
+                return Ok(());
+            }
+            return Err(VerificationError::DisputeAlreadyExists);
+        }
+
+        // Commit the dispute record.
+        env.storage().persistent().set(&dispute_key, &dispute);
+        env.storage()
+            .persistent()
+            .extend_ttl(&dispute_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Point the latest-round pointer at the seeded round (max wins).
+        let round_key = DataKey::DisputeRound(player_id, milestone_index);
+        let current_round: Option<u32> = env.storage().persistent().get(&round_key);
+        let should_update_round = match current_round {
+            Some(cur) => dispute.round >= cur,
+            None => true,
+        };
+        if should_update_round {
+            env.storage()
+                .persistent()
+                .set(&round_key, &dispute.round);
+            env.storage()
+                .persistent()
+                .extend_ttl(&round_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+
+        // Update PlayerDisputes index (deduped).
+        let player_disputes_key = DataKey::PlayerDisputes(player_id);
+        let mut player_disputes: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&player_disputes_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !player_disputes.contains(milestone_index) {
+            player_disputes.push_back(milestone_index);
+            env.storage()
+                .persistent()
+                .set(&player_disputes_key, &player_disputes);
+            env.storage().persistent().extend_ttl(
+                &player_disputes_key,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+
+        // Only unresolved disputes contribute to open-dispute counters/indexes.
+        if !dispute.resolved {
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::ActiveDisputesCount)
+                .unwrap_or(0u32);
+            env.storage().instance().set(
+                &DataKey::ActiveDisputesCount,
+                &safe_add_u32(count, 1).map_err(|_| VerificationError::Overflow)?,
+            );
+
+            let poc_key = DataKey::PlayerOpenDisputeCount(player_id);
+            let open_count: u32 = env.storage().persistent().get(&poc_key).unwrap_or(0u32);
+            env.storage().persistent().set(
+                &poc_key,
+                &safe_add_u32(open_count, 1).map_err(|_| VerificationError::Overflow)?,
+            );
+            env.storage()
+                .persistent()
+                .extend_ttl(&poc_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+            let open_index_key = DataKey::OpenDisputeIndex;
+            let mut open_index: Vec<(u64, u32, u32)> = env
+                .storage()
+                .persistent()
+                .get(&open_index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            let entry = (player_id, milestone_index, dispute.round);
+            if !open_index.contains(&entry) {
+                open_index.push_back(entry);
+                env.storage().persistent().set(&open_index_key, &open_index);
+                env.storage().persistent().extend_ttl(
+                    &open_index_key,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-contract state migration replay (issue #1038)
+    // -------------------------------------------------------------------------
+
+    /// Open the one-time migration window that permits `admin_seed_*` calls.
+    ///
+    /// The seed entrypoints bypass normal validator/player auth by design, so
+    /// they are gated behind an explicit, admin-controlled window. Once closed
+    /// (via `close_migration_window`) the window can never be reopened, so an
+    /// admin key cannot fabricate milestone approvals or disputes post-launch.
+    pub fn open_migration_window(env: Env) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowClosed)
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::MigrationWindowClosed);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowOpen, &true);
+        Ok(())
+    }
+
+    /// Permanently close the migration window. Irreversible.
+    pub fn close_migration_window(env: Env) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowOpen, &false);
+        env.storage()
+            .instance()
+            .set(&DataKey::MigrationWindowClosed, &true);
+        Ok(())
+    }
+
+    /// Returns `true` while the migration seed window is open.
+    pub fn is_migration_window_open(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowOpen)
+            .unwrap_or(false)
+    }
+
+    fn require_migration_window(env: &Env) -> Result<(), VerificationError> {
+        if env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowClosed)
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::MigrationWindowClosed);
+        }
+        if !env
+            .storage()
+            .instance()
+            .get::<DataKey, bool>(&DataKey::MigrationWindowOpen)
+            .unwrap_or(false)
+        {
+            return Err(VerificationError::MigrationWindowNotOpen);
+        }
+        Ok(())
+    }
+
+    /// Admin-only, migration-window-gated replay of a `Milestone` record and
+    /// all of its derived indexes (`EvidenceUsed`, `MilestoneCounter`, the
+    /// global milestone index, and the per-validator milestone index).
+    ///
+    /// Idempotent: replaying the identical record is a no-op. A conflicting
+    /// record for the same `(player_id, milestone_index)` returns
+    /// `MilestoneAlreadyExists`. Seeding an evidence hash that is already
+    /// bound to a different `(player_id, milestone_index)` returns
+    /// `EvidenceHashAlreadyUsed`.
+    pub fn admin_seed_milestone(
+        env: Env,
+        player_id: u64,
+        milestone_index: u32,
+        milestone: Milestone,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_migration_window(&env)?;
+
+        if milestone_index == 0 {
+            return Err(VerificationError::InvalidInput);
+        }
+        if milestone.player_id != player_id || milestone.milestone_index != milestone_index {
+            return Err(VerificationError::InvalidInput);
+        }
+
+        let milestone_key = DataKey::Milestone(player_id, milestone_index);
+        let existing: Option<Milestone> = env.storage().persistent().get(&milestone_key);
+        if let Some(existing_milestone) = existing {
+            if existing_milestone == milestone {
+                // Identical replay: no-op, do not touch counters or indexes.
+                return Ok(());
+            }
+            return Err(VerificationError::MilestoneAlreadyExists);
+        }
+
+        // Enforce EvidenceUsed uniqueness before any write.
+        let evidence_key = DataKey::EvidenceUsed(evidence_hash.clone());
+        if let Some((used_player, used_index)) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, (u64, u32)>(&evidence_key)
+        {
+            if used_player != player_id || used_index != milestone_index {
+                return Err(VerificationError::EvidenceHashAlreadyUsed);
+            }
+        }
+
+        // Validate the validator exists so the per-validator index is sound.
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Validator(milestone.validator.clone()))
+        {
+            return Err(VerificationError::ValidatorNotFound);
+        }
+
+        // Commit the milestone record.
+        env.storage().persistent().set(&milestone_key, &milestone);
+        env.storage()
+            .persistent()
+            .extend_ttl(&milestone_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Commit the EvidenceUsed uniqueness index.
+        env.storage()
+            .persistent()
+            .set(&evidence_key, &(player_id, milestone_index));
+        env.storage()
+            .persistent()
+            .extend_ttl(&evidence_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Update MilestoneCounter for the player without double-counting.
+        let counter_key = DataKey::MilestoneCounter(player_id);
+        let current_counter: u32 = env.storage().persistent().get(&counter_key).unwrap_or(0u32);
+        if milestone_index > current_counter {
+            env.storage()
+                .persistent()
+                .set(&counter_key, &milestone_index);
+            env.storage()
+                .persistent()
+                .extend_ttl(&counter_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+
+        // Update the global milestone index (deduped).
+        let global_key = DataKey::GlobalMilestoneIndex;
+        let mut global_index: Vec<GlobalMilestoneEntry> = env
+            .storage()
+            .persistent()
+            .get(&global_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut already_indexed = false;
+        for i in 0..global_index.len() {
+            let entry = global_index.get(i).unwrap();
+            if entry.player_id == player_id && entry.milestone_index == milestone_index {
+                already_indexed = true;
+                break;
+            }
+        }
+        if !already_indexed {
+            if global_index.len() >= MAX_GLOBAL_MILESTONE_INDEX {
+                return Err(VerificationError::GlobalMilestoneIndexFull);
+            }
+            global_index.push_back(GlobalMilestoneEntry {
+                player_id,
+                milestone_index,
+            });
+            env.storage().persistent().set(&global_key, &global_index);
+            env.storage().persistent().extend_ttl(
+                &global_key,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+
+        // Update the per-validator milestone index (deduped).
+        let validator_index_key = DataKey::ValidatorMilestones(milestone.validator.clone());
+        let mut validator_index: Vec<MilestoneRef> = env
+            .storage()
+            .persistent()
+            .get(&validator_index_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut validator_has_entry = false;
+        for i in 0..validator_index.len() {
+            let entry = validator_index.get(i).unwrap();
+            if entry.player_id == player_id && entry.milestone_index == milestone_index {
+                validator_has_entry = true;
+                break;
+            }
+        }
+        if !validator_has_entry {
+            validator_index.push_back(MilestoneRef {
+                player_id,
+                milestone_index,
+            });
+            env.storage()
+                .persistent()
+                .set(&validator_index_key, &validator_index);
+            env.storage().persistent().extend_ttl(
+                &validator_index_key,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Admin-only, migration-window-gated replay of a `MilestoneDispute` record
+    /// and its derived indexes/counters (`DisputeRound`, `PlayerDisputes`,
+    /// `PlayerOpenDisputeCount`, `OpenDisputeIndex`, `ActiveDisputesCount`).
+    ///
+    /// Idempotent: replaying the identical dispute is a no-op. A conflicting
+    /// dispute for the same `(player_id, milestone_index, round)` returns
+    /// `DisputeAlreadyExists`.
+    pub fn admin_seed_dispute(
+        env: Env,
+        player_id: u64,
+        milestone_index: u32,
+        dispute: MilestoneDispute,
+    ) -> Result<(), VerificationError> {
+        Self::bump_instance_ttl(&env);
+        Self::require_initialized(&env)?;
+        let _admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::require_migration_window(&env)?;
+
+        if dispute.player_id != player_id || dispute.milestone_index != milestone_index {
+            return Err(VerificationError::InvalidInput);
+        }
+        if dispute.round >= MAX_DISPUTE_ROUNDS {
+            return Err(VerificationError::InvalidInput);
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Milestone(player_id, milestone_index))
+        {
+            return Err(VerificationError::MilestoneNotFound);
+        }
+
+        let dispute_key =
+            DataKey::MilestoneDispute(player_id, milestone_index, dispute.round);
+        let existing: Option<MilestoneDispute> = env.storage().persistent().get(&dispute_key);
+        if let Some(existing_dispute) = existing {
+            if existing_dispute == dispute {
+                // Identical replay: no-op.
+                return Ok(());
+            }
+            return Err(VerificationError::DisputeAlreadyExists);
+        }
+
+        // Commit the dispute record.
+        env.storage().persistent().set(&dispute_key, &dispute);
+        env.storage()
+            .persistent()
+            .extend_ttl(&dispute_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+        // Point the latest-round pointer at the seeded round (max wins).
+        let round_key = DataKey::DisputeRound(player_id, milestone_index);
+        let current_round: Option<u32> = env.storage().persistent().get(&round_key);
+        let should_update_round = match current_round {
+            Some(cur) => dispute.round >= cur,
+            None => true,
+        };
+        if should_update_round {
+            env.storage()
+                .persistent()
+                .set(&round_key, &dispute.round);
+            env.storage()
+                .persistent()
+                .extend_ttl(&round_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+
+        // Update PlayerDisputes index (deduped).
+        let player_disputes_key = DataKey::PlayerDisputes(player_id);
+        let mut player_disputes: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&player_disputes_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !player_disputes.contains(milestone_index) {
+            player_disputes.push_back(milestone_index);
+            env.storage()
+                .persistent()
+                .set(&player_disputes_key, &player_disputes);
+            env.storage().persistent().extend_ttl(
+                &player_disputes_key,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
+        }
+
+        // Only unresolved disputes contribute to open-dispute counters/indexes.
+        if !dispute.resolved {
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::ActiveDisputesCount)
+                .unwrap_or(0u32);
+            env.storage().instance().set(
+                &DataKey::ActiveDisputesCount,
+                &safe_add_u32(count, 1).map_err(|_| VerificationError::Overflow)?,
+            );
+
+            let poc_key = DataKey::PlayerOpenDisputeCount(player_id);
+            let open_count: u32 = env.storage().persistent().get(&poc_key).unwrap_or(0u32);
+            env.storage().persistent().set(
+                &poc_key,
+                &safe_add_u32(open_count, 1).map_err(|_| VerificationError::Overflow)?,
+            );
+            env.storage()
+                .persistent()
+                .extend_ttl(&poc_key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+
+            let open_index_key = DataKey::OpenDisputeIndex;
+            let mut open_index: Vec<(u64, u32, u32)> = env
+                .storage()
+                .persistent()
+                .get(&open_index_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            let entry = (player_id, milestone_index, dispute.round);
+            if !open_index.contains(&entry) {
+                open_index.push_back(entry);
+                env.storage().persistent().set(&open_index_key, &open_index);
+                env.storage().persistent().extend_ttl(
+                    &open_index_key,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // Revocation cascade re-review (issue #1039)
     // -------------------------------------------------------------------------
 
