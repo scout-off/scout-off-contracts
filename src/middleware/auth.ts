@@ -48,7 +48,10 @@ export async function isTokenRevoked(jti: string): Promise<boolean> {
 
 // Session revocation lookups (#1978) are cached briefly so requireAuth does
 // not hit the database on every request; revoking a session clears its entry.
+// The cache is bounded so a long-running process does not keep one entry per
+// session ever seen; once full, the oldest-inserted entry is evicted.
 const SESSION_CACHE_TTL_MS = 30_000;
+export const SESSION_CACHE_MAX_ENTRIES = 10_000;
 const sessionRevocationCache = new Map<string, { revoked: boolean; expiresAt: number }>();
 
 export function clearSessionRevocationCache(sessionIds?: string[]): void {
@@ -61,17 +64,32 @@ export function clearSessionRevocationCache(sessionIds?: string[]): void {
   }
 }
 
+/** Current number of cached session revocation entries (for tests/metrics). */
+export function getSessionRevocationCacheSize(): number {
+  return sessionRevocationCache.size;
+}
+
 /** True when the session is unknown or has been revoked (fails closed). */
 export async function isSessionRevoked(sid: string): Promise<boolean> {
   const cached = sessionRevocationCache.get(sid);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.revoked;
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.revoked;
+    }
+    sessionRevocationCache.delete(sid);
   }
   const session = await prisma.session.findUnique({
     where: { id: sid },
     select: { revokedAt: true },
   });
   const revoked = !session || session.revokedAt !== null;
+  // Re-check after the await: concurrent lookups may have filled the cache.
+  sessionRevocationCache.delete(sid);
+  while (sessionRevocationCache.size >= SESSION_CACHE_MAX_ENTRIES) {
+    const oldest = sessionRevocationCache.keys().next().value;
+    if (oldest === undefined) break;
+    sessionRevocationCache.delete(oldest);
+  }
   sessionRevocationCache.set(sid, {
     revoked,
     expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
