@@ -26,7 +26,7 @@ fn register(h: &Harness) -> u64 {
     let vitals = PlayerVitals {
         age: 20,
         position: String::from_str(&h.env, "ST"),
-        region: String::from_str(&h.env, "EU"),
+        region: String::from_str(&h.env, "GB"),
         nationality: String::from_str(&h.env, "FR"),
     };
     let mut hashes = Vec::new(&h.env);

@@ -10,7 +10,7 @@ fn setup() -> (Env, RegistrationContractClient<'static>, u64) {
     let admin = Address::generate(&env);
     let id = env.register(RegistrationContract, (admin,));
     let client = RegistrationContractClient::new(&env, &id);
-    let scout = client.register_scout(&Address::generate(&env), &String::from_str(&env, "EU"));
+    let scout = client.register_scout(&Address::generate(&env), &String::from_str(&env, "GB"));
     (env, client, scout)
 }
 

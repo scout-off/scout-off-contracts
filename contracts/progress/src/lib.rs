@@ -17,6 +17,9 @@ pub use types::{
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
 
+/// Maximum entries returned by any history page query.
+pub const MAX_HISTORY_PAGE_LIMIT: u32 = 50;
+
 const INSTANCE_TTL_MIN: u32 = 100;
 const INSTANCE_TTL_MAX: u32 = 500;
 
@@ -817,15 +820,13 @@ impl ProgressContract {
     }
 
     /// Paginated history retrieval. Returns entries from `offset+1` to `offset+limit`.
-    /// `limit` is clamped to 1..=50. Returns an empty Vec when `offset` >= total count.
+    /// `limit` is clamped to `1..=MAX_HISTORY_PAGE_LIMIT`. Returns an empty Vec when `offset` >= total count.
     pub fn get_progress_history_page(
         env: Env,
         player_id: u64,
         offset: u32,
         limit: u32,
     ) -> Vec<ProgressEntry> {
-        const MAX_PAGE: u32 = 50;
-
         let count: u32 = env
             .storage()
             .persistent()
@@ -836,7 +837,7 @@ impl ProgressContract {
             return Vec::new(&env);
         }
 
-        let effective_limit = limit.clamp(1, MAX_PAGE);
+        let effective_limit = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
         let start = offset.saturating_add(1); // entries are 1-indexed
                                               // Use saturating_add / saturating_sub to prevent overflow when
                                               // start or effective_limit are near u32::MAX.
@@ -905,8 +906,6 @@ impl ProgressContract {
         cursor_next_index: Option<u32>,
         limit: u32,
     ) -> (Vec<ProgressEntry>, u32, u32) {
-        const MAX_PAGE: u32 = 50;
-
         // Read the actual current count from storage — used both for the
         // initial snapshot and to clamp any caller-supplied snapshot.
         let current_count: u32 = env
@@ -935,7 +934,7 @@ impl ProgressContract {
             return (Vec::new(&env), 0u32, snapshot_count);
         }
 
-        let effective_limit = limit.clamp(1, MAX_PAGE);
+        let effective_limit = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
         // Use saturating_add / saturating_sub to prevent overflow when
         // next_index or effective_limit are near u32::MAX.
         let end = next_index
@@ -979,8 +978,8 @@ impl ProgressContract {
     /// `since_timestamp` (history is chronological, so everything older also
     /// fails the filter).
     ///
-    /// `limit` is clamped to 1..=50. This getter does **not** tell callers
-    /// when results were cut off by `limit` or the page cap; use
+    /// `limit` is clamped to `1..=MAX_HISTORY_PAGE_LIMIT`. This getter does
+    /// **not** tell callers when results were cut off by `limit` or the page cap; use
     /// `get_history_since_v2`, which reports `truncated`.
     ///
     /// Returns an empty Vec if the player has no history or no entries match.
@@ -2407,7 +2406,6 @@ impl ProgressContract {
         since_timestamp: u64,
         limit: u32,
     ) -> (Vec<ProgressEntry>, bool) {
-        const MAX_PAGE: u32 = 50;
         const MAX_PAGES_SCAN: u32 = 10; // bounds cost to ~80 entries max
 
         let mut result: Vec<ProgressEntry> = Vec::new(env);
@@ -2421,7 +2419,7 @@ impl ProgressContract {
             return (result, false);
         }
 
-        let effective_limit = limit.clamp(1, MAX_PAGE);
+        let effective_limit = limit.clamp(1, MAX_HISTORY_PAGE_LIMIT);
         let total_pages = count.div_ceil(HISTORY_PAGE_SIZE);
         let pages_to_scan = total_pages.min(MAX_PAGES_SCAN);
 

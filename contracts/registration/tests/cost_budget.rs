@@ -239,7 +239,7 @@ fn get_players_deduplicates_ids() {
 fn get_scouts_deduplicates_ids() {
     let (env, client) = setup();
     let wallet = Address::generate(&env);
-    let scout_id = client.register_scout(&wallet, &String::from_str(&env, "EU"));
+    let scout_id = client.register_scout(&wallet, &String::from_str(&env, "GB"));
 
     let mut ids: Vec<u64> = Vec::new(&env);
     for _ in 0..20u32 {

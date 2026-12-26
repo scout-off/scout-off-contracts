@@ -149,7 +149,7 @@ echo "==> Seeding a player on the OLD registration contract (player-signed)..."
 stellar contract invoke --id "$OLD_REG_ID" --source smoke-player --network "$NETWORK" \
   -- register_player \
   --wallet "$PLAYER_ADDRESS" \
-  --vitals '{"age":21,"position":"ST","region":"EU","nationality":"NG"}' \
+  --vitals '{"age":21,"position":"ST","region":"GB","nationality":"NG"}' \
   --ipfs_hashes '["QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"]'
 
 echo "==> Seeding progress history on the OLD progress contract..."

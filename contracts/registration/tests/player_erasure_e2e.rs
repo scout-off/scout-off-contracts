@@ -34,7 +34,7 @@ fn vitals(env: &Env) -> PlayerVitals {
     PlayerVitals {
         age: 22,
         position: String::from_str(env, "CM"),
-        region: String::from_str(env, "EU"),
+        region: String::from_str(env, "GB"),
         nationality: String::from_str(env, "BR"),
     }
 }
@@ -152,7 +152,7 @@ fn test_full_erasure_leaves_no_readable_state() {
     let reg_id = h.registration.address.clone();
     let scout_id = h
         .registration
-        .register_scout(&scout_wallet, &String::from_str(env, "EU"));
+        .register_scout(&scout_wallet, &String::from_str(env, "GB"));
     // Elite subscriptions require a wired registration and a verified scout.
     h.scout_access.set_registration_contract(&reg_id);
     h.registration.verify_scout(&scout_id);
@@ -252,7 +252,7 @@ fn test_erasure_blocks_on_outstanding_escrow() {
     xlm_client.mint(&scout_wallet, &10_000_000i128);
     let scout_id = h
         .registration
-        .register_scout(&scout_wallet, &String::from_str(env, "EU"));
+        .register_scout(&scout_wallet, &String::from_str(env, "GB"));
     h.scout_access
         .set_registration_contract(&h.registration.address.clone());
     h.registration.verify_scout(&scout_id);
