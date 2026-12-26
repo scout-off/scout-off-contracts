@@ -93,8 +93,8 @@ describe("issueSep10Token", () => {
   });
 
   it("uses a unique jti per token", async () => {
-    const a = jwt.decode(await issueSep10Token({ sub: "G", role: "p" }, cfg)) as jwt.JwtPayload;
-    const b = jwt.decode(await issueSep10Token({ sub: "G", role: "p" }, cfg)) as jwt.JwtPayload;
+    const a = jwt.decode(await issueSep10Token({ sub: "G", role: "player" }, cfg)) as jwt.JwtPayload;
+    const b = jwt.decode(await issueSep10Token({ sub: "G", role: "player" }, cfg)) as jwt.JwtPayload;
     expect(a.jti).not.toBe(b.jti);
   });
 });

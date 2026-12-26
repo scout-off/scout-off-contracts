@@ -33,19 +33,19 @@ describe("getClientIp", () => {
   });
 
   it("returns req.ip when available", () => {
-    const req = { ip: "1.2.3.4" } as Request & { ip?: string };
+    const req = { ip: "1.2.3.4" };
     expect(getClientIp(req)).toBe("1.2.3.4");
   });
 
   it("falls back to socket address when ip is missing", () => {
     const req = {
       connection: { remoteAddress: "192.168.1.100" },
-    } as Request & { connection?: { remoteAddress?: string } };
+    };
     expect(getClientIp(req)).toBe("192.168.1.100");
   });
 
   it("returns unknown when neither ip nor socket address is available", () => {
-    const req = {} as Request;
+    const req = {};
     expect(getClientIp(req)).toBe("unknown");
   });
 });
@@ -393,9 +393,9 @@ describe("Admin endpoint rate limiting", () => {
 
   function mockAuthMiddleware() {
     jest.mock("../../src/middleware/auth", () => ({
-      requireAuth: jest.fn((req, res, next) => next()),
-      requireAuthAllowUnknown: jest.fn((req, res, next) => next()),
-      requireRole: jest.fn(() => (req, res, next) => next()),
+      requireAuth: jest.fn((_req: unknown, _res: unknown, next: () => void) => next()),
+      requireAuthAllowUnknown: jest.fn((_req: unknown, _res: unknown, next: () => void) => next()),
+      requireRole: jest.fn(() => (_req: unknown, _res: unknown, next: () => void) => next()),
     }));
   }
 

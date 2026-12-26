@@ -100,7 +100,7 @@ async function eddsaToken(
 describe("#1779 JWT asymmetric signing & algorithm pinning", () => {
   it("issueSep10Token signs with EdDSA and includes kid in the header", async () => {
     const token = await issueSep10Token(
-      { sub: claims.sub, role: claims.role },
+      { sub: claims.sub, role: "player" },
       configMod.config
     );
     const parts = token.split(".");

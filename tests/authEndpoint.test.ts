@@ -163,23 +163,23 @@ describe("JWT iss/aud enforcement", () => {
     });
 
   it("accepts a token with the correct iss and aud", async () => {
-    const token = sign({ sub: VALID_ACCOUNT, role: "user" });
+    const token = sign({ sub: VALID_ACCOUNT, role: "player" });
     const decoded = await verifyToken(token);
     expect(decoded.sub).toBe(VALID_ACCOUNT);
   });
 
   it("rejects a token with the wrong audience", async () => {
-    const token = sign({ sub: VALID_ACCOUNT, role: "user" }, { audience: "other-service" });
+    const token = sign({ sub: VALID_ACCOUNT, role: "player" }, { audience: "other-service" });
     await expect(verifyToken(token)).rejects.toThrow();
   });
 
   it("rejects a token with the wrong issuer", async () => {
-    const token = sign({ sub: VALID_ACCOUNT, role: "user" }, { issuer: "https://evil.example" });
+    const token = sign({ sub: VALID_ACCOUNT, role: "player" }, { issuer: "https://evil.example" });
     await expect(verifyToken(token)).rejects.toThrow();
   });
 
   it("rejects a token with no iss or aud", async () => {
-    const token = jwt.sign({ sub: VALID_ACCOUNT, role: "user" }, config.jwtSecret, {
+    const token = jwt.sign({ sub: VALID_ACCOUNT, role: "player" }, config.jwtSecret, {
       algorithm: "HS256",
     });
     await expect(verifyToken(token)).rejects.toThrow();

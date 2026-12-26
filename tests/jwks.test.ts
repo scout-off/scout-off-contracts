@@ -1,7 +1,7 @@
 import { generateKeyPairSync, createPrivateKey, createPublicKey } from "crypto";
 import { buildJwks } from "../src/jwks";
 import { loadSigningKeys } from "../src/keys";
-import { createLocalJWKSet, jwtVerify } from "jose";
+import { createLocalJWKSet, jwtVerify, SignJWT } from "jose";
 import jwt from "jsonwebtoken";
 
 /** Helper to convert PEM to env-safe format (literal \\n) */
@@ -123,7 +123,7 @@ describe("buildJwks", () => {
       expect(jwk).not.toHaveProperty("q");
     });
 
-    it("buildJwks only exports public keys", () => {
+    it("buildJwks only exports public keys", async () => {
       const activeKey = generateTestKeyPair("rotate-1");
       const oldKey = generateTestKeyPair("rotate-2");
 
@@ -155,7 +155,7 @@ describe("buildJwks", () => {
       const header = { alg: "EdDSA", kid: activeKey.kid };
 
       // Use jose to sign with the private key
-      const signedToken = await new jose.SignJWT(payload)
+      const signedToken = await new SignJWT(payload)
         .setProtectedHeader(header)
         .setIssuedAt()
         .setExpirationTime("15m")
@@ -189,7 +189,7 @@ describe("buildJwks", () => {
       const payload = { sub: "test-wallet", role: "scout" };
       const header = { alg: "EdDSA", kid };
 
-      const token = await new jose.SignJWT(payload)
+      const token = await new SignJWT(payload)
         .setProtectedHeader(header)
         .setIssuedAt()
         .setExpirationTime("15m")
@@ -222,7 +222,7 @@ describe("buildJwks", () => {
       const jwkSet = createLocalJWKSet({ keys: jwks.keys });
 
       // Sign with active key
-      const token1 = await new jose.SignJWT({ sub: "user1" })
+      const token1 = await new SignJWT({ sub: "user1" })
         .setProtectedHeader({ alg: "EdDSA", kid: activeKey.kid })
         .setIssuedAt()
         .setExpirationTime("15m")
@@ -235,7 +235,7 @@ describe("buildJwks", () => {
       expect(verified1.sub).toBe("user1");
 
       // Token signed with old key (using its private part which we have for test)
-      const token2 = await new jose.SignJWT({ sub: "user2" })
+      const token2 = await new SignJWT({ sub: "user2" })
         .setProtectedHeader({ alg: "EdDSA", kid: oldKey.kid })
         .setIssuedAt()
         .setExpirationTime("15m")
