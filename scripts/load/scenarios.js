@@ -27,7 +27,10 @@ async function loginMany(baseUrl, kind, count, parallel = 8) {
   async function worker() {
     while (next <= count) {
       const i = next++;
-      out.push({ account: seededKeypair(kind, i).publicKey(), ...(await login(baseUrl, seededKeypair(kind, i))) });
+      out.push({
+        account: seededKeypair(kind, i).publicKey(),
+        ...(await login(baseUrl, seededKeypair(kind, i))),
+      });
     }
   }
   await Promise.all(Array.from({ length: parallel }, worker));
@@ -52,7 +55,8 @@ const scenarios = {
     legs: ["GET /auth"],
     async prepare() {
       const accounts = [];
-      for (let i = 1; i <= LOGIN_WALLETS; i++) accounts.push(seededKeypair("player", i).publicKey());
+      for (let i = 1; i <= LOGIN_WALLETS; i++)
+        accounts.push(seededKeypair("player", i).publicKey());
       return { nextAccount: cycler(accounts) };
     },
     requests: (s) => [
@@ -72,7 +76,8 @@ const scenarios = {
     legs: ["GET /auth", "POST /auth"],
     async prepare() {
       const keypairs = [];
-      for (let i = 1; i <= LOGIN_WALLETS; i++) keypairs.push(seededKeypair("player", i));
+      for (let i = 1; i <= LOGIN_WALLETS; i++)
+        keypairs.push(seededKeypair("player", i));
       return { nextKeypair: cycler(keypairs) };
     },
     requests: (s) => [
@@ -94,9 +99,14 @@ const scenarios = {
         setupRequest(req, ctx) {
           // A failed GET leaves no challenge; send an empty transaction so the
           // failure is visible as a 400 instead of stalling the connection.
-          const transaction = ctx.challenge ? signChallenge(ctx.challenge, ctx.keypair) : "";
+          const transaction = ctx.challenge
+            ? signChallenge(ctx.challenge, ctx.keypair)
+            : "";
           req.headers = { ...req.headers, "content-type": "application/json" };
-          req.body = JSON.stringify({ transaction, account: ctx.keypair.publicKey() });
+          req.body = JSON.stringify({
+            transaction,
+            account: ctx.keypair.publicKey(),
+          });
           return req;
         },
       },
@@ -119,7 +129,9 @@ const scenarios = {
         path: "/auth/refresh",
         setupRequest(req) {
           req.headers = { ...req.headers, "content-type": "application/json" };
-          req.body = JSON.stringify({ refreshToken: s.pool.shift() ?? "pool-exhausted" });
+          req.body = JSON.stringify({
+            refreshToken: s.pool.shift() ?? "pool-exhausted",
+          });
           return req;
         },
         onResponse(status, body) {
@@ -158,8 +170,14 @@ const scenarios = {
         headers: { authorization: `Bearer ${scouts[0].token}` },
       });
       const body = await probe.json();
-      if (probe.status !== 200 || !Array.isArray(body.players) || body.players.length !== 1) {
-        throw new Error(`players probe failed: ${probe.status} ${JSON.stringify(body)}`);
+      if (
+        probe.status !== 200 ||
+        !Array.isArray(body.players) ||
+        body.players.length !== 1
+      ) {
+        throw new Error(
+          `players probe failed: ${probe.status} ${JSON.stringify(body)}`,
+        );
       }
       return { pool, newBrowse };
     },
@@ -202,7 +220,10 @@ const scenarios = {
         method: "GET",
         path: "/api/tokens/me",
         setupRequest(req) {
-          req.headers = { ...req.headers, authorization: `Bearer ${s.nextToken()}` };
+          req.headers = {
+            ...req.headers,
+            authorization: `Bearer ${s.nextToken()}`,
+          };
           return req;
         },
       },

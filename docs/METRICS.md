@@ -10,7 +10,7 @@ The backend exposes Prometheus metrics at `GET /metrics` (text exposition format
 Authorization: Bearer <METRICS_TOKEN>
 ```
 
-Query-string tokens are rejected (they would be written to access logs). The token is compared in constant time. Generate one with `openssl rand -hex 32`.
+HTTP Basic auth with the token as the password also works. The token must be at least 24 bytes; a shorter one is treated as unset. Query-string tokens are rejected unless `METRICS_ALLOW_QUERY_TOKEN=true` (they can end up in proxy access logs). The token is compared in constant time. Generate one with `openssl rand -hex 32`.
 
 ## Metrics
 

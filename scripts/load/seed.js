@@ -10,7 +10,13 @@
 // compose stack's database is scoutchain_load).
 
 const { Client } = require("pg");
-const { DATASET, REGIONS, POSITIONS, seededKeypair, assertLocalTarget } = require("./lib");
+const {
+  DATASET,
+  REGIONS,
+  POSITIONS,
+  seededKeypair,
+  assertLocalTarget,
+} = require("./lib");
 
 /** Small deterministic PRNG (mulberry32) so every run seeds identical data. */
 function prng(seed) {
@@ -45,7 +51,7 @@ async function insertBatched(client, table, columns, rows, batchSize = 1000) {
     });
     await client.query(
       `INSERT INTO ${table} (${columns.join(",")}) VALUES ${tuples.join(",")}`,
-      params
+      params,
     );
   }
 }
@@ -56,7 +62,7 @@ async function seed(databaseUrl) {
   if (!dbName.includes("load") && process.env.LOAD_ALLOW_TRUNCATE !== "1") {
     throw new Error(
       `Refusing to wipe database '${dbName}': its name does not contain "load". ` +
-        "Set LOAD_ALLOW_TRUNCATE=1 to override."
+        "Set LOAD_ALLOW_TRUNCATE=1 to override.",
     );
   }
 
@@ -71,7 +77,7 @@ async function seed(databaseUrl) {
       `TRUNCATE players, scouts, scout_subscriptions, validators, admins,
                 sep10_challenges, refresh_tokens, revoked_tokens,
                 sessions, session_refresh_tokens
-       RESTART IDENTITY CASCADE`
+       RESTART IDENTITY CASCADE`,
     );
 
     const players = [];
@@ -94,9 +100,20 @@ async function seed(databaseUrl) {
     await insertBatched(
       client,
       "players",
-      ["player_id", "wallet", "age", "position", "region", "nationality", "ipfs_hashes",
-        "level", "deactivated", "registered_at", "updated_at"],
-      players
+      [
+        "player_id",
+        "wallet",
+        "age",
+        "position",
+        "region",
+        "nationality",
+        "ipfs_hashes",
+        "level",
+        "deactivated",
+        "registered_at",
+        "updated_at",
+      ],
+      players,
     );
 
     const scouts = [];
@@ -106,10 +123,18 @@ async function seed(databaseUrl) {
       scouts.push([i, wallet, "NG", true, now - 86_400]);
       subs.push([wallet, "Pro", now - 86_400, now + 365 * 86_400]);
     }
-    await insertBatched(client, "scouts",
-      ["scout_id", "wallet", "region", "verified", "registered_at"], scouts);
-    await insertBatched(client, "scout_subscriptions",
-      ["scout", "tier", "subscribed_at", "expires_at"], subs);
+    await insertBatched(
+      client,
+      "scouts",
+      ["scout_id", "wallet", "region", "verified", "registered_at"],
+      scouts,
+    );
+    await insertBatched(
+      client,
+      "scout_subscriptions",
+      ["scout", "tier", "subscribed_at", "expires_at"],
+      subs,
+    );
 
     await client.query("COMMIT");
     await client.query("ANALYZE players, scouts, scout_subscriptions");
@@ -131,7 +156,9 @@ if (require.main === module) {
     process.exit(1);
   }
   seed(url)
-    .then((r) => console.log(`Seeded ${r.players} players and ${r.scouts} Pro scouts.`))
+    .then((r) =>
+      console.log(`Seeded ${r.players} players and ${r.scouts} Pro scouts.`),
+    )
     .catch((err) => {
       console.error(err.message);
       process.exit(1);

@@ -14,6 +14,7 @@
     "dev": "ts-node src/server.ts",
     "stellar-toml": "npm run -s build && node dist/stellarToml.js",
     "reconcile-indexer": "node scripts/reconcile-indexer.js",
+    "audit-events": "node scripts/audit-event-history.js",
     "test": "jest",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests --ext .ts",

@@ -13,9 +13,48 @@ const DATASET = {
 };
 
 /** Codes accepted by src/services/players.ts. */
-const REGIONS = ["NG", "GH", "KE", "ZA", "CI", "SN", "CM", "MA", "TN", "EG", "BR", "AR", "UY", "CO",
-  "MX", "US", "DE", "FR", "ES", "IT", "GB", "PT", "NL", "BE", "JP", "KR", "AU"];
-const POSITIONS = ["GK", "CB", "LB", "RB", "CDM", "CM", "CAM", "LW", "RW", "ST", "CF"];
+const REGIONS = [
+  "NG",
+  "GH",
+  "KE",
+  "ZA",
+  "CI",
+  "SN",
+  "CM",
+  "MA",
+  "TN",
+  "EG",
+  "BR",
+  "AR",
+  "UY",
+  "CO",
+  "MX",
+  "US",
+  "DE",
+  "FR",
+  "ES",
+  "IT",
+  "GB",
+  "PT",
+  "NL",
+  "BE",
+  "JP",
+  "KR",
+  "AU",
+];
+const POSITIONS = [
+  "GK",
+  "CB",
+  "LB",
+  "RB",
+  "CDM",
+  "CM",
+  "CAM",
+  "LW",
+  "RW",
+  "ST",
+  "CF",
+];
 
 /**
  * Deterministic keypair for a seeded wallet, so the seeder and the load
@@ -39,7 +78,7 @@ function assertLocalTarget(urlString, what) {
     throw new Error(
       `${what} host '${hostname}' is not local. The load test must not run ` +
         "against shared infrastructure; set LOAD_ALLOW_NONLOCAL=1 only for a " +
-        "dedicated, disposable environment you own."
+        "dedicated, disposable environment you own.",
     );
   }
 }
@@ -60,7 +99,10 @@ async function login(baseUrl, keypair) {
   const r = await fetch(`${baseUrl}/auth`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ transaction: signChallenge(challenge, keypair), account }),
+    body: JSON.stringify({
+      transaction: signChallenge(challenge, keypair),
+      account,
+    }),
   });
   if (!r.ok) throw new Error(`POST /auth ${r.status}: ${await r.text()}`);
   return r.json();

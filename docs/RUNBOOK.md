@@ -906,6 +906,38 @@ A surplus alone does not require pausing. Investigate via `audit-event-history.j
 and document the finding. If it cannot be explained, treat it as a potential
 accounting regression and escalate.
 
+## Operational Node Tools
+
+Install once with `npm install`. Both tools read contract IDs from the environment or from `.env.contracts`.
+
+### Indexer reconciliation
+
+```bash
+npm run reconcile-indexer
+```
+
+See [INDEXER.md](INDEXER.md) for options and exit codes.
+
+### Event-history audit
+
+Rebuilds a player's state from raw contract events and cross-checks it against live contract state and, when `DATABASE_URL` is set, the indexer. Run `npm run audit-events -- --help` for all flags. Exit codes: `0` clean, `1` inconsistencies found, `2` configuration error.
+
+```bash
+# Testnet example: audit player 42 and emit JSON
+RPC_URL=https://soroban-testnet-rpc.stellar.org \
+REGISTRATION_CONTRACT_ID=C... VERIFICATION_CONTRACT_ID=C... \
+PROGRESS_CONTRACT_ID=C... SCOUT_ACCESS_CONTRACT_ID=C... \
+DATABASE_URL=postgres://... \
+  npm run audit-events -- 42 --json
+
+# Sample the first 50 players
+npm run audit-events -- all --sample 50
+```
+
+See [EVENT_AUDIT.md](EVENT_AUDIT.md) for how to interpret the findings.
+
+---
+
 ## Related Documentation
 
 - [DEPLOYMENT.md](DEPLOYMENT.md) — contract deployment order and initialization

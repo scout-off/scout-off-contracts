@@ -34,7 +34,12 @@ const REPO = path.resolve(HERE, "../..");
 const COMPOSE = ["compose", "-f", path.join(HERE, "docker-compose.load.yml")];
 
 function parseArgs(argv) {
-  const args = { stack: true, keep: false, writeBaseline: false, scenarios: null };
+  const args = {
+    stack: true,
+    keep: false,
+    writeBaseline: false,
+    scenarios: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--no-stack") args.stack = false;
@@ -44,7 +49,9 @@ function parseArgs(argv) {
     else if (a === "--duration") args.duration = Number(argv[++i]);
     else if (a === "--connections") args.connections = Number(argv[++i]);
     else if (a === "--help" || a === "-h") {
-      console.log(fs.readFileSync(__filename, "utf8").split("\n").slice(1, 20).join("\n"));
+      console.log(
+        fs.readFileSync(__filename, "utf8").split("\n").slice(1, 20).join("\n"),
+      );
       process.exit(0);
     } else throw new Error(`Unknown argument: ${a}`);
   }
@@ -52,7 +59,11 @@ function parseArgs(argv) {
 }
 
 function sh(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { cwd: REPO, encoding: "utf8", ...opts }).trim();
+  return execFileSync(cmd, args, {
+    cwd: REPO,
+    encoding: "utf8",
+    ...opts,
+  }).trim();
 }
 
 function tryRun(cmd, args) {
@@ -77,7 +88,11 @@ function stackEnv() {
 
 function hardware() {
   const cpus = os.cpus();
-  const dockerInfo = tryRun("docker", ["info", "--format", "{{.NCPU}} CPUs, {{.MemTotal}} bytes, {{.ServerVersion}}"]);
+  const dockerInfo = tryRun("docker", [
+    "info",
+    "--format",
+    "{{.NCPU}} CPUs, {{.MemTotal}} bytes, {{.ServerVersion}}",
+  ]);
   return {
     cpuModel: cpus[0]?.model ?? "unknown",
     logicalCpus: cpus.length,
@@ -89,11 +104,20 @@ function hardware() {
   };
 }
 
-async function runScenario(name, def, { baseUrl, connections, duration, warmup }) {
+async function runScenario(
+  name,
+  def,
+  { baseUrl, connections, duration, warmup },
+) {
   const state = await def.prepare({ baseUrl, connections });
 
   if (warmup > 0) {
-    await autocannon({ url: baseUrl, connections, duration: warmup, requests: def.requests(state) });
+    await autocannon({
+      url: baseUrl,
+      connections,
+      duration: warmup,
+      requests: def.requests(state),
+    });
   }
 
   const overall = [];
@@ -130,16 +154,23 @@ async function runScenario(name, def, { baseUrl, connections, duration, warmup }
     durationS: result.duration,
     requests: responses,
     throughputRps: Math.round((responses / result.duration) * 10) / 10,
-    errorRate: responses + reqErrors === 0 ? 1 : Math.round((failed / (responses + reqErrors)) * 1e4) / 1e4,
+    errorRate:
+      responses + reqErrors === 0
+        ? 1
+        : Math.round((failed / (responses + reqErrors)) * 1e4) / 1e4,
     statusCodes: status,
     connectionErrors: reqErrors,
     timeouts: result.timeouts,
     latencyMs: summarise(overall),
   };
   if (def.legs.length > 1) {
-    out.legs = Object.fromEntries(def.legs.map((label, i) => [label, summarise(perLeg[i])]));
+    out.legs = Object.fromEntries(
+      def.legs.map((label, i) => [label, summarise(perLeg[i])]),
+    );
     // One "operation" = one pass over every leg (e.g. one completed login).
-    out.operationsPerSec = Math.round((perLeg[perLeg.length - 1].length / result.duration) * 10) / 10;
+    out.operationsPerSec =
+      Math.round((perLeg[perLeg.length - 1].length / result.duration) * 10) /
+      10;
   }
   return out;
 }
@@ -151,9 +182,13 @@ function table(results) {
   ];
   for (const [name, r] of Object.entries(results.scenarios)) {
     const l = r.latencyMs;
-    rows.push(`| ${name} — ${r.title} | ${r.throughputRps} | ${l.p50} | ${l.p95} | ${l.p99} | ${(r.errorRate * 100).toFixed(2)}% |`);
+    rows.push(
+      `| ${name} — ${r.title} | ${r.throughputRps} | ${l.p50} | ${l.p95} | ${l.p99} | ${(r.errorRate * 100).toFixed(2)}% |`,
+    );
     for (const [leg, s] of Object.entries(r.legs ?? {})) {
-      rows.push(`| &nbsp;&nbsp;↳ ${leg} | | ${s.p50} | ${s.p95} | ${s.p99} | |`);
+      rows.push(
+        `| &nbsp;&nbsp;↳ ${leg} | | ${s.p50} | ${s.p95} | ${s.p99} | |`,
+      );
     }
   }
   return rows.join("\n");
@@ -163,7 +198,8 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const baseUrl = process.env.LOAD_BASE_URL || "http://127.0.0.1:3100";
   const databaseUrl =
-    process.env.LOAD_DATABASE_URL || "postgresql://scoutchain:scoutchain@127.0.0.1:55432/scoutchain_load";
+    process.env.LOAD_DATABASE_URL ||
+    "postgresql://scoutchain:scoutchain@127.0.0.1:55432/scoutchain_load";
   const settings = {
     connections: args.connections ?? Number(process.env.LOAD_CONNECTIONS || 10),
     duration: args.duration ?? Number(process.env.LOAD_DURATION || 30),
@@ -173,18 +209,29 @@ async function main() {
   assertLocalTarget(databaseUrl, "Database");
 
   const names = args.scenarios ?? Object.keys(scenarios);
-  for (const n of names) if (!scenarios[n]) throw new Error(`Unknown scenario '${n}' (have: ${Object.keys(scenarios).join(", ")})`);
+  for (const n of names)
+    if (!scenarios[n])
+      throw new Error(
+        `Unknown scenario '${n}' (have: ${Object.keys(scenarios).join(", ")})`,
+      );
 
   let startedStack = false;
   const env = stackEnv();
   try {
     if (args.stack) {
-      console.log("==> Building and starting the load-test stack (docker compose)...");
-      sh("docker", [...COMPOSE, "up", "-d", "--build", "--wait"], { env, stdio: "inherit" });
+      console.log(
+        "==> Building and starting the load-test stack (docker compose)...",
+      );
+      sh("docker", [...COMPOSE, "up", "-d", "--build", "--wait"], {
+        env,
+        stdio: "inherit",
+      });
       startedStack = true;
     }
 
-    console.log(`==> Seeding ${DATASET.players} players and ${DATASET.scouts} Pro scouts...`);
+    console.log(
+      `==> Seeding ${DATASET.players} players and ${DATASET.scouts} Pro scouts...`,
+    );
     await seed(databaseUrl);
 
     const results = {
@@ -196,12 +243,17 @@ async function main() {
     };
 
     for (const name of names) {
-      console.log(`==> ${name}: ${scenarios[name].title} (${settings.connections} conns, ${settings.duration}s)`);
-      const r = await runScenario(name, scenarios[name], { baseUrl, ...settings });
+      console.log(
+        `==> ${name}: ${scenarios[name].title} (${settings.connections} conns, ${settings.duration}s)`,
+      );
+      const r = await runScenario(name, scenarios[name], {
+        baseUrl,
+        ...settings,
+      });
       results.scenarios[name] = r;
       console.log(
         `    ${r.throughputRps} req/s  p50 ${r.latencyMs.p50} ms  p95 ${r.latencyMs.p95} ms  ` +
-          `p99 ${r.latencyMs.p99} ms  errors ${(r.errorRate * 100).toFixed(2)}%`
+          `p99 ${r.latencyMs.p99} ms  errors ${(r.errorRate * 100).toFixed(2)}%`,
       );
     }
 
@@ -209,7 +261,10 @@ async function main() {
     fs.mkdirSync(dir, { recursive: true });
     const json = JSON.stringify(results, null, 2) + "\n";
     fs.writeFileSync(path.join(dir, "latest.json"), json);
-    fs.writeFileSync(path.join(dir, `${results.recordedAt.replace(/[:.]/g, "-")}.json`), json);
+    fs.writeFileSync(
+      path.join(dir, `${results.recordedAt.replace(/[:.]/g, "-")}.json`),
+      json,
+    );
     if (args.writeBaseline) {
       fs.writeFileSync(path.join(HERE, "baseline.json"), json);
       console.log("==> Wrote scripts/load/baseline.json");
