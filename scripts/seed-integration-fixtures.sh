@@ -76,7 +76,7 @@ invoke --id "$SCOUT_ACCESS_CONTRACT_ID" --source it-elite-scout -- subscribe \
 TRIAL_PLAYER_ID="$(invoke --id "$REGISTRATION_CONTRACT_ID" --source it-trial-player -- register_player \
   --wallet "$TRIAL_PLAYER_ADDRESS" \
   --vitals '{"age":20,"position":"CM","region":"GH","nationality":"GH"}' \
-  --ipfs_hashes '["QmTestHighlight2","QmTestPhoto2"]' | tr -d '"[:space:]')"
+  --ipfs_hashes '["QmTestHighLight2x11111111111111111111111111111","QmTestPhoto2x111111111111111111111111111111111"]' | tr -d '"[:space:]')"
 for cid in QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o QmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR; do
   invoke --id "$VERIFICATION_CONTRACT_ID" --source it-validator -- approve_milestone \
     --validator_wallet "$VALIDATOR_ADDRESS" --player_id "$TRIAL_PLAYER_ID" \
