@@ -3200,7 +3200,10 @@ mod tests {
             region: String::from_str(&env, &padded),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         assert!(client
             .try_register_player(&wallet, &vitals, &hashes)
             .is_ok());

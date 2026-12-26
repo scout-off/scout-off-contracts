@@ -167,15 +167,17 @@ Returns the assigned `player_id`.
 | **Errors** | `AlreadyRegistered` · `InvalidInput` (field too long, bad hash count, invalid CID, or duplicate hash) · `NotInitialized` · `ContractPaused` · `Overflow` |
 
 Constraints:
-- `position`, `region` and `nationality` max 64 bytes each before canonicalisation; `region` and `nationality` must use an assigned ISO 3166-1 alpha-2 country code (`region` may add an ISO 3166-2 subdivision, e.g. `NG-LA`)
+- `position` max 64 bytes
+- `region`: assigned ISO 3166-1 alpha-2 country code, optionally followed by `-` and a 1–3 character alphanumeric ISO 3166-2 subdivision (e.g. `NG`, `NG-LA`); input is trimmed and upper-cased, and raw input must be ≤ 64 bytes
+- `nationality`: an assigned ISO 3166-1 alpha-2 code (e.g. `NG`) after trimming and upper-casing; raw input must be ≤ 64 bytes
 - `ipfs_hashes` must contain 1–10 entries, each a syntactically valid IPFS CID — CIDv0 (`Qm…`, exactly 46 base58btc characters) or CIDv1 base32 (`baf…`, 59–128 lowercase base32 characters) — with no duplicate entries. Empty strings, whitespace, URLs (`https://…`, `ipfs://…`, `javascript:…`) and other arbitrary strings are rejected with `InvalidInput`. Validation is shared with `verification`/`scout_access` via `scoutchain_shared_types::validate_cid`. Bare Arweave transaction ids are not accepted.
-- Player vitals (`position`, `region`, `nationality`, `age`) are write-once at registration time and immutable post-registration. Length limits are strictly enforced during `register_player` and cannot be bypassed via post-registration mutation.
+- Player vitals (`position`, `region`, `nationality`, `age`) are write-once at registration time and immutable post-registration. Length and format checks are strictly enforced during `register_player` and cannot be bypassed via post-registration mutation.
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- register_player \
   --wallet $PLAYER_ADDRESS \
-  --vitals '{"age":20,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
+  --vitals '{"age":20,"position":"Forward","region":"NG-LA","nationality":"NG"}' \
   --ipfs_hashes '["QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"]'
 ```
 
@@ -183,7 +185,7 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
 
 #### `update_profile(player_id: u64, ipfs_hashes: Vec<String>) -> Result<(), ScoutChainError>`
 
-Replace a player's IPFS content hashes (highlight reels, photos). Note that `update_profile` accepts only `ipfs_hashes` and does not take or modify `PlayerVitals` fields. Because player vitals are write-once at registration time and immutable post-registration, length validation runs exclusively during `register_player` and no post-registration update path exists to set or modify vitals.
+Replace a player's IPFS content hashes (highlight reels, photos). Note that `update_profile` accepts only `ipfs_hashes` and does not take or modify `PlayerVitals` fields. Because player vitals are write-once at registration time and immutable post-registration, length and format validation (including the ISO 3166 `region` / `nationality` checks) runs exclusively during `register_player` and no post-registration update path exists to set or modify vitals.
 
 | | |
 |---|---|
@@ -350,13 +352,13 @@ Scouts start as unverified (`verified: false`); call `verify_scout` to promote.
 | | |
 |---|---|
 | **Auth** | `wallet` must sign |
-| **Errors** | `AlreadyRegistered` · `InvalidInput` (region >128 bytes) · `NotInitialized` · `ContractPaused` · `Overflow` |
+| **Errors** | `AlreadyRegistered` · `InvalidInput` (region not `AA` / `AA-XXX` after trim + upper-case, or raw input > 64 bytes) · `NotInitialized` · `ContractPaused` · `Overflow` |
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- register_scout \
   --wallet $SCOUT_ADDRESS \
-  --region '"West Africa"'
+  --region '"NG-LA"'
 ```
 
 ---
@@ -670,6 +672,8 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID -- get_scout_count
 Scout discovery query. Returns up to 50 player profiles matching the given
 region, position, and minimum progress level.
 
+A non-empty `region` filter is canonicalised the same way as at registration (ISO 3166-1 alpha-2 country code, optionally followed by `-` and a 1–3 character alphanumeric ISO 3166-2 subdivision (e.g. `NG`, `NG-LA`); input is trimmed and upper-cased, and raw input must be ≤ 64 bytes); a malformed value returns `InvalidInput`. Pass `""` for no region filter.
+
 Uses the composite `PlayersByLevelRegion(level, region)` index as the entry
 point so only players that already satisfy the level+region criteria are loaded.
 Gas cost is proportional to the number of matching players, not the total player
@@ -711,7 +715,7 @@ Pagination:
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- filter_players \
-  --region '"West Africa"' \
+  --region '"NG-LA"' \
   --position '"Forward"' \
   --min_level '"Unverified"' \
   --offset 0 \
@@ -858,7 +862,7 @@ The signed message covers: `wallet || role(Player=0) || profile_data_hash || new
 stellar contract invoke --id $NEW_REGISTRATION_CONTRACT_ID \
   -- redeem_migration_player \
   --wallet $PLAYER_ADDRESS \
-  --vitals '{"age":20,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
+  --vitals '{"age":20,"position":"Forward","region":"NG-LA","nationality":"NG"}' \
   --ipfs_hashes '["QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"]' \
   --level Unverified \
   --player_id 1 \
@@ -887,7 +891,7 @@ The signed message covers: `wallet || role(Scout=1) || region_hash || new_contra
 stellar contract invoke --id $NEW_REGISTRATION_CONTRACT_ID \
   -- redeem_migration_scout \
   --wallet $SCOUT_ADDRESS \
-  --region '"West Africa"' \
+  --region '"NG-LA"' \
   --scout_id 1 \
   --registered_at 1700000000 \
   --verified false \
@@ -3609,7 +3613,7 @@ for audit but `has_evidence_access` returns `false`.
 > **Historical Fee Configs & Auditability**
 > The `scout_access` contract stores the *current* `FeeConfig` on-chain (retrievable via `get_fee_config`) and a bounded on-chain trail of the **last 5 previous configs** (retrievable via `get_fee_config_history`). The history list is maintained oldest-first and is capped at 5 entries; when the cap is reached the oldest entry is evicted on the next `update_fee_config` call.
 >
-> This lightweight on-chain trail lets you read the immediately-previous fee configuration without depending on the off-chain indexer, making it suitable for quick audits or on-chain fee-change verification. For a *complete*, unbounded audit trail — including all historical fee rates for verifying that a contact fee or subscription payment matched the rate in effect at that time — replay the `fee_config_updated` event logs via the off-chain indexer's `fee_config_history` table (see [001_initial_schema.sql](migrations/001_initial_schema.sql#L135-L148)).
+> This lightweight on-chain trail lets you read the immediately-previous fee configuration without depending on the off-chain indexer, making it suitable for quick audits or on-chain fee-change verification. For a *complete*, unbounded audit trail — including all historical fee rates for verifying that a contact fee or subscription payment matched the rate in effect at that time — replay the `fee_config_updated` event logs via the off-chain indexer's `fee_config_history` table (see [`fee_config_history` in 001_initial_schema.sql](../migrations/001_initial_schema.sql)).
 
 ### Functions
 
@@ -3856,7 +3860,7 @@ decrease).
 
 > [!NOTE]
 > **Historical Fee Configs & Auditability**
-> Adjusting the fee config emits the `fee_config_updated` event containing both the old and new `FeeConfig` values and also pushes the previous config into the bounded on-chain history (last 5 entries, oldest-first, accessible via `get_fee_config_history`). For a complete unbounded audit trail, replay events into the indexer's `fee_config_history` table (see [001_initial_schema.sql](migrations/001_initial_schema.sql#L135-L148)).
+> Adjusting the fee config emits the `fee_config_updated` event containing both the old and new `FeeConfig` values and also pushes the previous config into the bounded on-chain history (last 5 entries, oldest-first, accessible via `get_fee_config_history`). For a complete unbounded audit trail, replay events into the indexer's `fee_config_history` table (see [`fee_config_history` in 001_initial_schema.sql](../migrations/001_initial_schema.sql)).
 >
 > **This call also emits a second, additive event: `fee_config_delay_bypassed`** — same `(old_config, new_config)` data shape as `fee_config_updated`, emitted in the same transaction — specifically so that indexers/auditors can distinguish "this fee change bypassed the 7-day delay via `update_fee_config`" from "this fee change went through `activate_fee_config` after the full delay," which otherwise emit an identical `fee_config_updated` event and are not otherwise distinguishable from the event stream alone. See [`docs/FEE_CONFIG_PROPOSAL_DESIGN.md`](FEE_CONFIG_PROPOSAL_DESIGN.md#fee_config_delay_bypassed-new-1055).
 
@@ -5487,8 +5491,8 @@ Which fields are meaningful per contract (N/A fields are always `false`):
 pub struct PlayerVitals {
     pub age: u32,
     pub position: String,  // max 64 bytes
-    pub region: String,    // max 64 bytes
-    pub nationality: String, // assigned ISO 3166-1 alpha-2 code (e.g. "NG"), max 64 bytes before trimming
+    pub region: String,    // assigned ISO 3166-1 alpha-2 + optional "-" + 1–3 char subdivision, e.g. "NG", "NG-LA" (trimmed, upper-cased; raw ≤ 64 bytes)
+    pub nationality: String, // assigned ISO 3166-1 alpha-2 code after trim + upper-case; raw ≤ 64 bytes
 }
 ```
 
@@ -5512,7 +5516,7 @@ pub struct PlayerProfile {
 pub struct ScoutProfile {
     pub scout_id: u64,
     pub wallet: Address,
-    pub region: String,   // max 128 bytes
+    pub region: String,   // ISO 3166-1 alpha-2 + optional "-" + 1–3 char subdivision, e.g. "NG", "NG-LA" (trimmed, upper-cased; raw ≤ 64 bytes)
     pub verified: bool,
     pub registered_at: u64, // Unix seconds
 }
@@ -5778,7 +5782,7 @@ pub struct TrialOffer {
 | 6 | `ValidatorInactive` | Validator has been revoked |
 | 7 | `ValidatorAlreadyRegistered` | Wallet already registered as validator |
 | 8 | `PlayerNotFound` | Invalid `player_id` |
-| 9 | `InvalidInput` | Bad evidence hash, credentials too long, or region too long |
+| 9 | `InvalidInput` | Bad evidence hash, credentials too long, or malformed region (not `AA` / `AA-XXX`) |
 | 10 | `ReasonTooLong` | Revocation reason exceeds 128 bytes |
 | 11 | `AlreadyConfigured` | `set_progress_contract` called twice |
 | 12 | `ProgressCallFailed` | Cross-contract `advance_level` failed |
