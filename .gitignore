@@ -90,3 +90,5 @@ changes.md
 
 # Test-suite change summary (local tracking only)
 TEST-CHANGES.md
+# Session change summaries (numbered)
+changes-*.md

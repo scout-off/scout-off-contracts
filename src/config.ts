@@ -1,6 +1,14 @@
 import { Networks, StrKey } from "@stellar/stellar-sdk";
 import { loadSigningKeys, SigningKeys } from "./keys";
 import type { Role } from "./roles";
+import {
+  DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+  DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS,
+  MAX_ACCESS_TOKEN_TTL_SECONDS,
+  MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS,
+} from "./constants";
+
+export { DEFAULT_REFRESH_TOKEN_TTL_SECONDS, MAX_ACCESS_TOKEN_TTL_SECONDS };
 
 export const SUPPORTED_NETWORKS = ["testnet", "mainnet", "local", "custom"] as const;
 export type StellarNetwork = (typeof SUPPORTED_NETWORKS)[number];
@@ -63,10 +71,6 @@ export interface JwtPayload {
 const MIN_JWT_SECRET_BYTES = 32;
 
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
-export const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
-export const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
-const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
-const MAX_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 
 const MAX_RATE_LIMIT = 10_000;
 const MAX_UNCONSUMED_CHALLENGES = 100;

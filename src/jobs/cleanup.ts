@@ -1,11 +1,6 @@
 import { prisma } from "../db";
 import { config } from "../config";
-
-/**
- * Maximum access token TTL in seconds (15 minutes).
- * Used as a fallback when expires_at is NULL in revoked_tokens.
- */
-const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
+import { MAX_ACCESS_TOKEN_TTL_SECONDS } from "../constants";
 
 /**
  * Cleanup policy intervals (in days/seconds)
@@ -52,7 +47,10 @@ async function cleanupRefreshTokens(): Promise<number> {
 
 /**
  * Delete revoked tokens where the expiry has passed.
- * Falls back to created_at + max_ttl if expires_at is NULL.
+ * Falls back to created_at + max_ttl if expires_at is NULL. The fallback
+ * must be at least MAX_ACCESS_TOKEN_TTL_SECONDS: revoked access tokens may
+ * have a NULL expires_at, and using a shorter window would delete rows for
+ * tokens that are still valid.
  */
 async function cleanupRevokedTokens(): Promise<number> {
   const now = new Date();
