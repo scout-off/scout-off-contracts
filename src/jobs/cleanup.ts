@@ -1,5 +1,6 @@
 import { prisma } from "../db";
 import { config } from "../config";
+import { logger } from "../logger";
 
 /**
  * Maximum access token TTL in seconds (15 minutes).
@@ -13,6 +14,7 @@ const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 const CHALLENGE_CLEANUP_DAYS = 1;
 const REFRESH_TOKEN_CLEANUP_DAYS = 1;
 const REFRESH_TOKEN_REVOKED_CLEANUP_DAYS = 1;
+const SESSION_CLEANUP_DAYS = 1;
 
 /**
  * Delete expired SEP-10 challenges that are older than the cleanup window.
@@ -69,22 +71,47 @@ async function cleanupRevokedTokens(): Promise<number> {
 }
 
 /**
+ * Delete revoked sessions older than the cleanup window.
+ * Session refresh tokens are removed by the ON DELETE CASCADE relation.
+ */
+async function cleanupSessions(): Promise<number> {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - SESSION_CLEANUP_DAYS);
+
+  const result = await prisma.session.deleteMany({
+    where: {
+      revokedAt: { lt: cutoff },
+    },
+  });
+
+  return result.count;
+}
+
+/**
  * Run all cleanup jobs and return summary of deleted rows.
  */
 export async function runCleanup(): Promise<{
   sep10Challenges: number;
   refreshTokens: number;
   revokedTokens: number;
+  sessions: number;
 }> {
   const sep10Challenges = await cleanupSep10Challenges();
   const refreshTokens = await cleanupRefreshTokens();
   const revokedTokens = await cleanupRevokedTokens();
+  const sessions = await cleanupSessions();
 
   return {
     sep10Challenges,
     refreshTokens,
     revokedTokens,
+    sessions,
   };
+}
+
+export interface CleanupJobHandle {
+  /** Stop the scheduled cleanup runs. */
+  stop(): void;
 }
 
 /**
@@ -94,45 +121,58 @@ export async function runCleanup(): Promise<{
  *
  * @param intervalSeconds Interval in seconds between runs. Uses config.cleanupIntervalSeconds if not provided.
  */
-export function startCleanupJob(intervalSeconds?: number) {
+export function startCleanupJob(
+  intervalSeconds?: number
+): CleanupJobHandle | undefined {
   const interval = intervalSeconds ?? config.cleanupIntervalSeconds;
 
   if (interval <= 0) {
-    console.log("Cleanup job disabled (CLEANUP_INTERVAL_SECONDS <= 0)");
-    return;
+    logger.info("Cleanup job disabled (CLEANUP_INTERVAL_SECONDS <= 0)");
+    return undefined;
   }
 
-  console.log(`Starting cleanup job with interval ${interval}s`);
+  logger.info({ intervalSeconds: interval }, "Starting cleanup job");
 
   // Run immediately on startup
   runCleanup()
     .then((result) => {
-      console.log(`Initial cleanup: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Initial cleanup complete");
     })
     .catch((error) => {
-      console.error("Cleanup job failed on startup:", error);
+      logger.error({ err: error }, "Cleanup job failed on startup");
     });
 
   // Then run on interval
   const intervalId = setInterval(async () => {
     try {
       const result = await runCleanup();
-      console.log(`Scheduled cleanup: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Scheduled cleanup complete");
     } catch (error) {
-      console.error("Cleanup job failed:", error);
+      logger.error({ err: error }, "Cleanup job failed");
     }
   }, interval * 1000);
 
-  // Handle graceful shutdown
-  process.on("SIGTERM", () => {
-    console.log("Received SIGTERM, stopping cleanup job");
-    clearInterval(intervalId);
-    process.exit(0);
-  });
+  // Do not keep the event loop alive solely for the cleanup interval.
+  if (typeof intervalId.unref === "function") {
+    intervalId.unref();
+  }
 
-  process.on("SIGINT", () => {
-    console.log("Received SIGINT, stopping cleanup job");
-    clearInterval(intervalId);
-    process.exit(0);
-  });
+  return {
+    stop(): void {
+      clearInterval(intervalId);
+    },
+  };
+}
+
+// Direct-execution entry point: `npm run cleanup` runs one pass and exits.
+if (require.main === module) {
+  runCleanup()
+    .then((result) => {
+      logger.info({ result }, "Cleanup pass complete");
+      process.exit(0);
+    })
+    .catch((error) => {
+      logger.error({ err: error }, "Cleanup pass failed");
+      process.exit(1);
+    });
 }

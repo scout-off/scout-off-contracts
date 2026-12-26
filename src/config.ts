@@ -36,6 +36,8 @@ export interface Config {
    */
   unknownRefreshTokenTtlSeconds: number;
   trustProxy: boolean;
+  /** Shared rate-limit store backend: "postgres" or "memory". */
+  rateLimitStore: "postgres" | "memory";
   getAuthIpLimit: number;
   getAuthAccountLimit: number;
   postAuthIpLimit: number;
