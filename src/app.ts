@@ -29,6 +29,7 @@ import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
 import { applyHttpHardening } from "./httpHardening";
 import { AccountQuery } from "./requestValidation";
+import { asyncHandler, errorHandler } from "./http/asyncHandler";
 
 const app = express();
 
@@ -49,7 +50,7 @@ app.get("/healthz", (_req: Request, res: Response) => {
   res.status(200).json({ status: "ok" });
 });
 
-app.get("/readyz", async (_req: Request, res: Response) => {
+app.get("/readyz", asyncHandler(async (_req: Request, res: Response) => {
   const timeoutMs = 2000;
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
@@ -68,7 +69,7 @@ app.get("/readyz", async (_req: Request, res: Response) => {
   } finally {
     if (timer) clearTimeout(timer);
   }
-});
+}));
 
 // Pino HTTP middleware for automatic request/response logging
 const pinoMiddleware = pinoHttp({
@@ -118,10 +119,13 @@ app.use(pinoMiddleware);
 
 // Metrics endpoint must come before other routes to avoid being captured by request duration middleware
 app.use("/metrics", metricsAuthMiddleware);
-app.get("/metrics", async (req: Request, res: Response) => {
-  res.set("Content-Type", register.contentType);
-  res.send(await register.metrics());
-});
+app.get(
+  "/metrics",
+  asyncHandler(async (req: Request, res: Response) => {
+    res.set("Content-Type", register.contentType);
+    res.send(await register.metrics());
+  })
+);
 
 // Request duration tracking middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -389,7 +393,7 @@ app.get("/api/tokens/me", requireAuthAllowUnknown, async (req: Request, res: Res
 });
 
 // Player discovery endpoint — scouts only
-// GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...
+// GET /api/players?region=NG&position=ST&minLevel=2&cursor=...&limit=...
 app.get(
   "/api/players",
   requireAuth,

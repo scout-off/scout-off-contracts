@@ -4,7 +4,7 @@
 // regression in challenge/refresh consumption makes the concurrency tests fail.
 import request from "supertest";
 import { Keypair, Networks, TransactionBuilder } from "@stellar/stellar-sdk";
-import { PrismaClient } from "@prisma/client";
+import type { ExtendedPrismaClient } from "../src/db";
 
 const enabled = !!process.env.DATABASE_URL;
 const describeDb = enabled ? describe : describe.skip;
@@ -15,7 +15,7 @@ const CONCURRENCY = 10;
 
 describeDb("SEP-10 flow against Postgres", () => {
   let app: any;
-  let prisma: PrismaClient;
+  let prisma: ExtendedPrismaClient;
 
   beforeAll(async () => {
     process.env.SEP10_SIGNING_SECRET = server.secret();
