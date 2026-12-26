@@ -73,6 +73,9 @@ try:
     init = d.get("initialized", False)
     paused = d.get("paused", False)
     # Field is absent on older deployments; treat absence as not paused.
+    # pay_to_contact_paused is meaningful only for scout_access; it is always
+    # false (N/A) elsewhere, so it never alerts for other contracts. Likewise
+    # migration_window_open is always false (N/A) for registration.
     pay_paused = bool(d.get("pay_to_contact_paused", False))
     mig_open = d.get("migration_window_open", False)
     

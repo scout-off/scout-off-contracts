@@ -130,6 +130,12 @@ const EXPIRE_TRIAL_OFFERS_MAX_LIMIT: u32 = 20;
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `ExpiryBucket` granularity: one bucket per UTC day.
 const SECS_PER_DAY: u64 = 86_400;
+/// Length of a Pro contact-quota bucket (30 days, wall-clock aligned to the Unix epoch).
+///
+/// Buckets are epoch-aligned (`timestamp / CONTACT_QUOTA_PERIOD_SECS`), not
+/// anniversary-aligned to the scout's subscription start. A scout can therefore
+/// use up to 2x the monthly limit across a bucket boundary; that is the current design.
+const CONTACT_QUOTA_PERIOD_SECS: u64 = 30 * SECS_PER_DAY;
 
 // Minimum interval (seconds) between subscribe calls for the same scout
 // to prevent race conditions / double-charging on rapid upgrades.
@@ -1098,8 +1104,7 @@ impl ScoutAccessContract {
 
     /// `ContactCount` key for `scout` in the current 30-day wall-clock bucket.
     fn contact_count_key(env: &Env, scout: &Address) -> DataKey {
-        const SECONDS_PER_MONTH: u64 = 2_592_000;
-        let month_bucket = env.ledger().timestamp() / SECONDS_PER_MONTH;
+        let month_bucket = env.ledger().timestamp() / CONTACT_QUOTA_PERIOD_SECS;
         DataKey::ContactCount(scout.clone(), month_bucket)
     }
 
@@ -2966,6 +2971,9 @@ impl ScoutAccessContract {
     }
 
     /// Returns the contract health status including migration window state.
+    ///
+    /// All `ContractHealth` fields are meaningful here: scout_access is the only
+    /// contract with the `pay_to_contact_paused` breaker.
     pub fn health(env: Env) -> ContractHealth {
         let initialized = env
             .storage()
@@ -3264,8 +3272,7 @@ impl ScoutAccessContract {
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
 
-        const HISTORY_CAP: u32 = 5;
-        if history.len() > HISTORY_CAP {
+        if history.len() > FEE_CONFIG_HISTORY_CAP {
             return Err(ScoutAccessError::InvalidInput);
         }
 
@@ -3298,8 +3305,7 @@ impl ScoutAccessContract {
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
 
-        const HISTORY_CAP: u32 = 5;
-        if history.len() > HISTORY_CAP {
+        if history.len() > FEE_CONFIG_HISTORY_CAP {
             return Err(ScoutAccessError::InvalidInput);
         }
 

@@ -2055,6 +2055,11 @@ impl RegistrationContract {
             .unwrap_or(0u64)
     }
 
+    /// Returns the contract health status.
+    ///
+    /// Meaningful fields: `initialized`, `paused`.
+    /// N/A fields: `pay_to_contact_paused` and `migration_window_open` are always
+    /// `false` here; registration has no pay-to-contact breaker and no migration window.
     pub fn health(env: Env) -> ContractHealth {
         let initialized = env
             .storage()
