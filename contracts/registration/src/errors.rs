@@ -75,6 +75,12 @@ pub enum ScoutChainError {
     /// The player has been erased via `deregister_player`; all player-scoped
     /// writes are permanently blocked for this player_id.
     PlayerErased = 22,
+
+    // ── Player self-service visibility (issue #2005) ──
+    /// The player has been deactivated by the admin. Admin deactivation is
+    /// authoritative: a player cannot un-hide (`set_profile_visibility(.., true)`)
+    /// a deactivated profile.
+    PlayerDeactivated = 23,
 }
 
 impl AdminError for ScoutChainError {
@@ -110,6 +116,7 @@ mod tests {
         ("ScoutCapReached", 20),
         ("InvalidPeerContract", 21),
         ("PlayerErased", 22),
+        ("PlayerDeactivated", 23),
     ];
 
     #[test]

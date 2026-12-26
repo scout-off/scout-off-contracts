@@ -92,6 +92,15 @@ for how to verify the event after running `scripts/upgrade.sh`.
 | Topics | `("player_reactivated", admin: Address)` |
 | Data   | `player_id: u64` |
 
+### `profile_visibility_changed`
+| Field  | Value |
+|--------|-------|
+| Topics | `("profile_visibility_changed", wallet: Address)` |
+| Data   | `{ player_id: u64, visible: bool }` |
+
+Emitted by `set_profile_visibility` only when the player's `PlayerHidden` flag
+actually changes. Indexer mapping: `players.hidden = NOT visible`.
+
 ### `player_level_synced`
 | Field  | Value |
 |--------|-------|

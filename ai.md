@@ -114,6 +114,12 @@ pub fn get_scout_count(env: Env) -> u64
 pub fn health(env: Env) -> ContractHealth
 pub fn version(env: Env) -> String
 
+// Player self-service discovery visibility (player wallet auth). Admin
+// deactivation wins: un-hiding a deactivated player fails with PlayerDeactivated.
+pub fn set_profile_visibility(env: Env, player_id: u64, visible: bool) -> Result<(), ScoutChainError>
+pub fn is_profile_visible(env: Env, player_id: u64) -> bool
+pub fn is_player_hidden(env: Env, player_id: u64) -> bool
+
 // Admin only
 pub fn set_progress_contract(env: Env, addr: Address) -> Result<(), ScoutChainError>
 pub fn set_player_level(env: Env, player_id: u64, level: ProgressLevel) -> Result<(), ScoutChainError>

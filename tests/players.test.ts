@@ -25,6 +25,7 @@ jest.mock("../src/db", () => ({
       findMany: jest.fn(),
       findUnique: jest.fn(),
     },
+    $queryRaw: jest.fn(),
   },
 }));
 
@@ -218,6 +219,29 @@ describe("GET /api/players", () => {
     );
   });
 
+  it("excludes hidden players", async () => {
+    mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
+
+    (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue({
+      scout: mockScoutWallet,
+      tier: "Pro",
+      subscribedAt: Date.now(),
+      expiresAt: Date.now() + 1000000,
+    });
+    (prisma.player.findMany as jest.Mock).mockResolvedValue([]);
+
+    const res = await request(app).get("/api/players");
+    expect(res.status).toBe(200);
+    expect(prisma.player.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          deactivated: false,
+          hidden: false,
+        }),
+      })
+    );
+  });
+
   it("respects limit parameter", async () => {
     mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
@@ -401,4 +425,77 @@ describe("GET /api/players/:playerId", () => {
     expect(res.body).toHaveProperty("ipfsHashes");
     expect(res.body.wallet).toBe(mockPlayerWallet);
   });
+
+  describe("hidden players", () => {
+    const hiddenPlayer = {
+      playerId: BigInt(1),
+      wallet: mockPlayerWallet,
+      age: 20,
+      position: "ST",
+      region: "NG",
+      nationality: "NG",
+      level: 0,
+      registeredAt: BigInt(1000000),
+      updatedAt: BigInt(1000000),
+      deactivated: false,
+      hidden: true,
+      ipfsHashes: ["QmHash1"],
+    };
+
+    beforeEach(() => {
+      (prisma.player.findUnique as jest.Mock).mockResolvedValue(hiddenPlayer);
+      (prisma.scoutSubscription.findUnique as jest.Mock).mockResolvedValue(null);
+    });
+
+    it("returns 404 to a scout with no contact record", async () => {
+      mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
+      ($queryRaw()).mockResolvedValue([]);
+
+      const res = await request(app).get("/api/players/1");
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ error: "player_not_found" });
+    });
+
+    it("returns the profile to a scout who already contacted the player", async () => {
+      mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
+      ($queryRaw()).mockResolvedValue([{ "?column?": 1 }]);
+
+      const res = await request(app).get("/api/players/1");
+      expect(res.status).toBe(200);
+      expect(res.body.playerId).toBe("1");
+    });
+
+    it("returns the profile to the player themselves", async () => {
+      mockUser = { sub: mockPlayerWallet, role: "player", jti: "test-jti" };
+
+      const res = await request(app).get("/api/players/1");
+      expect(res.status).toBe(200);
+      expect(res.body.wallet).toBe(mockPlayerWallet);
+      expect($queryRaw()).not.toHaveBeenCalled();
+    });
+
+    it("returns the profile to admins", async () => {
+      mockUser = { sub: "GADMIN...", role: "admin", jti: "test-jti" };
+
+      const res = await request(app).get("/api/players/1");
+      expect(res.status).toBe(200);
+      expect($queryRaw()).not.toHaveBeenCalled();
+    });
+
+    it("still returns 404 when the player is also deactivated", async () => {
+      mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
+      (prisma.player.findUnique as jest.Mock).mockResolvedValue({
+        ...hiddenPlayer,
+        deactivated: true,
+      });
+      ($queryRaw()).mockResolvedValue([{ "?column?": 1 }]);
+
+      const res = await request(app).get("/api/players/1");
+      expect(res.status).toBe(404);
+    });
+  });
 });
+
+function $queryRaw(): jest.Mock {
+  return (prisma as unknown as { $queryRaw: jest.Mock }).$queryRaw;
+}

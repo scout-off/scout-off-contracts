@@ -21,7 +21,7 @@ export class ScoutChainContractError extends Error {
   }
 }
 
-// ─── Progress contract errors (30 variants) ────────────
+// ─── Progress contract errors (31 variants) ────────────
 
 export class ProgressContractError extends ScoutChainContractError {
   constructor(code: number, variant: string) {
@@ -62,6 +62,7 @@ export namespace ProgressError {
   export const HistoryRootMissing = 28;
   export const InvalidPurgeCursor = 29;
   export const PlayerErased = 30;
+  export const ErasureNotAuthorized = 31;
 
   const _codeToName: Record<number, string> = {
     1: "AlreadyInitialized",
@@ -94,6 +95,7 @@ export namespace ProgressError {
     28: "HistoryRootMissing",
     29: "InvalidPurgeCursor",
     30: "PlayerErased",
+    31: "ErasureNotAuthorized",
   };
 
   export function fromCode(code: number): ProgressContractError {
@@ -101,7 +103,7 @@ export namespace ProgressError {
   }
 }
 
-// ─── Registration contract errors (22 variants) ────────────
+// ─── Registration contract errors (23 variants) ────────────
 
 export class RegistrationContractError extends ScoutChainContractError {
   constructor(code: number, variant: string) {
@@ -134,6 +136,7 @@ export namespace RegistrationError {
   export const ScoutCapReached = 20;
   export const InvalidPeerContract = 21;
   export const PlayerErased = 22;
+  export const PlayerDeactivated = 23;
 
   const _codeToName: Record<number, string> = {
     1: "AlreadyInitialized",
@@ -158,6 +161,7 @@ export namespace RegistrationError {
     20: "ScoutCapReached",
     21: "InvalidPeerContract",
     22: "PlayerErased",
+    23: "PlayerDeactivated",
   };
 
   export function fromCode(code: number): RegistrationContractError {
@@ -165,7 +169,7 @@ export namespace RegistrationError {
   }
 }
 
-// ─── ScoutAccess contract errors (60 variants) ────────────
+// ─── ScoutAccess contract errors (61 variants) ────────────
 
 export class ScoutAccessContractError extends ScoutChainContractError {
   constructor(code: number, variant: string) {
@@ -236,6 +240,7 @@ export namespace ScoutAccessError {
   export const TrialEscrowOutstanding = 59;
   export const InvalidPurgeCursor = 60;
   export const PlayerErased = 61;
+  export const ErasureNotAuthorized = 62;
 
   const _codeToName: Record<number, string> = {
     1: "AlreadyInitialized",
@@ -298,6 +303,7 @@ export namespace ScoutAccessError {
     59: "TrialEscrowOutstanding",
     60: "InvalidPurgeCursor",
     61: "PlayerErased",
+    62: "ErasureNotAuthorized",
   };
 
   export function fromCode(code: number): ScoutAccessContractError {
@@ -305,7 +311,7 @@ export namespace ScoutAccessError {
   }
 }
 
-// ─── Verification contract errors (66 variants) ────────────
+// ─── Verification contract errors (67 variants) ────────────
 
 export class VerificationContractError extends ScoutChainContractError {
   constructor(code: number, variant: string) {
@@ -382,6 +388,7 @@ export namespace VerificationError {
   export const BatchTooLarge = 64;
   export const InvalidPurgeCursor = 65;
   export const PlayerErased = 66;
+  export const ErasureNotAuthorized = 67;
 
   const _codeToName: Record<number, string> = {
     1: "AlreadyInitialized",
@@ -450,6 +457,7 @@ export namespace VerificationError {
     64: "BatchTooLarge",
     65: "InvalidPurgeCursor",
     66: "PlayerErased",
+    67: "ErasureNotAuthorized",
   };
 
   export function fromCode(code: number): VerificationContractError {

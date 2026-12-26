@@ -804,6 +804,10 @@ impl RegistrationContract {
         env.storage()
             .persistent()
             .remove(&DataKey::ErasurePending(player_id));
+        // Remove the player's self-service hidden flag if present.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PlayerHidden(player_id));
 
         // Remove from player index
         let mut player_ids: Vec<u64> = env
@@ -964,6 +968,86 @@ impl RegistrationContract {
             .remove(&DataKey::PlayerDeactivated(player_id));
         events::player_reactivated(&env, player_id, &admin);
         Ok(())
+    }
+
+    /// Player-controlled discovery visibility (player auth required).
+    ///
+    /// `visible = false` sets the `PlayerHidden(player_id)` flag, which makes
+    /// `filter_players` skip the player; `visible = true` removes it. The flag
+    /// key exists only while the player is hidden.
+    ///
+    /// This is separate from the admin-owned `PlayerDeactivated` flag, and
+    /// admin deactivation is authoritative: hiding is always allowed, but
+    /// `visible = true` on a deactivated player fails with `PlayerDeactivated`
+    /// (this also covers a player with erasure pending, since `begin_erasure`
+    /// deactivates). Calls that do not change the stored flag return `Ok`
+    /// without emitting an event.
+    ///
+    /// Hiding is a discovery control only: `get_player` and the other
+    /// direct-by-id getters still return the profile (on-chain reads cannot be
+    /// gated per caller), and scouts can still `pay_to_contact` the player.
+    pub fn set_profile_visibility(
+        env: Env,
+        player_id: u64,
+        visible: bool,
+    ) -> Result<(), ScoutChainError> {
+        Self::require_not_paused(&env)?;
+        Self::require_initialized(&env)?;
+        let profile = Self::load_stored_player(&env, player_id)?;
+        profile.wallet.require_auth();
+
+        let key = DataKey::PlayerHidden(player_id);
+        let currently_hidden = env.storage().persistent().has(&key);
+        if visible {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::PlayerDeactivated(player_id))
+            {
+                return Err(ScoutChainError::PlayerDeactivated);
+            }
+            if !currently_hidden {
+                return Ok(());
+            }
+            env.storage().persistent().remove(&key);
+        } else {
+            if currently_hidden {
+                return Ok(());
+            }
+            env.storage().persistent().set(&key, &true);
+            // Keep the flag alive as long as the profile so a hidden player
+            // does not silently reappear in discovery when the flag archives.
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+        events::profile_visibility_changed(&env, player_id, &profile.wallet, visible);
+        Ok(())
+    }
+
+    /// Whether the player is currently discoverable through `filter_players`:
+    /// `true` only when the profile exists, the player has not hidden it, and
+    /// the admin has not deactivated it. Never errors: returns `false` for
+    /// unknown or deregistered ids.
+    ///
+    /// Use `is_player_hidden` / `is_player_deactivated` to tell which flag is
+    /// responsible.
+    pub fn is_profile_visible(env: Env, player_id: u64) -> bool {
+        let storage = env.storage().persistent();
+        storage.has(&DataKey::Player(player_id))
+            && !storage.has(&DataKey::PlayerHidden(player_id))
+            && !storage
+                .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
+                .unwrap_or(false)
+    }
+
+    /// Raw player-controlled hidden flag (`PlayerHidden`), independent of
+    /// admin deactivation. Used by the indexer and reconciler to mirror
+    /// `players.hidden`. Returns `false` for unknown or deregistered ids.
+    pub fn is_player_hidden(env: Env, player_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::PlayerHidden(player_id))
     }
 
     /// Deactivate a scout (admin only).
@@ -1976,10 +2060,12 @@ impl RegistrationContract {
     ///   `next_cursor` value as `offset` to fetch the next page.
     ///   `next_cursor` = 0 in the response means no further results.
     /// - `limit` is clamped to 1..=50 internally.
-    /// - Deactivated players (those with a `PlayerDeactivated` flag) are excluded
-    ///   from results. Their profiles are still accessible via `get_player`.
+    /// - Deactivated players (`PlayerDeactivated`, admin-owned) and players who
+    ///   hid themselves (`PlayerHidden`, see `set_profile_visibility`) are
+    ///   excluded from results. Their profiles are still accessible via
+    ///   `get_player`.
     ///
-    /// `offset` is a count of eligible (non-deactivated, filter-matching)
+    /// `offset` is a count of eligible (non-deactivated, non-hidden, filter-matching)
     /// entries to skip, NOT a player_id.  `next_cursor` is the count of
     /// eligible entries processed across all pages so far, so passing it
     /// back as `offset` on the next call correctly resumes from where
@@ -2042,13 +2128,9 @@ impl RegistrationContract {
                     .unwrap_or_else(|| Vec::new(&env));
 
                 for player_id in ids.iter() {
-                    // Skip deactivated players entirely (don't count toward offset).
-                    if env
-                        .storage()
-                        .persistent()
-                        .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
-                        .unwrap_or(false)
-                    {
+                    // Skip deactivated and self-hidden players entirely
+                    // (don't count toward offset).
+                    if Self::is_excluded_from_discovery(&env, player_id) {
                         continue;
                     }
                     if let Ok(profile) = Self::load_player(&env, player_id) {
@@ -2076,13 +2158,9 @@ impl RegistrationContract {
                 .unwrap_or_else(|| Vec::new(&env));
 
             for player_id in all_ids.iter() {
-                // Skip deactivated players entirely (don't count toward offset).
-                if env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
-                    .unwrap_or(false)
-                {
+                // Skip deactivated and self-hidden players entirely
+                // (don't count toward offset).
+                if Self::is_excluded_from_discovery(&env, player_id) {
                     continue;
                 }
                 if let Ok(profile) = Self::load_player(&env, player_id) {
@@ -2136,6 +2214,16 @@ impl RegistrationContract {
             return Err(ScoutChainError::NotInitialized);
         }
         Ok(())
+    }
+
+    /// `true` when `filter_players` must skip the player: either the admin
+    /// deactivated it or the player hid it.
+    fn is_excluded_from_discovery(env: &Env, player_id: u64) -> bool {
+        let storage = env.storage().persistent();
+        storage.has(&DataKey::PlayerHidden(player_id))
+            || storage
+                .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
+                .unwrap_or(false)
     }
 
     fn require_not_paused(env: &Env) -> Result<(), ScoutChainError> {

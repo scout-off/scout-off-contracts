@@ -278,6 +278,70 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
 
 ---
 
+#### `set_profile_visibility(player_id: u64, visible: bool) -> Result<(), ScoutChainError>`
+
+Player self-service discovery opt-out (for example after signing with a club,
+during an injury, or for privacy), without the irreversible GDPR erasure path.
+`visible = false` sets the `PlayerHidden(player_id)` flag and `filter_players`
+skips the player; `visible = true` removes the flag. The flag key exists only
+while the player is hidden.
+
+Semantics:
+
+- **Separate from admin deactivation, which is authoritative.** A player can
+  always hide, but `visible = true` on a player with the `PlayerDeactivated`
+  flag fails with `PlayerDeactivated` (23); this includes a player with
+  erasure pending, since `begin_erasure` deactivates. Admin
+  `reactivate_player` does not clear `PlayerHidden`, so a player who hid
+  stays hidden until they un-hide themselves.
+- **Discovery only.** `get_player`, `get_player_summary`, `get_players` and
+  `get_player_by_wallet` still return the profile: on-chain reads are public
+  and cannot be gated per caller. The backend applies the per-requester rule
+  (see [`GET /api/players/:playerId`](#hidden-players-in-the-backend)).
+- **Still contactable.** `scout_access.pay_to_contact` does not consult the
+  flag: hiding removes the player from discovery but a scout who already knows
+  the `player_id` (for example from an earlier contact) can still pay to
+  contact them. Contact gating is owned by the player contact controls
+  (#2004), not by this flag.
+- **Erasure.** `deregister_player` removes `PlayerHidden`, so a later
+  registration starts visible.
+- Calls that do not change the stored flag return `Ok` without an event.
+
+Emits `profile_visibility_changed` when the flag changes.
+
+| | |
+|---|---|
+| **Auth** | Player wallet must sign |
+| **Errors** | `PlayerNotFound` · `PlayerDeactivated` · `NotInitialized` · `ContractPaused` |
+
+```bash
+stellar contract invoke --id $REGISTRATION_CONTRACT_ID --source player \
+  -- set_profile_visibility --player_id 1 --visible false
+```
+
+#### `is_profile_visible(player_id: u64) -> bool`
+
+`true` only when the player exists, has not hidden their profile, and is not
+admin-deactivated; this is exactly the set of players `filter_players` can
+return. Never errors: `false` for unknown or deregistered ids.
+
+#### `is_player_hidden(player_id: u64) -> bool`
+
+The raw player-controlled `PlayerHidden` flag, independent of admin
+deactivation. The indexer reconciler diffs it against `players.hidden`. Never
+errors: `false` for unknown or deregistered ids.
+
+##### Hidden players in the backend
+
+The indexer maps `profile_visibility_changed` to `players.hidden = NOT visible`
+(migration `020_player_hidden.sql`) and clears it on `player_deregistered`.
+`GET /api/players` excludes rows where `hidden` or `deactivated` is true.
+`GET /api/players/:playerId` returns a hidden player only to the player
+themselves, to admins, and to scouts with an existing `contact_records` row
+for that player; everyone else gets `404 player_not_found`.
+
+---
+
 #### `register_scout(wallet: Address, region: String) -> Result<u64, ScoutChainError>`
 
 Create a new scout profile. Returns the assigned `scout_id`.
@@ -872,6 +936,7 @@ registration is permitted; duplicate prevention is enforced per role only.
 | `scout_deregistered` | event_name, admin (Address) | (scout_id (u64), wallet (Address)) | Scout profile erased |
 | `player_deactivated` | event_name, admin (Address) | player_id (u64) | Player hidden from discovery |
 | `player_reactivated` | event_name, admin (Address) | player_id (u64) | Player restored to discovery |
+| `profile_visibility_changed` | event_name, wallet (Address) | player_id (u64), visible (bool) | Player hid (`visible = false`) or un-hid their profile from discovery |
 | `player_level_synced` | event_name, caller (Address) | player_id (u64) | Player level updated by progress contract |
 | `scout_verified` | event_name, admin (Address) | scout_id (u64) | Scout marked verified |
 | `scout_unverified` | event_name, wallet (Address) | scout_id (u64), admin (Address) | Scout verification revoked (`unverify_scout`) |
@@ -894,6 +959,8 @@ registration is permitted; duplicate prevention is enforced per role only.
 | `restore_player_record(player_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived player record and re-insert it into the filter indexes before it is permanently evicted. Errors `PlayerRecordEvicted` if the key is already gone. |
 | `restore_scout_record(scout_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived scout record before it is permanently evicted. Errors `ScoutRecordEvicted` if the key is already gone. |
 | `is_player_deactivated(player_id) -> bool` | none | Whether the player is currently soft-hidden from `filter_players` results. Never errors: returns `false` for unknown or deregistered ids. |
+| `is_player_hidden(player_id) -> bool` | none | Whether the player has hidden themselves via `set_profile_visibility`. Never errors. |
+| `is_profile_visible(player_id) -> bool` | none | Whether the player exists and is neither hidden nor deactivated (i.e. eligible for `filter_players`). Never errors. |
 | `get_player_status(player_id) -> Result<PlayerStatus, ScoutChainError>` | none | Combined existence / deactivation status for a player. |
 | `get_scout_status(scout_id) -> ScoutStatus` | none | Registration / verification status for a scout (`NotRegistered`, `Registered`, `Verified`). |
 
@@ -5661,6 +5728,7 @@ pub struct TrialOffer {
 | 20 | `ScoutCapReached` | `register_scout` / `admin_seed_scout` would exceed `MAX_SCOUTS` (10,000) live scouts — a hard stop (#1641) |
 | 21 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
 | 22 | `PlayerErased` | The player has been erased via `deregister_player`; all player-scoped writes are permanently blocked for this `player_id`. |
+| 23 | `PlayerDeactivated` | `set_profile_visibility(.., true)` on an admin-deactivated player (or one with erasure pending); admin deactivation is authoritative |
 
 ### `VerificationError` (verification contract)
 
@@ -5857,6 +5925,7 @@ All events follow the unified `(Symbol, actor)` topic schema introduced in #246.
 | `scout_deregistered` | event_name, admin (Address) | (scout_id (u64), wallet (Address)) | Admin erases a scout profile |
 | `player_deactivated` | event_name, admin (Address) | player_id (u64) | Admin soft-hides a player from filter results |
 | `player_reactivated` | event_name, admin (Address) | player_id (u64) | Admin restores a soft-hidden player to filter results |
+| `profile_visibility_changed` | event_name, wallet (Address) | player_id (u64), visible (bool) | Player hides (`visible = false`) or un-hides their own profile from `filter_players` (`set_profile_visibility`) |
 | `scout_verified` | event_name, wallet (Address) | scout_id (u64) | Admin verifies a scout |
 | `player_level_synced` | event_name, progress_contract (Address) | (player_id (u64), level (ProgressLevel)) | Progress contract syncs a player's level to the given level |
 | `admin_transfer_proposed` | event_name, old_admin (Address) | new_admin (Address) | Current admin proposes a replacement |

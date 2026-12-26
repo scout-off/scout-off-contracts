@@ -264,7 +264,8 @@ export async function listPlayers(
 
   // Build WHERE clause
   const where: any = {
-    deactivated: false, // Exclude deactivated players
+    deactivated: false, // Exclude admin-deactivated players
+    hidden: false, // Exclude players who hid themselves (set_profile_visibility)
   };
 
   if (filters.region) {
@@ -343,8 +344,21 @@ export async function listPlayers(
 }
 
 /**
+ * Whether the scout has an indexed `player_contacted` record for the player
+ * (`contact_records` has no Prisma model, so this is a raw query).
+ */
+async function hasContactRecord(scoutWallet: string, playerId: bigint): Promise<boolean> {
+  const rows = await prisma.$queryRaw<unknown[]>`
+    SELECT 1 FROM contact_records WHERE scout = ${scoutWallet} AND player_id = ${playerId} LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
+/**
  * Get a single player by ID with tier visibility applied
- * Accessible to the player themselves or scouts with sufficient tier
+ * Accessible to the player themselves or scouts with sufficient tier.
+ * Hidden players are returned only to themselves, admins, and scouts with an
+ * existing contact record.
  */
 export async function getPlayer(
   playerId: bigint,
@@ -357,6 +371,18 @@ export async function getPlayer(
 
   if (!player || player.deactivated) {
     return null;
+  }
+
+  // A player who hid themselves (registration.set_profile_visibility) stays
+  // visible to themselves, to admins, and to scouts who already contacted
+  // them; any other requester gets "not found", as for an unknown id.
+  if (player.hidden) {
+    const isSelf = player.wallet.toLowerCase() === requesterWallet.toLowerCase();
+    if (!isSelf && requesterRole !== "admin") {
+      if (requesterRole !== "scout" || !(await hasContactRecord(requesterWallet, playerId))) {
+        return null;
+      }
+    }
   }
 
   // If requester is the player themselves, return full data
