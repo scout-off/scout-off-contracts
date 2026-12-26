@@ -1420,13 +1420,6 @@ impl ProgressContract {
         Ok(())
     }
 
-<<<<<<< HEAD
-    /// Returns the contract health status.
-    ///
-    /// Meaningful fields: `initialized`, `paused`, `migration_window_open`.
-    /// N/A fields: `pay_to_contact_paused` is always `false` here; only
-    /// scout_access has that breaker.
-=======
     // -------------------------------------------------------------------------
     // GDPR right-to-erasure (issue #1373)
     // -------------------------------------------------------------------------
@@ -1586,7 +1579,11 @@ impl ProgressContract {
         Ok((next_cursor, more))
     }
 
->>>>>>> upstream/main
+    /// Returns the contract health status.
+    ///
+    /// Meaningful fields: `initialized`, `paused`, `migration_window_open`.
+    /// N/A fields: `pay_to_contact_paused` is always `false` here; only
+    /// scout_access has that breaker.
     pub fn health(env: Env) -> ContractHealth {
         Self::bump_instance_ttl(&env);
         let initialized = env

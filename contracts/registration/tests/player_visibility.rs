@@ -36,7 +36,7 @@ fn register(h: &Harness, wallet: &Address) -> u64 {
         nationality: String::from_str(&h.env, "NG"),
     };
     let mut hashes = Vec::new(&h.env);
-    hashes.push_back(String::from_str(&h.env, "bafytestcid"));
+    hashes.push_back(String::from_str(&h.env, "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"));
     h.client.register_player(wallet, &vitals, &hashes)
 }
 
