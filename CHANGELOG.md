@@ -18,30 +18,6 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 
 ## Unreleased
 
-### New features (#1038)
-
-- Contracts affected: `progress`, `verification`, `scout_access`
-- Summary: Implemented full cross-contract state migration replay (issue #1038). Added
-  admin-only, idempotent and resumable seed entrypoints covering every previously
-  non-replayable category in `docs/MIGRATION_GAPS.md` (rows 5–10):
-  `progress.admin_seed_history` (reconstructs a player's `HistoryEntry` rows and rejects the
-  seed with `SeedMerkleRootMismatch` when the recomputed RFC 6962 Merkle root does not match
-  the caller-supplied expected root, reusing the existing `leaf_hashes`/tree construction);
-  `verification.admin_seed_milestone` and `verification.admin_seed_dispute` (reconstruct
-  `Milestone`, the `EvidenceUsed` uniqueness index, `MilestoneCounter`, the global milestone
-  index and in-flight dispute state, rejecting duplicate evidence hashes across
-  player/milestone pairs); and `scout_access.admin_seed_subscription`,
-  `admin_seed_contact`, `admin_seed_trial_offer` and `admin_seed_auto_renew` (reconstruct
-  `Subscription`, `ContactRecord`/`ScoutContacts`/`PlayerContacts`,
-  `TrialOffer`/`ScoutTrialOffers` and `AutoRenew`). All seed entrypoints are gated by a
-  one-time admin-controlled migration window flag and are rejected outside it, so an admin
-  key cannot fabricate history post-launch. `scripts/replay-state.sh` now writes all
-  categories to the new deployment, and `scripts/migrate-contract-smoke-test.sh` asserts
-  full-state parity (including Merkle root equality) between old and new contracts.
-  `docs/MIGRATION_GAPS.md` rows 5–10 are updated to ✅ with the implementing entrypoint named.
-- Classification: `Non-breaking (MINOR)` — additive entrypoints, events and error codes only;
-  no existing function signature, error code or storage layout changes.
-
 ### Registration: ISO 3166-1 validation for region and nationality (#2135, #2136, #2137)
 
 - Contracts affected: `registration`

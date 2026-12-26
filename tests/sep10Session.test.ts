@@ -166,11 +166,16 @@ describe("session tokens", () => {
   });
 
   it("honours a shorter configured access-token lifetime", async () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "60";
-    const res = await login(sign(await getChallenge())).expect(200);
+    const original = config.accessTokenTtlSeconds;
+    config.accessTokenTtlSeconds = 60;
+    try {
+      const res = await login(sign(await getChallenge())).expect(200);
 
-    const decoded: any = jwt.verify(res.body.token, config.jwtSecret);
-    expect(decoded.exp - decoded.iat).toBe(60);
+      const decoded: any = jwt.verify(res.body.token, config.jwtSecret);
+      expect(decoded.exp - decoded.iat).toBe(60);
+    } finally {
+      config.accessTokenTtlSeconds = original;
+    }
   });
 
   it("re-derives the role on refresh and rotates the refresh token", async () => {

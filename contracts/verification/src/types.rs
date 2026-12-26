@@ -611,22 +611,6 @@ pub enum DataKey {
     /// O(1) distinct-player counter for a validator, mirroring the length of
     /// `ValidatorPlayers(validator)`. Read by `get_validator_activity_report`.
     ValidatorPlayerCount(Address),
-
-    // ── Migration replay seed surface (issue #1038) ──
-    /// Per-player seed cursor recording how many milestone slots have been
-    /// seeded for `player_id` via `admin_seed_milestone`. Used to make seeding
-    /// idempotent and resumable: a re-run of the same seed call for an index
-    /// already recorded here is a no-op rather than a duplicate write.
-    SeedMilestoneCursor(u64),
-    /// Per-`(player_id, milestone_index)` seed cursor recording how many
-    /// dispute rounds have been seeded for that milestone via
-    /// `admin_seed_dispute`. Mirrors `SeedMilestoneCursor` for the dispute
-    /// surface so re-running a seed call is a no-op.
-    SeedDisputeCursor(u64, u32),
-    /// Marker written once a milestone has been seeded through the migration
-    /// surface. Distinguishes seeded records from live-approved ones for
-    /// auditability without changing the `Milestone` storage shape.
-    SeedMilestoneMarker(u64, u32),
 }
 
 /// Snapshot of both cross-contract peer address pointers held by the
@@ -656,78 +640,6 @@ impl VerificationWiringState {
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured() && self.registration_contract.is_configured()
     }
-}
-
-/// Composite input for [`VerificationContract::admin_seed_milestone`]
-/// (issue #1038).
-///
-/// Bundles the full on-chain shape of a milestone so a single admin call can
-/// reconstruct `Milestone`, the `EvidenceUsed` uniqueness index,
-/// `MilestoneCounter`, the global milestone index, and the per-validator
-/// indexes. The seed entrypoint is gated by `DataKey::MigrationActive` and
-/// permanently sealed by `DataKey::MigrationWindowSealed` once the migration
-/// window is closed, so it cannot be used post-launch to fabricate history.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeedMilestoneInput {
-    /// Unique player identifier this milestone belongs to.
-    pub player_id: u64,
-    /// Per-player milestone index being seeded (must be contiguous from 0).
-    pub milestone_index: u32,
-    /// Validator wallet that approved the milestone.
-    pub validator: Address,
-    /// Human-readable milestone description.
-    pub description: String,
-    /// IPFS/Arweave CID of supporting evidence (globally unique).
-    pub evidence_hash: String,
-    /// Ledger timestamp when the milestone was approved, in Unix seconds.
-    pub approved_at: u64,
-    /// Stellar ledger sequence at time of approval.
-    pub ledger_sequence: u32,
-}
-
-/// Composite input for [`VerificationContract::admin_seed_dispute`]
-/// (issue #1038).
-///
-/// Reconstructs a `MilestoneDispute` record plus the derived indexes
-/// (`DisputeRound`, `PlayerDisputes`, `OpenDisputeIndex`,
-/// `PlayerOpenDisputeCount`, `ActiveDisputesCount`). Gated by
-/// `DataKey::MigrationActive` exactly like `admin_seed_milestone`.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeedDisputeInput {
-    /// Unique player identifier for the disputed milestone.
-    pub player_id: u64,
-    /// Per-player milestone index being disputed.
-    pub milestone_index: u32,
-    /// Dispute round for this milestone (0 = first filing).
-    pub round: u32,
-    /// Player-provided dispute reason.
-    pub reason: String,
-    /// Ledger timestamp when the dispute was opened, in Unix seconds.
-    pub disputed_at: u64,
-    /// Whether the dispute has been resolved.
-    pub resolved: bool,
-    /// Whether the dispute was upheld when resolved.
-    pub upheld: bool,
-    /// Unix timestamp when the dispute was resolved (`0` while open).
-    pub resolved_at: u64,
-    /// Impact score supplied when the dispute was filed.
-    pub impact_score: u32,
-    /// Whether this dispute requires a jury vote.
-    pub jury_required: bool,
-    /// Minimum votes required for a jury outcome.
-    pub quorum: u32,
-    /// Unix timestamp when the voting window closes.
-    pub voting_deadline: u64,
-    /// Number of votes cast in favour of upholding the dispute.
-    pub votes_for: u32,
-    /// Number of votes cast against upholding the dispute.
-    pub votes_against: u32,
-    /// Unix timestamp snapshotted at filing time (#1375).
-    pub jury_eligibility_cutoff: u64,
-    /// Affiliation of the validator who originally approved the milestone.
-    pub approver_affiliation: String,
 }
 
 /// Compile-time protocol limits exposed to clients by
