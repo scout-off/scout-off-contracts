@@ -199,7 +199,7 @@ describe("refresh token transport: cookie mode", () => {
       .set("X-Requested-With", "scoutchain")
       .set("Cookie", "sc_rt=rt-1");
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "origin_not_allowed", requestId: expect.any(String) });
+    expect(res.body).toEqual({ error: "origin_not_allowed" });
     expect(refreshSession).not.toHaveBeenCalled();
   });
 

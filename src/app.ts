@@ -43,6 +43,7 @@ import {
   createSorobanGrantChecker,
   grantCheckerConfigFromEnv,
 } from "./services/evidenceGrantChecker";
+import { loadOpenApiDocument } from "./openapi";
 
 const app = express();
 
@@ -204,6 +205,19 @@ app.get("/.well-known/jwks.json", (_req: Request, res: Response) => {
   res
     .set("Cache-Control", "public, max-age=900")
     .json(buildJwks(config.signingKeys));
+});
+
+// Machine-readable description of the auth API (docs/openapi.yaml).
+app.get("/openapi.json", (_req: Request, res: Response) => {
+  try {
+    res.set("Cache-Control", "public, max-age=300").json(loadOpenApiDocument());
+  } catch (error) {
+    logger.error(
+      { error: error instanceof Error ? error.message : String(error) },
+      "GET /openapi.json: failed to load spec"
+    );
+    res.status(500).json({ error: "Internal server error" });
+  }
 });
 
 // Initialize rate limiting middleware
