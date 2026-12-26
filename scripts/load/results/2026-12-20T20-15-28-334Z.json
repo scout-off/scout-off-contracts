@@ -1,0 +1,142 @@
+{
+  "recordedAt": "2026-12-20T20:15:28.334Z",
+  "commit": "f16b9ca",
+  "hardware": {
+    "cpuModel": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "logicalCpus": 2,
+    "memoryGiB": 7.8,
+    "os": "Linux 6.8.0-1073-azure x64",
+    "node": "v24.22.2",
+    "docker": "2 CPUs, 8327012352 bytes, 29.9.2-2",
+    "note": "Load generator, backend and Postgres share this host."
+  },
+  "settings": {
+    "connections": 10,
+    "duration": 5,
+    "warmup": 1,
+    "dataset": {
+      "players": 10000,
+      "scouts": 10
+    },
+    "baseUrl": "http://127.0.0.1:3100"
+  },
+  "scenarios": {
+    "challenge": {
+      "title": "GET /auth (challenge issuance)",
+      "connections": 10,
+      "durationS": 5.01,
+      "requests": 2246,
+      "throughputRps": 448.3,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 2246
+      },
+      "connectionErrors": 0,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 2246,
+        "p50": 19.69,
+        "p95": 45.76,
+        "p99": 72.82,
+        "max": 116.47
+      }
+    },
+    "login": {
+      "title": "Full SEP-10 login (GET /auth → sign → POST /auth)",
+      "connections": 10,
+      "durationS": 5.01,
+      "requests": 1308,
+      "throughputRps": 261.1,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 1308
+      },
+      "connectionErrors": 0,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 1308,
+        "p50": 38.73,
+        "p95": 77.96,
+        "p99": 94.94,
+        "max": 126.82
+      },
+      "legs": {
+        "GET /auth": {
+          "count": 658,
+          "p50": 14.3,
+          "p95": 27.3,
+          "p99": 44.25,
+          "max": 66.45
+        },
+        "POST /auth": {
+          "count": 650,
+          "p50": 57.18,
+          "p95": 86.22,
+          "p99": 101.44,
+          "max": 126.82
+        }
+      },
+      "operationsPerSec": 129.7
+    },
+    "refresh": {
+      "title": "POST /auth/refresh (token rotation)",
+      "connections": 10,
+      "durationS": 5.01,
+      "requests": 1169,
+      "throughputRps": 233.3,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 1169
+      },
+      "connectionErrors": 0,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 1169,
+        "p50": 38.01,
+        "p95": 63.03,
+        "p99": 86.09,
+        "max": 273.14
+      }
+    },
+    "players": {
+      "title": "GET /api/players (Pro scout, filters + keyset pages)",
+      "connections": 10,
+      "durationS": 5,
+      "requests": 1614,
+      "throughputRps": 322.8,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 1614
+      },
+      "connectionErrors": 0,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 1614,
+        "p50": 27.86,
+        "p95": 50.59,
+        "p99": 63.87,
+        "max": 92.9
+      }
+    },
+    "me": {
+      "title": "GET /api/tokens/me (requireAuth)",
+      "connections": 10,
+      "durationS": 5,
+      "requests": 4943,
+      "throughputRps": 988.6,
+      "errorRate": 0,
+      "statusCodes": {
+        "200": 4943
+      },
+      "connectionErrors": 0,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 4943,
+        "p50": 9.21,
+        "p95": 16.38,
+        "p99": 21.14,
+        "max": 56.76
+      }
+    }
+  }
+}
