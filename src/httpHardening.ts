@@ -10,6 +10,9 @@ export function corsOrigins(): string[] {
 
 export const JSON_BODY_LIMIT = process.env.JSON_BODY_LIMIT || "16kb";
 
+const ALLOWED_HEADERS = "Content-Type, Authorization, X-Request-Id";
+const EXPOSED_HEADERS = "X-Request-Id, Retry-After, RateLimit, RateLimit-Policy";
+
 function cors(req: Request, res: Response, next: NextFunction) {
   const origin = req.headers.origin;
   if (!origin) return next();
@@ -20,13 +23,11 @@ function cors(req: Request, res: Response, next: NextFunction) {
   res.setHeader("Vary", "Origin");
   if (req.method === "OPTIONS") {
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-    res.setHeader(
-      "Access-Control-Allow-Headers",
-      req.headers["access-control-request-headers"] ?? "Content-Type, Authorization"
-    );
+    res.setHeader("Access-Control-Allow-Headers", ALLOWED_HEADERS);
     res.setHeader("Access-Control-Max-Age", "600");
     return res.status(204).end();
   }
+  res.setHeader("Access-Control-Expose-Headers", EXPOSED_HEADERS);
   next();
 }
 

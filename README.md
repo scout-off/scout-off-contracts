@@ -1026,4 +1026,6 @@ Quick checklist:
 
 ## Wallet login (SEP-10)
 
-Wallets discover the server key and auth endpoint at /.well-known/stellar.toml, request a challenge with GET /auth, and submit the signed challenge with POST /auth. Multisig accounts are verified against their medium threshold, and client_domain wallet attribution is supported. Full flow, error codes and config: [docs/SEP10_WALLET_LOGIN.md](docs/SEP10_WALLET_LOGIN.md).
+Wallets request a challenge with `GET /auth?account=G…`, sign it, and submit it with `POST /auth`, which returns an access token and a refresh token. `POST /auth/refresh` rotates them. Only single-signer (master key) accounts are supported for now. Full flow, error codes and config: [docs/BACKEND_AUTH.md](docs/BACKEND_AUTH.md) and [docs/AUTH_SESSIONS.md](docs/AUTH_SESSIONS.md).
+
+Not yet supported: stellar.toml discovery ([#2052](https://github.com/scout-off/scout-off-contracts/issues/2052)), multisig accounts ([#2006](https://github.com/scout-off/scout-off-contracts/issues/2006)) and client_domain attribution ([#2005](https://github.com/scout-off/scout-off-contracts/issues/2005)).
