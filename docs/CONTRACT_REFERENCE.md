@@ -4150,16 +4150,38 @@ stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID -- cancel_fee_config_prop
 #### `withdraw_fees(to: Address) -> Result<i128, ScoutAccessError>`
 
 Transfer all accumulated platform fees to the given address. Returns the amount
-withdrawn in stroops.
+withdrawn in stroops. Equivalent to `withdraw_fees_amount` with the full balance.
 
 | | |
 |---|---|
 | **Auth** | Admin must sign |
-| **Errors** | `Unauthorized` · `InsufficientFee` (zero balance) |
+| **Errors** | `Unauthorized` · `NoFeesToWithdraw` (zero balance) · `InvalidInput` (`to` is the contract itself) |
+| **Event** | `fees_withdrawn` with `remaining = 0` |
 
 ```bash
 stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
   -- withdraw_fees --to $TREASURY_ADDRESS
+```
+
+---
+
+#### `withdraw_fees_amount(to: Address, amount: i128) -> Result<i128, ScoutAccessError>`
+
+Transfer exactly `amount` stroops of accumulated platform fees to `to`, leaving
+the rest in `AccumulatedFees`. Use it to pay an invoice, keep an operating
+buffer, or split fees between wallets without withdrawing everything. Returns
+`amount`. `AccumulatedFees` is decremented before the token transfer
+(checks-effects-interactions).
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Errors** | `Unauthorized` · `InvalidInput` (`amount <= 0`, or `to` is the contract itself) · `NoFeesToWithdraw` (`amount` > `AccumulatedFees`, including a zero balance) |
+| **Event** | `fees_withdrawn` with `amount` and `remaining` (the balance left after the withdrawal) |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- withdraw_fees_amount --to $TREASURY_ADDRESS --amount 5000000
 ```
 
 ---
@@ -5858,7 +5880,7 @@ pub struct TrialOffer {
 | 12 | `SubscriptionDowngradeNotAllowed` | Downgrade attempted while subscription active |
 | 14 | `ProgressCallFailed` | Cross-contract `advance_level` failed |
 | 15 | `InvalidInput` | Zero or negative fee field in `FeeConfig` |
-| 16 | `NoFeesToWithdraw` | No accumulated fees available to withdraw |
+| 16 | `NoFeesToWithdraw` | No accumulated fees available to withdraw, or `withdraw_fees_amount` asked for more than the accumulated balance |
 | 17 | `UpgradeTooSoon` | Subscribe called before minimum interval elapsed |
 | 18 | `ContactQuotaExceeded` | **DEPRECATED** — slot reserved; callers should use `ProContactLimitReached` (20) for the Pro-tier monthly contact limit condition |
 | 19 | `TrialOfferRateLimited` | Elite scout sent a trial offer to the same player within the cooldown window — the offer was already logged; retry after the cooldown expires |
@@ -6049,7 +6071,7 @@ stellar contract invoke --id $VERIFICATION_CONTRACT_ID \
 | `trial_offer_logged` | event_name, scout (Address) | player_id (u64) | Elite scout records a trial offer |
 | `trial_offer_confirmed` | event_name, scout (Address) | player_id (u64), index (u32) | Player confirms a pending trial offer before its expiry window closes; escrow released |
 | `trial_offer_expired` | event_name, scout (Address) | player_id (u64), index (u32) | Trial offer confirmation window elapsed; escrowed fee refunded to scout |
-| `fees_withdrawn` | event_name, admin (Address) | to (Address), amount (i128), timestamp (u64) | Admin withdraws accumulated fees |
+| `fees_withdrawn` | event_name, admin (Address) | to (Address), amount (i128), remaining (i128), timestamp (u64) | Admin withdraws all (`withdraw_fees`) or part (`withdraw_fees_amount`) of the accumulated fees; `remaining` is the `AccumulatedFees` balance left afterwards |
 | `subscription_refunded` | event_name, scout (Address) | (admin (Address), amount (i128)) | Admin issues emergency refund to a scout |
 | `fee_config_updated` | event_name, admin (Address) | old_config (FeeConfig), new_config (FeeConfig) | Fee configuration changed (emitted by `update_fee_config`, `activate_fee_config`, and `propose_fee_config`'s immediate-decrease path) |
 | `fee_config_proposed` | event_name, admin (Address) | proposed_config (FeeConfig), proposed_at (u64) | Admin proposes a fee change via `propose_fee_config` — always emitted; also accompanied by `fee_config_updated` in the same transaction if the proposal was an immediate decrease |

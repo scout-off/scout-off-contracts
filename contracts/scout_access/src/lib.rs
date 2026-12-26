@@ -465,22 +465,80 @@ impl ScoutAccessContract {
         Ok(())
     }
 
+    /// Withdraw **all** accumulated platform fees to `to` (admin only).
+    ///
+    /// Kept for compatibility; equivalent to calling
+    /// [`withdraw_fees_amount`](Self::withdraw_fees_amount) with the full
+    /// `AccumulatedFees` balance. Returns the amount withdrawn in stroops.
+    ///
+    /// # Errors
+    /// - `Unauthorized` — caller is not the admin.
+    /// - `NoFeesToWithdraw` — `AccumulatedFees` is zero.
+    /// - `InvalidInput` — `to` is this contract's own address.
     pub fn withdraw_fees(env: Env, to: Address) -> Result<i128, ScoutAccessError> {
-        Self::bump_instance_ttl(&env);
-        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::withdraw_fees_inner(&env, to, None)
+    }
+
+    /// Withdraw exactly `amount` stroops of accumulated platform fees to `to`
+    /// (admin only), leaving the rest in `AccumulatedFees`.
+    ///
+    /// Lets treasury operations move a specific amount (pay an invoice, keep
+    /// an operating buffer, split between wallets) without withdrawing
+    /// everything and redistributing off-chain. Returns `amount`.
+    ///
+    /// Follows checks-effects-interactions: `AccumulatedFees` is decremented
+    /// before the token transfer. Emits `fees_withdrawn` whose `remaining`
+    /// field is the `AccumulatedFees` balance left after this withdrawal.
+    ///
+    /// # Errors
+    /// - `Unauthorized` — caller is not the admin.
+    /// - `InvalidInput` — `amount <= 0`, or `to` is this contract's own address.
+    /// - `NoFeesToWithdraw` — `amount` exceeds `AccumulatedFees` (including
+    ///   when the balance is zero).
+    pub fn withdraw_fees_amount(
+        env: Env,
+        to: Address,
+        amount: i128,
+    ) -> Result<i128, ScoutAccessError> {
+        Self::withdraw_fees_inner(&env, to, Some(amount))
+    }
+
+    /// Shared implementation of `withdraw_fees` (`amount == None`, withdraw
+    /// all) and `withdraw_fees_amount` (`amount == Some(n)`).
+    fn withdraw_fees_inner(
+        env: &Env,
+        to: Address,
+        amount: Option<i128>,
+    ) -> Result<i128, ScoutAccessError> {
+        Self::bump_instance_ttl(env);
+        let admin = require_admin(env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if let Some(requested) = amount {
+            if requested <= 0 {
+                return Err(ScoutAccessError::InvalidInput);
+            }
+        }
+        let contract_addr = env.current_contract_address();
+        // Transferring to ourselves would decrement AccumulatedFees while the
+        // tokens never leave the contract, desyncing the fee ledger.
+        if to == contract_addr {
+            return Err(ScoutAccessError::InvalidInput);
+        }
         let key = DataKey::AccumulatedFees;
         let fees: i128 = env.storage().instance().get(&key).unwrap_or(0i128);
-        if fees == 0 {
+        let withdraw = amount.unwrap_or(fees);
+        if fees <= 0 || withdraw > fees {
             return Err(ScoutAccessError::NoFeesToWithdraw);
         }
-        // Checks-effects-interactions: zero the balance before the external
-        // token transfer so that a reentrant call cannot double-withdraw.
-        env.storage().instance().set(&key, &0i128);
-        let xlm = Self::get_token(&env)?;
-        let contract_addr = env.current_contract_address();
-        token::Client::new(&env, &xlm).transfer(&contract_addr, &to, &fees);
-        events::fees_withdrawn(&env, &admin, &to, fees);
-        Ok(fees)
+        // 0 < withdraw <= fees, so this cannot underflow.
+        let remaining = fees - withdraw;
+        // Checks-effects-interactions: decrement the balance before the
+        // external token transfer so that a reentrant call cannot
+        // double-withdraw.
+        env.storage().instance().set(&key, &remaining);
+        let xlm = Self::get_token(env)?;
+        token::Client::new(env, &xlm).transfer(&contract_addr, &to, &withdraw);
+        events::fees_withdrawn(env, &admin, &to, withdraw, remaining);
+        Ok(withdraw)
     }
 
     pub fn pause_contract(env: Env) -> Result<(), ScoutAccessError> {

@@ -113,13 +113,18 @@ pub struct TrialEscrowOrphanRescued {
     pub amount: i128,
 }
 
-/// Emitted by `withdraw_fees`.
+/// Emitted by `withdraw_fees` and `withdraw_fees_amount`.
+///
+/// `amount` is the number of stroops transferred to `to`; `remaining` is the
+/// `AccumulatedFees` balance left in the contract after the withdrawal
+/// (always `0` for `withdraw_fees`, which withdraws everything).
 #[contractevent]
 pub struct FeesWithdrawn {
     #[topic]
     pub admin: Address,
     pub to: Address,
     pub amount: i128,
+    pub remaining: i128,
     pub timestamp: u64,
 }
 
@@ -376,11 +381,12 @@ pub fn trial_escrow_admin_refunded(
     .publish(env);
 }
 
-pub fn fees_withdrawn(env: &Env, admin: &Address, to: &Address, amount: i128) {
+pub fn fees_withdrawn(env: &Env, admin: &Address, to: &Address, amount: i128, remaining: i128) {
     FeesWithdrawn {
         admin: admin.clone(),
         to: to.clone(),
         amount,
+        remaining,
         timestamp: env.ledger().timestamp(),
     }
     .publish(env);

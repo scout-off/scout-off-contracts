@@ -421,6 +421,7 @@ pub fn version(env: Env) -> String
 // Admin only
 pub fn update_fee_config(env: Env, fee_config: FeeConfig) -> Result<(), ScoutAccessError>
 pub fn withdraw_fees(env: Env, to: Address) -> Result<i128, ScoutAccessError>
+pub fn withdraw_fees_amount(env: Env, to: Address, amount: i128) -> Result<i128, ScoutAccessError>
 pub fn set_progress_contract(env: Env, addr: Address) -> Result<(), ScoutAccessError>
 pub fn update_progress_contract(env: Env, addr: Address) -> Result<(), ScoutAccessError>
 pub fn set_registration_contract(env: Env, addr: Address) -> Result<(), ScoutAccessError>
@@ -831,7 +832,7 @@ When the progress contract is not wired, a `progress_contract_not_set` event is 
 | `trial_offer_logged` | event_name, scout (Address) | player_id (u64) | ✅ |
 | `trial_offer_confirmed` | event_name, scout (Address) | player_id (u64), index (u32) | ✅ |
 | `trial_offer_expired` | event_name, scout (Address) | player_id (u64), index (u32) | ✅ |
-| `fees_withdrawn` | event_name | to (Address), amount (i128) | ✅ |
+| `fees_withdrawn` | event_name | to (Address), amount (i128), remaining (i128) | ✅ |
 | `fee_config_updated` | event_name | old_config (FeeConfig), new_config (FeeConfig) | ✅ |
 | `subscription_refunded` | event_name, scout (Address) | amount (i128) | ✅ |
 | `contract_paused` | event_name | admin (Address) | ✅ |

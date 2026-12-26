@@ -209,7 +209,8 @@ Each tier controls which player progress levels a scout can view and what action
 - `initialize(admin, platform_token, fee_config)` — One-time contract setup
 - `update_fee_config(fee_config)` — Adjust subscription and contact fee rates immediately, no delay (admin only)
 - `propose_fee_config(fee_config)` / `activate_fee_config()` — Propose a new fee configuration; increases require a 7-day timelock before `activate_fee_config` takes effect, while pure decreases activate immediately (admin only)
-- `withdraw_fees(to)` — Withdraw accumulated platform fees (admin only)
+- `withdraw_fees(to)` — Withdraw all accumulated platform fees (admin only)
+- `withdraw_fees_amount(to, amount)` — Withdraw exactly `amount` stroops of accumulated fees, leaving the rest in the contract (admin only)
 - `pause_contract()` / `unpause_contract()` — Emergency circuit breaker (admin only)
 - `propose_admin(new_admin)` / `accept_admin()` — Rotate each contract's admin after the new address proves control
 - `verify_scout(scout_id)` — Mark a scout profile as verified, gating Sybil-resistant discovery (admin only)
@@ -363,7 +364,7 @@ sequenceDiagram
 
 1. **Tamper-Proof History — independently verifiable, not just asserted**: Every milestone approval is an immutable on-chain transaction, and the progress contract additionally maintains a cryptographic Merkle commitment (`get_progress_root`) over each player's full history. Any caller — a light client, an off-chain indexer, a dispute-resolution process — can call `verify_history_proof` to check that a specific historical entry is genuinely part of the on-chain record, entirely on-chain, without trusting whichever Soroban RPC node served the query. See [Merkle history commitment](docs/CONTRACT_REFERENCE.md#merkle-history-commitment) for the construction.
 2. **Authorized Validators Only**: Only admin-registered validators can approve milestones, preventing self-reported fake stats
-3. **Atomic Fee Settlement**: Scout contact fees and token transfers settle in a single transaction. Every token-transfer call site (`subscribe`, `pay_to_contact`, `log_trial_offer` escrow, `confirm_trial_offer` expiry-refund, `withdraw_fees`, `refund_subscription`) is enumerated and proven atomic in [`contracts/scout_access/tests/atomic_fee_settlement.rs`](contracts/scout_access/tests/atomic_fee_settlement.rs) — if the XLM transfer fails, no storage mutation from that function persists.
+3. **Atomic Fee Settlement**: Scout contact fees and token transfers settle in a single transaction. Every token-transfer call site (`subscribe`, `pay_to_contact`, `log_trial_offer` escrow, `confirm_trial_offer` expiry-refund, `withdraw_fees` / `withdraw_fees_amount`, `refund_subscription`) is enumerated and proven atomic in [`contracts/scout_access/tests/atomic_fee_settlement.rs`](contracts/scout_access/tests/atomic_fee_settlement.rs) — if the XLM transfer fails, no storage mutation from that function persists.
 4. **Authorization Checks**: All state-changing operations require proper Stellar account authorization
 5. **Overflow Protection**: Safe arithmetic throughout all fee calculations
 6. **Circuit Breaker**: Admin can pause the contract in an emergency without losing state
