@@ -453,7 +453,7 @@ describe("GET /api/players/:playerId", () => {
 
       const res = await request(app).get("/api/players/1");
       expect(res.status).toBe(404);
-      expect(res.body).toEqual({ error: "player_not_found" });
+      expect(res.body).toEqual({ error: "player_not_found", requestId: expect.any(String) });
     });
 
     it("returns the profile to a scout who already contacted the player", async () => {
