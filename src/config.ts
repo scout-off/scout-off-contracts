@@ -64,6 +64,11 @@ export interface Config {
   /** Timeout (ms) for the database check in GET /readyz. */
   readinessTimeoutMs: number;
   cleanupEnabled: boolean;
+  /**
+   * Base64-encoded 32-byte AES-256-GCM master key for the evidence key-release
+   * API. `null` when EVIDENCE_MASTER_KEY is unset, which disables the route.
+   */
+  evidenceMasterKey: Buffer | null;
 }
 
 /** SEP-1 [DOCUMENTATION] fields read from the env var of the same name. */
@@ -438,6 +443,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     }
   }
 
+  // Evidence key-release API master key. Optional: when absent the route is
+  // disabled; when present it must be a base64-encoded 32-byte key.
+  let evidenceMasterKey: Buffer | null = null;
+  const evidenceMasterKeyRaw = env.EVIDENCE_MASTER_KEY?.trim();
+  if (evidenceMasterKeyRaw) {
+    const decoded = Buffer.from(evidenceMasterKeyRaw, "base64");
+    if (
+      decoded.length !== 32 ||
+      decoded.toString("base64") !== evidenceMasterKeyRaw
+    ) {
+      errors.push("EVIDENCE_MASTER_KEY must be a base64-encoded 32-byte key");
+    } else {
+      evidenceMasterKey = decoded;
+    }
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n  - ${errors.join("\n  - ")}`);
   }
@@ -473,6 +494,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     unknownRefreshTokenTtlSeconds,
     readinessTimeoutMs,
     sep10ChallengeTtlSeconds,
+    evidenceMasterKey,
   };
 }
 

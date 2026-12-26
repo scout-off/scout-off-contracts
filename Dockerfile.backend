@@ -29,8 +29,7 @@ COPY --from=build /app/dist ./dist
 RUN chown -R node:node /app
 USER node
 EXPOSE 3000
-# The server has no dedicated liveness route; any HTTP response (here a 400 from
-# GET /auth without an account) proves the process is serving requests.
+# Liveness probe against the unauthenticated /healthz route.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/auth').then(()=>process.exit(0),()=>process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
 CMD ["node", "dist/server.js"]

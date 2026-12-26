@@ -29,6 +29,7 @@ import {
 } from "./metrics";
 import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
+import { getMe } from "./services/me";
 import { applyHttpHardening } from "./httpHardening";
 import { buildStellarToml, STELLAR_TOML_PATH } from "./stellarToml";
 import {
@@ -38,6 +39,11 @@ import {
   readRefreshCookie,
   sendSession,
 } from "./refreshCookie";
+import { createEvidenceRouter } from "./routes/evidence";
+import {
+  createSorobanGrantChecker,
+  grantCheckerConfigFromEnv,
+} from "./services/evidenceGrantChecker";
 
 const app = express();
 
@@ -487,6 +493,23 @@ app.get("/api/tokens/me", requireAuthAllowUnknown, async (req: Request, res: Res
   return res.json({ sub, role, jti, ...(scope !== undefined ? { scope } : {}) });
 });
 
+// Protected route — returns the caller's role, scope and indexed profile
+// (player, scout + subscriptions, validator or admin) in one call (#2053).
+// Unregistered wallets may call this route and get no profile block.
+app.get("/api/me", requireAuthAllowUnknown, async (req: Request, res: Response) => {
+  const requestId = (req as Request & { requestId?: string }).requestId;
+  const { sub, role, scope } = req.user!;
+
+  try {
+    const me = await getMe(sub, role, scope);
+    logger.info({ requestId, sub, role }, "GET /api/me: profile returned");
+    return res.json(me);
+  } catch (err) {
+    logger.error({ requestId, sub, role, err }, "GET /api/me: lookup failed");
+    return res.status(500).json({ error: "Failed to load profile" });
+  }
+});
+
 // Player discovery endpoint — scouts only
 // GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...
 app.get(
@@ -558,5 +581,38 @@ app.get(
     }
   }
 );
+
+// Evidence key-release API (#1775). Mounted only when EVIDENCE_MASTER_KEY is
+// configured; the shared requireAuth middleware verifies EdDSA tokens and
+// enforces jti/session revocation.
+if (config.evidenceMasterKey) {
+  try {
+    const grantChecker = createSorobanGrantChecker(
+      grantCheckerConfigFromEnv(process.env, config.networkPassphrase)
+    );
+    app.use(
+      "/api/evidence",
+      createEvidenceRouter({
+        database: {
+          query: async <Row extends Record<string, unknown>>(
+            text: string,
+            values?: unknown[]
+          ) => {
+            const rows = await prisma.$queryRawUnsafe<Row[]>(text, ...(values ?? []));
+            return { rows, rowCount: rows.length };
+          },
+        },
+        grantChecker,
+        masterKey: config.evidenceMasterKey,
+        authenticate: requireAuth,
+      })
+    );
+  } catch (error) {
+    logger.error(
+      { error: error instanceof Error ? error.message : String(error) },
+      "Evidence API disabled: invalid Soroban grant checker configuration"
+    );
+  }
+}
 
 export { app };

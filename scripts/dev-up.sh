@@ -223,9 +223,36 @@ source "$REPO_ROOT/.env.contracts"
 # ── 6. Apply SQL migrations ────────────────────────────────────────────────────
 echo ""
 echo "==> Applying SQL migrations to PostgreSQL..."
-for sql in "$REPO_ROOT"/migrations/*.sql; do
-  echo "   $(basename "$sql")..."
-  docker compose exec -T postgres psql -U scoutchain -d scoutchain_dev < "$sql" >/dev/null 2>&1 || true
+# Run the idempotent migration runner inside the postgres container so it works
+# on a clean machine without a host psql client. Failures abort the script.
+docker compose exec -T postgres psql "$DB_URL" -v ON_ERROR_STOP=1 -X -q -t -A \
+  -c "CREATE TABLE IF NOT EXISTS schema_migrations (
+        version    TEXT PRIMARY KEY,
+        checksum   TEXT NOT NULL,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );" >/dev/null
+for sql in "$REPO_ROOT"/migrations/[0-9][0-9][0-9]_*.sql; do
+  [ -e "$sql" ] || continue
+  version="$(basename "$sql" .sql)"
+  checksum="$(sha256sum "$sql" | cut -d' ' -f1)"
+  recorded="$(docker compose exec -T postgres psql "$DB_URL" -X -q -t -A \
+    -c "SELECT checksum FROM schema_migrations WHERE version = '$version'")"
+  if [ -n "$recorded" ]; then
+    if [ "$recorded" != "$checksum" ]; then
+      echo "ERROR: applied migration $version was modified" >&2
+      exit 1
+    fi
+    echo "   skip   $version"
+    continue
+  fi
+  echo "   apply  $version"
+  {
+    echo "BEGIN;"
+    cat "$sql"
+    echo
+    echo "INSERT INTO schema_migrations (version, checksum) VALUES ('$version', '$checksum');"
+    echo "COMMIT;"
+  } | docker compose exec -T postgres psql "$DB_URL" -v ON_ERROR_STOP=1 -X -q -t -A -f - >/dev/null
 done
 
 # ── 7. Write .env.local for the backend ───────────────────────────────────────
@@ -262,14 +289,20 @@ echo ""
 echo "==> Building and starting backend container..."
 docker compose up -d --build backend
 
-echo "==> Waiting for backend to be healthy..."
+echo "==> Waiting for backend to be ready (/readyz)..."
+BACKEND_READY=0
 for i in $(seq 1 24); do
-  if curl -sf http://localhost:3000/health >/dev/null 2>&1; then
+  if curl -sf http://localhost:3000/readyz >/dev/null 2>&1; then
     echo "   Backend ready after ${i}×5 s"
+    BACKEND_READY=1
     break
   fi
   sleep 5
 done
+if [ "$BACKEND_READY" -ne 1 ]; then
+  echo "ERROR: backend never became ready. Check: docker compose logs backend" >&2
+  exit 1
+fi
 
 # ── 9. Generate TypeScript bindings ───────────────────────────────────────────
 echo ""

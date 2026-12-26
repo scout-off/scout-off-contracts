@@ -92,6 +92,65 @@ model Player {
   @@map("players")
 }
 
+/// Mirrors migrations/001_initial_schema.sql (milestones).
+model Milestone {
+  id             Int      @id @default(autoincrement())
+  playerId       BigInt   @map("player_id")
+  milestoneIndex Int      @map("milestone_index")
+  validator      String   @db.VarChar(56)
+  description    String
+  evidenceHash   String   @map("evidence_hash") @db.VarChar(256)
+  approvedAt     BigInt   @map("approved_at")
+  createdAt      DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)
+
+  @@unique([playerId, milestoneIndex])
+  @@index([playerId], map: "idx_milestones_player")
+  @@map("milestones")
+}
+
+/// Mirrors migrations/001_initial_schema.sql (player_level_history).
+model PlayerLevelHistory {
+  id          Int      @id @default(autoincrement())
+  playerId    BigInt   @map("player_id")
+  oldLevel    Int      @map("old_level") @db.SmallInt
+  newLevel    Int      @map("new_level") @db.SmallInt
+  source      String   @db.VarChar(16)
+  updatedBy   String?  @map("updated_by") @db.VarChar(56)
+  createdAt   DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)
+
+  @@index([playerId], map: "idx_player_level_history_player")
+  @@map("player_level_history")
+}
+
+/// Mirrors migrations/001_initial_schema.sql (milestone_disputes).
+model MilestoneDispute {
+  id             Int       @id @default(autoincrement())
+  playerId       BigInt    @map("player_id")
+  milestoneIndex Int       @map("milestone_index")
+  reason         String
+  disputedAt     BigInt    @map("disputed_at")
+  resolved       Boolean   @default(false)
+  upheld         Boolean   @default(false)
+  resolvedAt     DateTime? @map("resolved_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_db_at") @db.Timestamptz(6)
+
+  @@unique([playerId, milestoneIndex])
+  @@index([playerId], map: "idx_milestone_disputes_player")
+  @@map("milestone_disputes")
+}
+
+/// Mirrors migrations/007_milestone_flags.sql (milestone_flags).
+model MilestoneFlag {
+  playerId           BigInt   @map("player_id")
+  milestoneIndex     Int      @map("milestone_index")
+  flaggedByValidator String   @map("flagged_by_validator")
+  flaggedAt          DateTime @default(now()) @map("flagged_at") @db.Timestamptz(6)
+
+  @@id([playerId, milestoneIndex])
+  @@index([flaggedByValidator], map: "milestone_flags_validator_idx")
+  @@map("milestone_flags")
+}
+
 model Scout {
   scoutId      BigInt   @id @map("scout_id")
   wallet       String   @unique @db.VarChar(56)
