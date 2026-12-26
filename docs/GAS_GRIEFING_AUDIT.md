@@ -122,12 +122,12 @@ skips deactivated players and applies position/level filters before the limit is
 applied. In the worst case (all registered players are in the bucket but none match
 the position filter), the function scans the full bucket.
 
-**Accepted residual risk:** A targeted spam attack flooding one specific
-`(level, region)` bucket could inflate the scan cost for that bucket beyond 50
-iterations before the limit applies. At realistic scale (each registration costs a
-transaction fee), this requires non-trivial attacker spend. This is documented as an
-accepted risk at current fee levels; a registration fee or CAPTCHA on the off-chain
-layer is the correct long-term mitigation, not a contract change.
+**Resolved in #1037:** `PlayersByLevelRegion` / `PlayersByLevel` are now sharded
+(fixed 64-entry shard cap) with O(1) insert/remove and dense shard pages, and
+`filter_players` seeks directly to the shard covering `offset` and scans at most
+`4 × limit` raw entries per call. Per-call CPU cost therefore depends on `limit`
+(≤ 50) and not on bucket population; see
+`cost_large_bucket_5000_sharded_index` in `contracts/registration/tests/cost_budget.rs`.
 
 ### Regression test
 
@@ -255,7 +255,7 @@ Documented as accepted at current fee levels.
 | Vector | This audit (griefing/asymmetric cost) | Scalability issue (absolute cost) |
 |--------|--------------------------------------|-----------------------------------|
 | ValidatorVector growth | Cap at 100 bounds O(N) scan victim cost | Separate: upgrading cap requires contract upgrade |
-| filter_players spam | Per-call limit=50 bounds each scout's cost | Separate: index restructuring for O(1) lookups |
+| filter_players spam | Per-call limit=50 bounds each scout's cost | **Resolved in #1037**: sharded `(level, region)` index gives O(1) inserts/removes and bounded page reads ([`contracts/shared-types/src/sharded_index.rs`]) |
 | TTL-bump asymmetry | Accepted (scout pays for own contact benefit) | Separate: TTL policy redesign tracked in #705 |
 | EvidenceUsed growth | Bounded by validator × milestone caps | Separate: storage cost model in STORAGE_COST_MODEL.md |
 | TrialEscrow backlog | EXPIRE_TRIAL_OFFERS_MAX_LIMIT + cooldown | Separate: ring-buffer redesign tracked separately |

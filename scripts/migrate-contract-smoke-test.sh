@@ -132,13 +132,9 @@ bash scripts/initialize.sh "$NETWORK"
 # Capture OLD ids.
 OLD_VER_ID="$(grep -E '^VERIFICATION_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
 OLD_REG_ID="$(grep -E '^REGISTRATION_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
-OLD_PROGRESS_ID="$(grep -E '^PROGRESS_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
-OLD_SCOUT_ACCESS_ID="$(grep -E '^SCOUT_ACCESS_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
 
 # ---------------------------------------------------------------------------
-# 4. Seed state on the OLD contracts: one validator + one player, plus
-#    representative progress history, a verification milestone/dispute, and
-#    scout_access subscription/contact/trial-offer/auto-renew state.
+# 4. Seed state on the OLD contracts: one validator + one player.
 # ---------------------------------------------------------------------------
 echo "==> Seeding a validator on the OLD verification contract (admin-signed)..."
 stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" \
@@ -152,60 +148,16 @@ stellar contract invoke --id "$OLD_REG_ID" --source smoke-player --network "$NET
   --vitals '{"age":21,"position":"ST","region":"GB","nationality":"NG"}' \
   --ipfs_hashes '["QmPK1s3pNYLi9ERiq3BDxKa4XosgWwFRQUydHUtz4YgpqB"]'
 
-echo "==> Seeding progress history on the OLD progress contract..."
-stellar contract invoke --id "$OLD_PROGRESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- set_player_level --player "$PLAYER_ADDRESS" --level 1
-stellar contract invoke --id "$OLD_PROGRESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- advance_level --player "$PLAYER_ADDRESS" \
-  --evidence_hash "0x$(printf 'a%.0s' $(seq 1 64))" --notes "smoke-test-advance-1"
-stellar contract invoke --id "$OLD_PROGRESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- advance_level --player "$PLAYER_ADDRESS" \
-  --evidence_hash "0x$(printf 'b%.0s' $(seq 1 64))" --notes "smoke-test-advance-2"
-
-echo "==> Seeding a milestone + dispute on the OLD verification contract..."
-stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" \
-  -- approve_milestone --validator "$ADMIN_ADDRESS" --player "$PLAYER_ADDRESS" \
-  --milestone_id 1 --evidence_hash "0x$(printf 'c%.0s' $(seq 1 64))"
-stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" \
-  -- open_dispute --player "$PLAYER_ADDRESS" --milestone_id 1 \
-  --reason "smoke-test-dispute"
-
-echo "==> Seeding scout_access state on the OLD scout_access contract..."
-stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- subscribe --scout "$ADMIN_ADDRESS" --tier 1
-stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- pay_to_contact --scout "$ADMIN_ADDRESS" --player "$PLAYER_ADDRESS" \
-  --message "smoke-test-contact"
-stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- log_trial_offer --scout "$ADMIN_ADDRESS" --player "$PLAYER_ADDRESS" \
-  --terms "smoke-test-trial-terms"
-stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" \
-  -- set_auto_renew --scout "$ADMIN_ADDRESS" --enabled true
-
 # ---------------------------------------------------------------------------
 # 5. BEFORE snapshot of OLD state.
 # ---------------------------------------------------------------------------
 echo "==> Capturing BEFORE state (old contracts)..."
 BEFORE_VALIDATORS="$(stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" -- get_validators | jq -S '.')"
 BEFORE_PLAYER_COUNT="$(stellar contract invoke --id "$OLD_REG_ID" --source smoke-admin --network "$NETWORK" -- get_player_count | tr -dc '0-9')"
-BEFORE_PROGRESS_COUNT="$(stellar contract invoke --id "$OLD_PROGRESS_ID" --source smoke-admin --network "$NETWORK" -- get_history_count --player "$PLAYER_ADDRESS" | tr -dc '0-9')"
-BEFORE_PROGRESS_ROOT="$(stellar contract invoke --id "$OLD_PROGRESS_ID" --source smoke-admin --network "$NETWORK" -- get_progress_root --player "$PLAYER_ADDRESS" | tr -d '"')"
-BEFORE_MILESTONE="$(stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" -- get_milestone --player "$PLAYER_ADDRESS" --milestone_id 1 | jq -S '.')"
-BEFORE_DISPUTE="$(stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" -- get_dispute --player "$PLAYER_ADDRESS" --milestone_id 1 | jq -S '.')"
-BEFORE_SUBSCRIPTION="$(stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_subscription --scout "$ADMIN_ADDRESS" | jq -S '.')"
-BEFORE_CONTACTS="$(stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_scout_contacts --scout "$ADMIN_ADDRESS" | jq -S '.')"
-BEFORE_TRIAL_OFFERS="$(stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_scout_trial_offers --scout "$ADMIN_ADDRESS" | jq -S '.')"
-BEFORE_AUTO_RENEW="$(stellar contract invoke --id "$OLD_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_auto_renew --scout "$ADMIN_ADDRESS" | jq -S '.')"
+BEFORE_FILTER_IDS="$(stellar contract invoke --id "$OLD_REG_ID" --source smoke-admin --network "$NETWORK" -- filter_players --region EU --position ST --min_level Unverified --offset 0 --limit 50 | jq -S '[.profiles[].player_id]')"
 echo "    OLD validators   : $BEFORE_VALIDATORS"
 echo "    OLD player_count : $BEFORE_PLAYER_COUNT"
-echo "    OLD progress cnt : $BEFORE_PROGRESS_COUNT"
-echo "    OLD progress root: $BEFORE_PROGRESS_ROOT"
-echo "    OLD milestone    : $BEFORE_MILESTONE"
-echo "    OLD dispute      : $BEFORE_DISPUTE"
-echo "    OLD subscription : $BEFORE_SUBSCRIPTION"
-echo "    OLD contacts     : $BEFORE_CONTACTS"
-echo "    OLD trial offers : $BEFORE_TRIAL_OFFERS"
-echo "    OLD auto_renew   : $BEFORE_AUTO_RENEW"
+echo "    OLD filter ids   : $BEFORE_FILTER_IDS"
 
 # ---------------------------------------------------------------------------
 # 6. Run the migration (non-interactive), then replay.
@@ -215,8 +167,6 @@ bash scripts/migrate-contract.sh "$NETWORK" --yes
 
 NEW_VER_ID="$(grep -E '^VERIFICATION_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
 NEW_REG_ID="$(grep -E '^REGISTRATION_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
-NEW_PROGRESS_ID="$(grep -E '^PROGRESS_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
-NEW_SCOUT_ACCESS_ID="$(grep -E '^SCOUT_ACCESS_CONTRACT_ID=' .env.contracts | cut -d= -f2-)"
 
 # ---------------------------------------------------------------------------
 # 7. AFTER snapshot of NEW state + comparison.
@@ -224,24 +174,10 @@ NEW_SCOUT_ACCESS_ID="$(grep -E '^SCOUT_ACCESS_CONTRACT_ID=' .env.contracts | cut
 echo "==> Capturing AFTER state (new contracts)..."
 AFTER_VALIDATORS="$(stellar contract invoke --id "$NEW_VER_ID" --source smoke-admin --network "$NETWORK" -- get_validators | jq -S '.')"
 AFTER_PLAYER_COUNT="$(stellar contract invoke --id "$NEW_REG_ID" --source smoke-admin --network "$NETWORK" -- get_player_count | tr -dc '0-9')"
-AFTER_PROGRESS_COUNT="$(stellar contract invoke --id "$NEW_PROGRESS_ID" --source smoke-admin --network "$NETWORK" -- get_history_count --player "$PLAYER_ADDRESS" | tr -dc '0-9')"
-AFTER_PROGRESS_ROOT="$(stellar contract invoke --id "$NEW_PROGRESS_ID" --source smoke-admin --network "$NETWORK" -- get_progress_root --player "$PLAYER_ADDRESS" | tr -d '"')"
-AFTER_MILESTONE="$(stellar contract invoke --id "$NEW_VER_ID" --source smoke-admin --network "$NETWORK" -- get_milestone --player "$PLAYER_ADDRESS" --milestone_id 1 | jq -S '.')"
-AFTER_DISPUTE="$(stellar contract invoke --id "$NEW_VER_ID" --source smoke-admin --network "$NETWORK" -- get_dispute --player "$PLAYER_ADDRESS" --milestone_id 1 | jq -S '.')"
-AFTER_SUBSCRIPTION="$(stellar contract invoke --id "$NEW_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_subscription --scout "$ADMIN_ADDRESS" | jq -S '.')"
-AFTER_CONTACTS="$(stellar contract invoke --id "$NEW_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_scout_contacts --scout "$ADMIN_ADDRESS" | jq -S '.')"
-AFTER_TRIAL_OFFERS="$(stellar contract invoke --id "$NEW_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_scout_trial_offers --scout "$ADMIN_ADDRESS" | jq -S '.')"
-AFTER_AUTO_RENEW="$(stellar contract invoke --id "$NEW_SCOUT_ACCESS_ID" --source smoke-admin --network "$NETWORK" -- get_auto_renew --scout "$ADMIN_ADDRESS" | jq -S '.')"
+AFTER_FILTER_IDS="$(stellar contract invoke --id "$NEW_REG_ID" --source smoke-admin --network "$NETWORK" -- filter_players --region EU --position ST --min_level Unverified --offset 0 --limit 50 | jq -S '[.profiles[].player_id]')"
 echo "    NEW validators   : $AFTER_VALIDATORS"
 echo "    NEW player_count : $AFTER_PLAYER_COUNT"
-echo "    NEW progress cnt : $AFTER_PROGRESS_COUNT"
-echo "    NEW progress root: $AFTER_PROGRESS_ROOT"
-echo "    NEW milestone    : $AFTER_MILESTONE"
-echo "    NEW dispute      : $AFTER_DISPUTE"
-echo "    NEW subscription : $AFTER_SUBSCRIPTION"
-echo "    NEW contacts     : $AFTER_CONTACTS"
-echo "    NEW trial offers : $AFTER_TRIAL_OFFERS"
-echo "    NEW auto_renew   : $AFTER_AUTO_RENEW"
+echo "    NEW filter ids   : $AFTER_FILTER_IDS"
 
 echo ""
 echo "=========================================================================="
@@ -267,71 +203,14 @@ else
   FAIL=1
 fi
 
-# Progress history must be replayed with identical count and Merkle root.
-if [ "${AFTER_PROGRESS_COUNT:-0}" -eq "${BEFORE_PROGRESS_COUNT:-0}" ]; then
-  echo "  PASS: progress history count preserved across migration."
+# The sharded level+region index must be rebuilt from the old export, so
+# filter_players on the NEW contract returns the exact same player IDs.
+if [ "$BEFORE_FILTER_IDS" = "$AFTER_FILTER_IDS" ]; then
+  echo "  PASS: sharded PlayersByLevelRegion index rebuilt from old export."
 else
-  echo "  FAIL: progress history count changed (before=${BEFORE_PROGRESS_COUNT:-0}, after=${AFTER_PROGRESS_COUNT:-0})."
-  FAIL=1
-fi
-if [ -n "$BEFORE_PROGRESS_ROOT" ] && [ "$BEFORE_PROGRESS_ROOT" = "$AFTER_PROGRESS_ROOT" ]; then
-  echo "  PASS: progress Merkle root identical after replay."
-else
-  echo "  FAIL: progress Merkle root differs after migration."
-  echo "        before=$BEFORE_PROGRESS_ROOT"
-  echo "        after =$AFTER_PROGRESS_ROOT"
-  FAIL=1
-fi
-
-# Milestone + dispute records must be byte-identical.
-if [ "$BEFORE_MILESTONE" = "$AFTER_MILESTONE" ]; then
-  echo "  PASS: milestone record replayed identically."
-else
-  echo "  FAIL: milestone record differs after migration."
-  echo "        before=$BEFORE_MILESTONE"
-  echo "        after =$AFTER_MILESTONE"
-  FAIL=1
-fi
-if [ "$BEFORE_DISPUTE" = "$AFTER_DISPUTE" ]; then
-  echo "  PASS: dispute record replayed identically."
-else
-  echo "  FAIL: dispute record differs after migration."
-  echo "        before=$BEFORE_DISPUTE"
-  echo "        after =$AFTER_DISPUTE"
-  FAIL=1
-fi
-
-# scout_access categories must be byte-identical.
-if [ "$BEFORE_SUBSCRIPTION" = "$AFTER_SUBSCRIPTION" ]; then
-  echo "  PASS: subscription replayed identically."
-else
-  echo "  FAIL: subscription differs after migration."
-  echo "        before=$BEFORE_SUBSCRIPTION"
-  echo "        after =$AFTER_SUBSCRIPTION"
-  FAIL=1
-fi
-if [ "$BEFORE_CONTACTS" = "$AFTER_CONTACTS" ]; then
-  echo "  PASS: contact records replayed identically."
-else
-  echo "  FAIL: contact records differ after migration."
-  echo "        before=$BEFORE_CONTACTS"
-  echo "        after =$AFTER_CONTACTS"
-  FAIL=1
-fi
-if [ "$BEFORE_TRIAL_OFFERS" = "$AFTER_TRIAL_OFFERS" ]; then
-  echo "  PASS: trial offers replayed identically."
-else
-  echo "  FAIL: trial offers differ after migration."
-  echo "        before=$BEFORE_TRIAL_OFFERS"
-  echo "        after =$AFTER_TRIAL_OFFERS"
-  FAIL=1
-fi
-if [ "$BEFORE_AUTO_RENEW" = "$AFTER_AUTO_RENEW" ]; then
-  echo "  PASS: auto-renew flag replayed identically."
-else
-  echo "  FAIL: auto-renew flag differs after migration."
-  echo "        before=$BEFORE_AUTO_RENEW"
-  echo "        after =$AFTER_AUTO_RENEW"
+  echo "  FAIL: filter_players results differ after sharded-index replay."
+  echo "        before=$BEFORE_FILTER_IDS"
+  echo "        after =$AFTER_FILTER_IDS"
   FAIL=1
 fi
 

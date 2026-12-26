@@ -1,3 +1,4 @@
+use scoutchain_shared_types::sharded_index::ShardedIndexSpec;
 use soroban_sdk::{contracttype, Address, String};
 
 pub use scoutchain_shared_types::WiringLink;
@@ -240,8 +241,12 @@ pub enum DataKey {
     Subscription(Address),
     /// (player_id, scout) → bool (has contacted)
     ContactRecord(u64, Address),
-    /// scout → Vec<u64> of contacted player_ids
-    ScoutContacts(Address),
+    /// scout → ShardedIndexMeta of contacted player_ids
+    ScoutContactsMeta(Address),
+    /// (scout, shard) → Vec<u64> of contacted player_ids
+    ScoutContactsShard(Address, u32),
+    /// (scout, player_id) → ShardedIndexPos within ScoutContacts(scout)
+    ScoutContactsPos(Address, u64),
     /// Monthly contact count for Pro tier: (scout, month_bucket) → count
     ContactCount(Address, u64),
     /// trial offer counter per player
@@ -259,10 +264,18 @@ pub enum DataKey {
     TierSubscribers(SubscriptionTier),
     /// Pro-tier contact period counter: scout → ProContactPeriod
     ProContactCount(Address),
-    /// player_id → Vec<Address> of scouts who have contacted this player
-    PlayerContacts(u64),
-    /// scout → Vec<(player_id, trial_index)> of all trial offers sent
-    ScoutTrialOffers(Address),
+    /// player_id → ShardedIndexMeta of scouts who have contacted this player
+    PlayerContactsMeta(u64),
+    /// (player_id, shard) → Vec<Address> of scouts who contacted this player
+    PlayerContactsShard(u64, u32),
+    /// (player_id, scout) → ShardedIndexPos within PlayerContacts(player_id)
+    PlayerContactsPos(u64, Address),
+    /// scout → ShardedIndexMeta of all trial offers sent
+    ScoutTrialOffersMeta(Address),
+    /// (scout, shard) → Vec<(player_id, trial_index)> of trial offers sent
+    ScoutTrialOffersShard(Address, u32),
+    /// (scout, player_id, trial_index) → ShardedIndexPos within ScoutTrialOffers(scout)
+    ScoutTrialOffersPos(Address, u64, u32),
     /// (player_id, trial_index) → TrialEscrow (holds escrow amount & expiry)
     TrialEscrow(u64, u32),
     /// Global Vec<(player_id, trial_index)> of TrialEscrow records that have
@@ -306,25 +319,14 @@ pub enum DataKey {
 
     /// Boolean flag (`true`) written by `open_migration_window`; absent or
     /// `false` means the migration window is closed. All `admin_seed_*`
-    /// functions on this contract (`admin_seed_subscription`,
-    /// `admin_seed_contact`, `admin_seed_trial_offer`,
-    /// `admin_seed_auto_renew`) check this flag before writing any state and
-    /// return `MigrationWindowClosed` when it is not set.
+    /// functions on this contract check this flag before writing any state.
     /// Cleared by `close_migration_window`. Stored in instance storage.
     MigrationActive,
     /// Irreversible flag set by `close_migration_window` after the window
     /// has been closed once. If present (true), `open_migration_window`
     /// will return `MigrationWindowSealed` error. This ensures the
-    /// migration window can only be opened once per contract deployment, so
-    /// the `admin_seed_*` surface can never be re-opened post-launch to
-    /// fabricate subscriptions, contacts, trial offers or auto-renew flags.
+    /// migration window can only be opened once per contract deployment.
     MigrationWindowSealed,
-    /// Per-category seed progress marker written by the `admin_seed_*`
-    /// entrypoints: `(category, key)` → `true` once that record has been
-    /// seeded. Used to make re-running a seed call (or the whole
-    /// `scripts/replay-state.sh` run) after a partial failure a no-op with
-    /// respect to counters and derived indexes. Stored in persistent storage.
-    SeedMarker(u32, u64),
     /// Re-wiring epoch for `DataKey::ProgressContract`, bumped by every
     /// `set_progress_contract` / `update_progress_contract` call. See
     /// `scoutchain_shared_types::WiringLink` and
@@ -365,94 +367,6 @@ pub enum DataKey {
     Erased(u64),
 }
 
-/// Seed category discriminants used with `DataKey::SeedMarker`.
-///
-/// Kept as plain `u32` constants (rather than a `#[contracttype]` enum) so
-/// that adding a category never changes the discriminant of an existing one.
-pub mod seed_category {
-    /// `admin_seed_subscription` — one marker per scout address hash.
-    pub const SUBSCRIPTION: u32 = 1;
-    /// `admin_seed_contact` — one marker per `(player_id, scout)` pair.
-    pub const CONTACT: u32 = 2;
-    /// `admin_seed_trial_offer` — one marker per `(player_id, trial_index)`.
-    pub const TRIAL_OFFER: u32 = 3;
-    /// `admin_seed_auto_renew` — one marker per scout address hash.
-    pub const AUTO_RENEW: u32 = 4;
-}
-
-/// Composite input for `admin_seed_subscription`.
-///
-/// Reconstructs the full on-chain shape of a scout subscription: the
-/// `Subscription` record, the `TierSubscribers` index entry, the
-/// `ExpiryBucket` entry and the `ExpiryMinDay` watermark.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct SeedSubscriptionInput {
-    /// Scout wallet that owns the subscription.
-    pub scout: Address,
-    /// Subscription tier to restore.
-    pub tier: SubscriptionTier,
-    /// Ledger timestamp (Unix seconds) when the subscription expires.
-    pub expires_at: u64,
-    /// Ledger timestamp (Unix seconds) when the subscription started.
-    pub subscribed_at: u64,
-}
-
-/// Composite input for `admin_seed_contact`.
-///
-/// Reconstructs the full on-chain shape of a recorded contact: the
-/// `ContactRecord(player_id, scout)` entry, the `ScoutContacts(scout)` index,
-/// the `PlayerContacts(player_id)` index and the `ContactCount` bucket.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct SeedContactInput {
-    /// Player identifier that the scout contacted.
-    pub player_id: u64,
-    /// Scout wallet that initiated the contact.
-    pub scout: Address,
-    /// Ledger timestamp (Unix seconds) at the moment the contact was recorded.
-    pub contacted_at: u64,
-    /// Month bucket (`contacted_at / 2_592_000`) the contact counts against.
-    pub month_bucket: u64,
-}
-
-/// Composite input for `admin_seed_trial_offer`.
-///
-/// Reconstructs the full on-chain shape of a logged trial offer: the
-/// `TrialOffer(player_id, index)` record, the `TrialCounter(player_id)`
-/// counter, the `ScoutTrialOffers(scout)` index, the
-/// `TrialOfferLastSent(scout, player_id)` cooldown marker and, when present,
-/// the `TrialEscrow(player_id, index)` plus its `OutstandingTrialEscrows`
-/// entry.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct SeedTrialOfferInput {
-    /// Player identifier receiving the trial offer.
-    pub player_id: u64,
-    /// 1-based per-player trial offer index.
-    pub index: u32,
-    /// Scout wallet that logged the trial offer.
-    pub scout: Address,
-    /// IPFS/Arweave CID of the offer details document.
-    pub details_hash: String,
-    /// Ledger timestamp (Unix seconds) when the trial offer was logged.
-    pub logged_at: u64,
-    /// Escrow to restore for this offer, if it is still outstanding.
-    pub escrow: Option<TrialEscrow>,
-}
-
-/// Composite input for `admin_seed_auto_renew`.
-///
-/// Reconstructs the `AutoRenew(scout)` opt-in flag.
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct SeedAutoRenewInput {
-    /// Scout wallet whose auto-renew flag is being restored.
-    pub scout: Address,
-    /// Whether the scout had opted in to auto-renewal.
-    pub enabled: bool,
-}
-
 /// Snapshot of both cross-contract peer address pointers held by the
 /// scout_access contract, each with its address and re-wiring epoch.
 /// Returned by `ScoutAccessContract::get_wiring_state`. See
@@ -474,5 +388,68 @@ impl ScoutAccessWiringState {
     /// Returns `true` iff both peer links are configured.
     pub fn is_fully_wired(&self) -> bool {
         self.progress_contract.is_configured() && self.registration_contract.is_configured()
+    }
+}
+
+/// Sharded-index mapping for `ScoutContacts(scout)`.
+pub struct ScoutContactsIndex;
+
+impl ShardedIndexSpec for ScoutContactsIndex {
+    type Key = DataKey;
+    type Id = Address;
+    type Item = u64;
+
+    fn meta_key(scout: &Address) -> DataKey {
+        DataKey::ScoutContactsMeta(scout.clone())
+    }
+
+    fn shard_key(scout: &Address, shard: u32) -> DataKey {
+        DataKey::ScoutContactsShard(scout.clone(), shard)
+    }
+
+    fn pos_key(scout: &Address, item: &u64) -> DataKey {
+        DataKey::ScoutContactsPos(scout.clone(), *item)
+    }
+}
+
+/// Sharded-index mapping for `PlayerContacts(player_id)`.
+pub struct PlayerContactsIndex;
+
+impl ShardedIndexSpec for PlayerContactsIndex {
+    type Key = DataKey;
+    type Id = u64;
+    type Item = Address;
+
+    fn meta_key(player_id: &u64) -> DataKey {
+        DataKey::PlayerContactsMeta(*player_id)
+    }
+
+    fn shard_key(player_id: &u64, shard: u32) -> DataKey {
+        DataKey::PlayerContactsShard(*player_id, shard)
+    }
+
+    fn pos_key(player_id: &u64, item: &Address) -> DataKey {
+        DataKey::PlayerContactsPos(*player_id, item.clone())
+    }
+}
+
+/// Sharded-index mapping for `ScoutTrialOffers(scout)`.
+pub struct ScoutTrialOffersIndex;
+
+impl ShardedIndexSpec for ScoutTrialOffersIndex {
+    type Key = DataKey;
+    type Id = Address;
+    type Item = (u64, u32);
+
+    fn meta_key(scout: &Address) -> DataKey {
+        DataKey::ScoutTrialOffersMeta(scout.clone())
+    }
+
+    fn shard_key(scout: &Address, shard: u32) -> DataKey {
+        DataKey::ScoutTrialOffersShard(scout.clone(), shard)
+    }
+
+    fn pos_key(scout: &Address, item: &(u64, u32)) -> DataKey {
+        DataKey::ScoutTrialOffersPos(scout.clone(), item.0, item.1)
     }
 }

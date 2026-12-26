@@ -18,29 +18,13 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 
 ## Unreleased
 
-### New features (#1038)
+### Breaking changes (#1037)
 
-- Contracts affected: `progress`, `verification`, `scout_access`
-- Summary: Implemented full cross-contract state migration replay (issue #1038). Added
-  admin-only, idempotent and resumable seed entrypoints covering every previously
-  non-replayable category in `docs/MIGRATION_GAPS.md` (rows 5–10):
-  `progress.admin_seed_history` (reconstructs a player's `HistoryEntry` rows and rejects the
-  seed with `SeedMerkleRootMismatch` when the recomputed RFC 6962 Merkle root does not match
-  the caller-supplied expected root, reusing the existing `leaf_hashes`/tree construction);
-  `verification.admin_seed_milestone` and `verification.admin_seed_dispute` (reconstruct
-  `Milestone`, the `EvidenceUsed` uniqueness index, `MilestoneCounter`, the global milestone
-  index and in-flight dispute state, rejecting duplicate evidence hashes across
-  player/milestone pairs); and `scout_access.admin_seed_subscription`,
-  `admin_seed_contact`, `admin_seed_trial_offer` and `admin_seed_auto_renew` (reconstruct
-  `Subscription`, `ContactRecord`/`ScoutContacts`/`PlayerContacts`,
-  `TrialOffer`/`ScoutTrialOffers` and `AutoRenew`). All seed entrypoints are gated by a
-  one-time admin-controlled migration window flag and are rejected outside it, so an admin
-  key cannot fabricate history post-launch. `scripts/replay-state.sh` now writes all
-  categories to the new deployment, and `scripts/migrate-contract-smoke-test.sh` asserts
-  full-state parity (including Merkle root equality) between old and new contracts.
-  `docs/MIGRATION_GAPS.md` rows 5–10 are updated to ✅ with the implementing entrypoint named.
-- Classification: `Non-breaking (MINOR)` — additive entrypoints, events and error codes only;
-  no existing function signature, error code or storage layout changes.
+- Version: `v3.0.0`
+- Release date: `2026-12-22`
+- Contracts affected: `registration`, `scout_access`, `verification`, `shared-types`
+- Summary: Replaced every unbounded per-key `Vec` index (registration `PlayersByLevelRegion`/`PlayersByLevel`, scout_access `ScoutContacts`/`PlayerContacts`/`ScoutTrialOffers`, verification `ValidatorMilestones`) with the shared bounded, paginated sharded index in `scoutchain_shared_types::sharded_index` (fixed 64-entry shard cap, O(1) amortised insert and swap-remove, dense shards so page reads seek directly to the overlapping shard(s)). `filter_players` now bounds per-call scanning by `limit` and advances its cursor by raw index offset; `get_validator_milestones_page` / `get_validator_milestones_page_v2` and the scout contact/trial getters read from the sharded layout. `shared-types` adds `ShardedIndexMeta` and `ShardedIndexPos` storage types.
+- Classification: `Breaking (MAJOR)` — storage keys and value shapes changed in all three contracts (`DataKey::PlayersByLevelRegion`/`PlayersByLevel`, `ScoutContacts`/`PlayerContacts`/`ScoutTrialOffers`, `ValidatorMilestones` replaced by `*Meta`/`*Shard`/`*Pos` variants). Existing state must be exported and replayed through the migration seeders; see `docs/breaking-change-ack-1037.md` and `docs/MIGRATION_GAPS.md` row 15.
 
 ### Registration: ISO 3166-1 validation for region and nationality (#2135, #2136, #2137)
 

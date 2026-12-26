@@ -71,28 +71,6 @@ pub struct HistorySince {
     pub truncated: bool,
 }
 
-/// Outcome of a single `admin_seed_history` call for one player.
-///
-/// Returned so migration tooling can drive the seed in bounded batches and
-/// confirm progress without re-reading the player's full history. All fields
-/// are derived from on-chain state after the call commits.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct SeedHistoryResult {
-    /// Number of history entries actually written by this call. Entries that
-    /// were already present (idempotent re-seed) are not counted.
-    pub seeded: u32,
-    /// Total number of history entries now recorded for the player, i.e. the
-    /// value of [`DataKey::HistoryCounter`] after the call.
-    pub total: u32,
-    /// Highest history index seeded so far for the player (the value of
-    /// [`DataKey::SeedHistoryCursor`] after the call).
-    pub cursor: u32,
-    /// `true` iff the player's replayed history has been finalised by
-    /// `admin_finalize_history` (i.e. its Merkle root was verified).
-    pub finalized: bool,
-}
-
 /// One peak of a player's incremental Merkle frontier (issue #1368).
 ///
 /// RFC 6962's Merkle Tree Hash decomposes a range of `n` leaves into a
@@ -250,42 +228,12 @@ pub enum DataKey {
     /// functions on this contract check this flag before writing any state.
     /// Cleared by `close_migration_window`. Stored in instance storage so it
     /// is immediately visible and requires no TTL management.
-    ///
-    /// Gating semantics for the history seed surface:
-    /// - `admin_seed_history` requires this flag to be `true`; it returns
-    ///   `MigrationWindowClosed` otherwise, so an admin cannot fabricate
-    ///   approval history after launch.
-    /// - `admin_finalize_history` (the Merkle-root verification gate) also
-    ///   requires this flag to be `true`, and additionally requires the
-    ///   window to still be open so the root check cannot be re-run against
-    ///   post-migration appends.
     MigrationActive,
     /// Irreversible flag set by `close_migration_window` after the window
     /// has been closed once. If present (true), `open_migration_window`
     /// will return `MigrationWindowSealed` error. This ensures the
     /// migration window can only be opened once per contract deployment.
-    ///
-    /// Both `admin_seed_history` and `admin_finalize_history` fail with
-    /// `MigrationWindowSealed` once this flag is set, so a sealed deployment
-    /// can never accept replayed history again.
     MigrationWindowSealed,
-    /// Per-player seed cursor for `admin_seed_history`: the highest history
-    /// index already seeded for `player_id`. Absent means seeding for that
-    /// player has not started. Re-running a seed call with the same input
-    /// resumes from this cursor and is a no-op for already-seeded indices,
-    /// which makes the seed surface idempotent and safely resumable after a
-    /// partial failure.
-    SeedHistoryCursor(u64),
-    /// Per-player flag (`true`) written by `admin_finalize_history` once the
-    /// recomputed Merkle root has been verified against the caller-supplied
-    /// expected root. Absent means the player's replayed history has not yet
-    /// been finalised. Used to reject further seeding of a finalised player
-    /// and to make finalisation itself idempotent.
-    SeedHistoryFinalized(u64),
-    /// Per-player count of history entries written by `admin_seed_history`.
-    /// Diagnostic only: lets an operator confirm replay progress across
-    /// several seed calls without reading the cursor's implied position.
-    SeedHistoryCount(u64),
     /// Re-wiring epoch for [`DataKey::RegistrationContract`], bumped by
     /// every `set_registration_contract` call. See
     /// `scoutchain_shared_types::WiringLink` and

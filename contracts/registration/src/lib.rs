@@ -8,9 +8,10 @@ mod errors;
 mod events;
 mod types;
 
+pub use types::DataKey;
 use types::{
-    ContractHealth, DataKey, PlayerSummary, ProgressLevel, RegistrationWiringState, ScoutProfile,
-    ScoutVerificationRecord, StoredPlayerProfile,
+    ContractHealth, PlayerSummary, PlayersByLevelIndex, PlayersByLevelRegionIndex, ProgressLevel,
+    RegistrationWiringState, ScoutProfile, ScoutVerificationRecord, StoredPlayerProfile,
 };
 // Re-exported so external integration tests (e.g. tests/integration_progress_sync.rs)
 // can construct register_player's `vitals` argument and read filter_players /
@@ -26,7 +27,7 @@ pub use types::{MigrationAuthorization, MigrationRole, PlayerStatus, ScoutStatus
 pub use types::PlayerVitals;
 
 use scoutchain_shared_types::{
-    read_wiring_link, require_admin, safe_math::safe_add_u64, write_wiring_link,
+    read_wiring_link, require_admin, safe_math::safe_add_u64, sharded_index, write_wiring_link,
     MAX_REG_COOLDOWN_SECS,
 };
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
@@ -543,8 +544,8 @@ impl RegistrationContract {
             .persistent()
             .get::<_, ProgressLevel>(&DataKey::PlayerLevel(player_id))
         {
-            Self::composite_index_remove(&env, &prev, &region, player_id);
-            Self::level_index_remove(&env, &prev, player_id);
+            Self::region_index_delete(&env, &prev, &region, player_id);
+            Self::level_index_delete(&env, &prev, player_id);
         } else {
             for lvl in [
                 ProgressLevel::Unverified,
@@ -552,12 +553,12 @@ impl RegistrationContract {
                 ProgressLevel::PerformanceMilestones,
                 ProgressLevel::EliteTier,
             ] {
-                Self::composite_index_remove(&env, &lvl, &region, player_id);
-                Self::level_index_remove(&env, &lvl, player_id);
+                Self::region_index_delete(&env, &lvl, &region, player_id);
+                Self::level_index_delete(&env, &lvl, player_id);
             }
         }
-        Self::composite_index_add(&env, &level, &region, player_id);
-        Self::level_index_add(&env, &level, player_id);
+        Self::region_index_insert(&env, &level, &region, player_id);
+        Self::level_index_insert(&env, &level, player_id);
 
         stored.updated_at = env.ledger().timestamp();
         env.storage()
@@ -688,13 +689,13 @@ impl RegistrationContract {
             .set(&DataKey::PlayerIndex, &player_ids);
 
         // Add to composite (level, region) index — starts at Unverified
-        Self::composite_index_add(
+        Self::region_index_insert(
             &env,
             &ProgressLevel::Unverified,
             &profile.vitals.region,
             player_id,
         );
-        Self::level_index_add(&env, &ProgressLevel::Unverified, player_id);
+        Self::level_index_insert(&env, &ProgressLevel::Unverified, player_id);
 
         // Increment live player count
         Self::increment_live_player_count(&env)?;
@@ -819,9 +820,9 @@ impl RegistrationContract {
         }
 
         // Remove from composite (level, region) index.
-        Self::composite_index_remove(&env, &level, &profile.vitals.region, player_id);
+        Self::region_index_delete(&env, &level, &profile.vitals.region, player_id);
         // Remove from per-level sub-index.
-        Self::level_index_remove(&env, &level, player_id);
+        Self::level_index_delete(&env, &level, player_id);
 
         // Decrement live player count (saturating to avoid underflow)
         let live: u64 = env
@@ -1196,8 +1197,8 @@ impl RegistrationContract {
                 .set(&DataKey::PlayerIndex, &player_ids);
         }
 
-        Self::composite_index_add(&env, &level, &stored.vitals.region, player_id);
-        Self::level_index_add(&env, &level, player_id);
+        Self::region_index_insert(&env, &level, &stored.vitals.region, player_id);
+        Self::level_index_insert(&env, &level, player_id);
 
         // Increment live player count only for new entries
         if is_new_player {
@@ -2023,52 +2024,84 @@ impl RegistrationContract {
 
         let mut results: Vec<PlayerProfile> = Vec::new(&env);
         let mut next_cursor: u64 = 0;
-        // Number of eligible (non-deactivated, filter-matching) entries skipped so far.
-        let mut skipped: u32 = 0;
 
         if region_filter {
-            // Fast path: composite (level, region) index — only load matching buckets.
+            // Fast path: sharded composite (level, region) index. `offset` is a
+            // raw index position across the concatenated matching level buckets;
+            // reads seek directly to the overlapping shard(s) and examine at most
+            // `scan_budget` entries so cost is O(limit), independent of bucket
+            // population and of how far into the index the cursor is.
+            let scan_budget = max_results.saturating_add(16);
+            let mut base: u32 = 0;
+            let mut remaining_skip: u32 = offset;
             'outer: for level in levels.iter() {
                 if !Self::level_gte(level, &min_level) {
                     continue;
                 }
-                let ids: Vec<u64> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::PlayersByLevelRegion(
-                        level.clone(),
-                        canon_region.clone(),
-                    ))
-                    .unwrap_or_else(|| Vec::new(&env));
-
-                for player_id in ids.iter() {
-                    // Skip deactivated players entirely (don't count toward offset).
-                    if env
-                        .storage()
-                        .persistent()
-                        .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
-                        .unwrap_or(false)
-                    {
-                        continue;
+                let id = Self::region_index_id(level, &canon_region);
+                let len = sharded_index::len::<PlayersByLevelRegionIndex>(
+                    &env,
+                    &id,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                );
+                if remaining_skip >= len {
+                    remaining_skip -= len;
+                    base = base.saturating_add(len);
+                    continue;
+                }
+                if results.len() >= max_results {
+                    next_cursor = base as u64;
+                    break 'outer;
+                }
+                let mut local = remaining_skip;
+                remaining_skip = 0;
+                let mut examined: u32 = 0;
+                while local < len && results.len() < max_results && examined < scan_budget {
+                    let chunk_limit = (scan_budget - examined).min(sharded_index::SHARD_CAP);
+                    let ids = sharded_index::page::<PlayersByLevelRegionIndex>(
+                        &env,
+                        &id,
+                        local,
+                        chunk_limit,
+                        PERSISTENT_TTL_MIN,
+                        PERSISTENT_TTL_MAX,
+                    );
+                    if ids.is_empty() {
+                        local = len;
+                        break;
                     }
-                    if let Ok(profile) = Self::load_player(&env, player_id) {
-                        if position_filter && profile.vitals.position != canon_position {
+                    for player_id in ids.iter() {
+                        local = local.saturating_add(1);
+                        examined = examined.saturating_add(1);
+                        if env
+                            .storage()
+                            .persistent()
+                            .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
+                            .unwrap_or(false)
+                        {
                             continue;
                         }
-                        if skipped < offset {
-                            skipped += 1;
-                            continue;
+                        if let Ok(profile) = Self::load_player(&env, player_id) {
+                            if position_filter && profile.vitals.position != canon_position {
+                                continue;
+                            }
+                            results.push_back(profile);
+                            if results.len() >= max_results {
+                                break;
+                            }
                         }
-                        if results.len() >= max_results {
-                            next_cursor = (skipped + results.len()) as u64;
-                            break 'outer;
-                        }
-                        results.push_back(profile);
                     }
                 }
+                if local < len {
+                    next_cursor = base.saturating_add(local) as u64;
+                    break 'outer;
+                }
+                base = base.saturating_add(len);
             }
         } else {
             // Slow path: full PlayerIndex scan — needed when no region is specified.
+            let mut skipped: u32 = 0;
             let all_ids: Vec<u64> = env
                 .storage()
                 .persistent()
@@ -2318,54 +2351,52 @@ impl RegistrationContract {
         level.rank() >= min_level.rank()
     }
 
-    /// Add `player_id` to the composite (level, region) index bucket.
-    fn composite_index_add(env: &Env, level: &ProgressLevel, region: &String, player_id: u64) {
-        let key = DataKey::PlayersByLevelRegion(level.clone(), region.clone());
-        let mut ids: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        ids.push_back(player_id);
-        env.storage().persistent().set(&key, &ids);
+    fn region_index_id(level: &ProgressLevel, region: &String) -> (ProgressLevel, String) {
+        (level.clone(), region.clone())
     }
 
-    /// Remove `player_id` from the composite (level, region) index bucket.
-    fn composite_index_remove(env: &Env, level: &ProgressLevel, region: &String, player_id: u64) {
-        let key = DataKey::PlayersByLevelRegion(level.clone(), region.clone());
-        let mut ids: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        if let Some(pos) = ids.iter().position(|id| id == player_id) {
-            ids.remove(pos as u32);
-            env.storage().persistent().set(&key, &ids);
-        }
+    /// Insert `player_id` into the sharded composite (level, region) index.
+    fn region_index_insert(env: &Env, level: &ProgressLevel, region: &String, player_id: u64) {
+        let id = Self::region_index_id(level, region);
+        sharded_index::insert::<PlayersByLevelRegionIndex>(
+            env,
+            &id,
+            &player_id,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
     }
 
-    fn level_index_add(env: &Env, level: &ProgressLevel, player_id: u64) {
-        let key = DataKey::PlayersByLevel(level.clone());
-        let mut ids: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        ids.push_back(player_id);
-        env.storage().persistent().set(&key, &ids);
+    /// Remove `player_id` from the sharded composite (level, region) index.
+    fn region_index_delete(env: &Env, level: &ProgressLevel, region: &String, player_id: u64) {
+        let id = Self::region_index_id(level, region);
+        sharded_index::remove::<PlayersByLevelRegionIndex>(
+            env,
+            &id,
+            &player_id,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
     }
 
-    fn level_index_remove(env: &Env, level: &ProgressLevel, player_id: u64) {
-        let key = DataKey::PlayersByLevel(level.clone());
-        let mut ids: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or_else(|| Vec::new(env));
-        if let Some(pos) = ids.iter().position(|id| id == player_id) {
-            ids.remove(pos as u32);
-            env.storage().persistent().set(&key, &ids);
-        }
+    fn level_index_insert(env: &Env, level: &ProgressLevel, player_id: u64) {
+        sharded_index::insert::<PlayersByLevelIndex>(
+            env,
+            level,
+            &player_id,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
+    }
+
+    fn level_index_delete(env: &Env, level: &ProgressLevel, player_id: u64) {
+        sharded_index::remove::<PlayersByLevelIndex>(
+            env,
+            level,
+            &player_id,
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
     }
 }
 
@@ -4365,24 +4396,24 @@ mod tests {
         // Sanity check: all indexes hold the id before deregistration.
         env.as_contract(&client.address, || {
             // PlayersByLevel(Unverified)
-            let l0: soroban_sdk::Vec<u64> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::PlayersByLevel(ProgressLevel::Unverified))
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+            let l0 = sharded_index::all::<PlayersByLevelIndex>(
+                &env,
+                &ProgressLevel::Unverified,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
             assert!(
                 l0.contains(player_id),
                 "player must be in PlayersByLevel(Unverified) before deregister"
             );
             // PlayersByLevelRegion(Unverified, "NG")
-            let comp: soroban_sdk::Vec<u64> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::PlayersByLevelRegion(
-                    ProgressLevel::Unverified,
-                    String::from_str(&env, "NG"),
-                ))
-                .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+            let comp_id = (ProgressLevel::Unverified, String::from_str(&env, "NG"));
+            let comp = sharded_index::all::<PlayersByLevelRegionIndex>(
+                &env,
+                &comp_id,
+                PERSISTENT_TTL_MIN,
+                PERSISTENT_TTL_MAX,
+            );
             assert!(
                 comp.contains(player_id),
                 "player must be in composite index before deregister"
@@ -4430,11 +4461,12 @@ mod tests {
                 ProgressLevel::PerformanceMilestones,
                 ProgressLevel::EliteTier,
             ] {
-                let bucket: soroban_sdk::Vec<u64> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::PlayersByLevel(lvl.clone()))
-                    .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+                let bucket = sharded_index::all::<PlayersByLevelIndex>(
+                    &env,
+                    &lvl,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                );
                 assert!(
                     !bucket.contains(player_id),
                     "PlayersByLevel({:?}) must not contain deregistered id",
@@ -4449,14 +4481,13 @@ mod tests {
                 ProgressLevel::PerformanceMilestones,
                 ProgressLevel::EliteTier,
             ] {
-                let bucket: soroban_sdk::Vec<u64> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::PlayersByLevelRegion(
-                        lvl.clone(),
-                        String::from_str(&env, "NG"),
-                    ))
-                    .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+                let id = (lvl.clone(), String::from_str(&env, "NG"));
+                let bucket = sharded_index::all::<PlayersByLevelRegionIndex>(
+                    &env,
+                    &id,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                );
                 assert!(
                     !bucket.contains(player_id),
                     "PlayersByLevelRegion({:?}, West Africa) must not contain deregistered id",
@@ -5230,15 +5261,6 @@ mod tests {
                 .remove(&DataKey::PlayerLevel(player_id));
         });
         // Storage reads must also run in the contract's context.
-        let read_ids = |key: DataKey| -> Vec<u64> {
-            env.as_contract(&client.address, || {
-                env.storage()
-                    .persistent()
-                    .get(&key)
-                    .unwrap_or_else(|| Vec::new(&env))
-            })
-        };
-
         let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
         client.set_progress_contract(&progress_contract);
 
@@ -5248,35 +5270,48 @@ mod tests {
         let profile = client.get_player(&player_id);
         assert_eq!(profile.level, ProgressLevel::VerifiedIdentity);
 
-        let composite_key = DataKey::PlayersByLevelRegion(
-            ProgressLevel::VerifiedIdentity,
-            String::from_str(&env, "NG"),
-        );
-        let composite_ids: Vec<u64> = read_ids(composite_key);
+        let read_region = |lvl: ProgressLevel| -> Vec<u64> {
+            env.as_contract(&client.address, || {
+                let id = (lvl, String::from_str(&env, "NG"));
+                sharded_index::all::<PlayersByLevelRegionIndex>(
+                    &env,
+                    &id,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                )
+            })
+        };
+        let read_level = |lvl: ProgressLevel| -> Vec<u64> {
+            env.as_contract(&client.address, || {
+                sharded_index::all::<PlayersByLevelIndex>(
+                    &env,
+                    &lvl,
+                    PERSISTENT_TTL_MIN,
+                    PERSISTENT_TTL_MAX,
+                )
+            })
+        };
+
+        let composite_ids = read_region(ProgressLevel::VerifiedIdentity);
         assert!(
             composite_ids.iter().any(|id| id == player_id),
             "player must be in VerifiedIdentity/NG composite bucket"
         );
 
-        let level_ids: Vec<u64> =
-            read_ids(DataKey::PlayersByLevel(ProgressLevel::VerifiedIdentity));
+        let level_ids = read_level(ProgressLevel::VerifiedIdentity);
         assert!(
             level_ids.iter().any(|id| id == player_id),
             "player must be in VerifiedIdentity level index bucket"
         );
 
         // Player must NOT remain in any Unverified bucket after the sweep.
-        let unverified_composite: Vec<u64> = read_ids(DataKey::PlayersByLevelRegion(
-            ProgressLevel::Unverified,
-            String::from_str(&env, "NG"),
-        ));
+        let unverified_composite = read_region(ProgressLevel::Unverified);
         assert!(
             !unverified_composite.iter().any(|id| id == player_id),
             "player must be removed from Unverified composite bucket"
         );
 
-        let unverified_level: Vec<u64> =
-            read_ids(DataKey::PlayersByLevel(ProgressLevel::Unverified));
+        let unverified_level = read_level(ProgressLevel::Unverified);
         assert!(
             !unverified_level.iter().any(|id| id == player_id),
             "player must be removed from Unverified level index bucket"
