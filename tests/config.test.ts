@@ -257,6 +257,36 @@ describe("loadConfig", () => {
     });
   });
 
+  describe("METRICS_TOKEN", () => {
+    const VALID_METRICS_TOKEN = "m".repeat(24);
+
+    it("accepts a token of at least 24 bytes and marks metrics as configured", () => {
+      const config = loadConfig({ ...VALID, METRICS_TOKEN: VALID_METRICS_TOKEN });
+      expect(config.metricsTokenConfigured).toBe(true);
+    });
+
+    it("rejects a short token with an error mentioning the minimum length", () => {
+      expect(() =>
+        loadConfig({ ...VALID, METRICS_TOKEN: "too-short" })
+      ).toThrow(/METRICS_TOKEN.*at least 24 bytes/);
+    });
+
+    it("defaults metricsTokenConfigured and metricsAllowQueryToken to false when unset", () => {
+      const config = loadConfig(VALID);
+      expect(config.metricsTokenConfigured).toBe(false);
+      expect(config.metricsAllowQueryToken).toBe(false);
+    });
+
+    it("parses METRICS_ALLOW_QUERY_TOKEN=true into metricsAllowQueryToken=true", () => {
+      const config = loadConfig({
+        ...VALID,
+        METRICS_TOKEN: VALID_METRICS_TOKEN,
+        METRICS_ALLOW_QUERY_TOKEN: "true",
+      });
+      expect(config.metricsAllowQueryToken).toBe(true);
+    });
+  });
+
   describe("rate-limit and cleanup variables", () => {
     const INT_VARS = [
       ["GET_AUTH_IP_LIMIT", "getAuthIpLimit", 10, 1, 10000],

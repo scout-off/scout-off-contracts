@@ -47,6 +47,7 @@ jest.mock("../src/config", () => {
     },
     allowHs256Migration: false,
     jwtSecret: "",
+    accessTokenTtlSeconds: 900,
   };
   return { config: fakeConfig, __kp1: kp1, __kp2: kp2 };
 });
@@ -73,10 +74,10 @@ function requestFor(token: string): any {
   return { headers: { authorization: `Bearer ${token}` } };
 }
 function responseMock(): any {
-  return { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
+  return { set: jest.fn().mockReturnThis(), status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
 }
 
-const claims = { sub: "GTESTACCOUNT", role: "player", jti: "unit-test-jti" };
+const claims = { sub: "GD2DO5BIZZDWS5URPBXFHFZJR3VFXGGAFSRSAGNJA5AWVKXE53LRZM5N", role: "player", jti: "unit-test-jti" };
 
 /** Sign an EdDSA token with jose using the given key and kid. */
 async function eddsaToken(

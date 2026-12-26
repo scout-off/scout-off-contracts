@@ -69,6 +69,18 @@ export interface Config {
    * API. `null` when EVIDENCE_MASTER_KEY is unset, which disables the route.
    */
   evidenceMasterKey: Buffer | null;
+  /**
+   * Shared secret guarding `/metrics`. `undefined` when METRICS_TOKEN is unset,
+   * in which case `/metrics` is disabled (404).
+   */
+  metricsToken?: string;
+  /** True when a non-empty METRICS_TOKEN was configured. */
+  metricsTokenConfigured: boolean;
+  /**
+   * When true, `/metrics` also accepts the token via `?token=`. Off by default
+   * because query strings end up in access logs.
+   */
+  metricsAllowQueryToken: boolean;
 }
 
 /** SEP-1 [DOCUMENTATION] fields read from the env var of the same name. */
@@ -96,6 +108,7 @@ export interface JwtPayload {
 }
 
 const MIN_JWT_SECRET_BYTES = 32;
+const MIN_METRICS_TOKEN_BYTES = 24;
 
 export const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 
@@ -431,6 +444,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (URL_DOCUMENTATION_FIELDS.includes(field)) validateHttpsUrl(field, value);
     stellarTomlDocumentation[field] = value;
   }
+  const metricsTokenRaw = env.METRICS_TOKEN?.trim() || "";
+  if (
+    metricsTokenRaw &&
+    Buffer.byteLength(metricsTokenRaw, "utf8") < MIN_METRICS_TOKEN_BYTES
+  ) {
+    errors.push(
+      `METRICS_TOKEN must be at least ${MIN_METRICS_TOKEN_BYTES} bytes when set`,
+    );
+  }
+  const metricsToken = metricsTokenRaw || undefined;
+  const metricsTokenConfigured = metricsToken !== undefined;
+  const metricsAllowQueryToken =
+    env.METRICS_ALLOW_QUERY_TOKEN?.trim().toLowerCase() === "true";
 
   const adminAddress = env.ADMIN_ADDRESS?.trim() || undefined;
   if (adminAddress) {
@@ -495,6 +521,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     readinessTimeoutMs,
     sep10ChallengeTtlSeconds,
     evidenceMasterKey,
+    metricsToken,
+    metricsTokenConfigured,
+    metricsAllowQueryToken,
   };
 }
 

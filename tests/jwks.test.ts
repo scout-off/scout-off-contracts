@@ -34,10 +34,10 @@ describe("buildJwks", () => {
 
   describe("single active key", () => {
     it("converts one Ed25519 public key to JWK format", () => {
-      const { kid, publicKeyPem } = generateTestKeyPair("single");
+      const { kid, privateKeyPem, publicKeyPem } = generateTestKeyPair("single");
 
       const signingKeys = loadSigningKeys({
-        JWT_SIGNING_KEYS: `${kid},${pemToEnv(publicKeyPem)}`,
+        JWT_SIGNING_KEYS: `${kid},${pemToEnv(privateKeyPem)}`,
       });
 
       if (!signingKeys) {
@@ -101,10 +101,10 @@ describe("buildJwks", () => {
 
   describe("no private material", () => {
     it("does not include private key material in any JWK", () => {
-      const { kid, publicKeyPem } = generateTestKeyPair("public-only");
+      const { kid, privateKeyPem } = generateTestKeyPair("no-private");
 
       const signingKeys = loadSigningKeys({
-        JWT_SIGNING_KEYS: `${kid},${pemToEnv(publicKeyPem)}`,
+        JWT_SIGNING_KEYS: `${kid},${pemToEnv(privateKeyPem)}`,
       });
 
       if (!signingKeys) {
@@ -249,13 +249,10 @@ describe("buildJwks", () => {
   });
 
   describe("edge cases", () => {
-    it("handles a key with spaces in PEM format", () => {
-      const { kid, publicKeyPem } = generateTestKeyPair("spaces");
+    it("handles a key with surrounding whitespace", () => {
+      const { kid, privateKeyPem } = generateTestKeyPair("spaces");
 
-      // Add extra spaces that would be in a typical PEM file
-      const pemWithSpaces = publicKeyPem
-        .replace(/\n/g, "\n  ")
-        .replace(/\n/g, "\\n");
+      const pemWithSpaces = `  ${pemToEnv(privateKeyPem)}  `;
 
       const signingKeys = loadSigningKeys({
         JWT_SIGNING_KEYS: `${kid},${pemWithSpaces}`,

@@ -95,10 +95,24 @@ app.get(STELLAR_TOML_PATH, (_req: Request, res: Response) => {
     .set("Cache-Control", "public, max-age=300")
     .send(stellarToml);
 });
+// Strip the query string from a URL before it is written to logs so that
+// sensitive query parameters (e.g. a metrics token) can never leak.
+function stripQuery(url: string | undefined): string | undefined {
+  if (!url) return url;
+  const idx = url.indexOf("?");
+  return idx === -1 ? url : url.slice(0, idx);
+}
 
 // Pino HTTP middleware for automatic request/response logging
 const pinoMiddleware = pinoHttp({
   logger,
+  autoLogging: {
+    // Never auto-log /metrics requests; their query string may carry a token.
+    ignore: (req) => {
+      const url = (req as Request).url || "";
+      return url === "/metrics" || url.startsWith("/metrics?") || url.startsWith("/metrics/");
+    },
+  },
   customLogLevel: (req, res, err) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     if ((res as any).statusCode >= 500 || err) return "error";
@@ -108,7 +122,7 @@ const pinoMiddleware = pinoHttp({
   },
   customSuccessObject: (req, res) => ({
     method: (req as Request).method,
-    url: (req as Request).url,
+    url: stripQuery((req as Request).url),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     statusCode: (res as any).statusCode,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -116,7 +130,7 @@ const pinoMiddleware = pinoHttp({
   }),
   customReceivedObject: (req) => ({
     method: (req as Request).method,
-    url: (req as Request).url,
+    url: stripQuery((req as Request).url),
   }),
   customErrorMessage: (err, req, res) => {
     // pino-http types are incorrect, so we cast to unknown first
@@ -124,7 +138,7 @@ const pinoMiddleware = pinoHttp({
     const request = req as any;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const response = res as any;
-    return `${request.method || "UNKNOWN"} ${request.url || "UNKNOWN"} failed with status ${response.statusCode || "UNKNOWN"}: ${err instanceof Error ? err.message : String(err)}`;
+    return `${request.method || "UNKNOWN"} ${stripQuery(request.url) || "UNKNOWN"} failed with status ${response.statusCode || "UNKNOWN"}: ${err instanceof Error ? err.message : String(err)}`;
   },
   // Redact sensitive fields from request/response
   redact: {

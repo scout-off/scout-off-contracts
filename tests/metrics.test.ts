@@ -3,6 +3,7 @@ import { register } from "../src/metrics";
 import jwt from "jsonwebtoken";
 import { config } from "../src/config";
 import { AuthError } from "../src/services/errors";
+import { logOutput } from "./setupEnv";
 
 // Mock services before importing app
 jest.mock("../src/services/sep10", () => ({
@@ -49,7 +50,8 @@ jest.mock("../src/db", () => ({
 // Import app after all mocks
 import { app } from "../src/app";
 
-const METRICS_TOKEN = "test-metrics-token";
+// At least 24 bytes, as loadConfig requires.
+const METRICS_TOKEN = "test-metrics-token-0123456789";
 
 /** Scrape /metrics with the configured bearer token. */
 function scrape() {
@@ -89,6 +91,33 @@ describe("GET /metrics", () => {
     it("rejects the token as a query parameter (it would leak into access logs)", async () => {
       const res = await request(app).get(`/metrics?token=${METRICS_TOKEN}`);
       expect(res.status).toBe(401);
+    });
+
+    it("accepts a query-string token only when METRICS_ALLOW_QUERY_TOKEN=true", async () => {
+      process.env.METRICS_ALLOW_QUERY_TOKEN = "true";
+      try {
+        const res = await request(app).get(`/metrics?token=${METRICS_TOKEN}`);
+        expect(res.status).toBe(200);
+      } finally {
+        delete process.env.METRICS_ALLOW_QUERY_TOKEN;
+      }
+    });
+
+    it("returns 200 when the token is provided as the Basic auth password", async () => {
+      const basic = Buffer.from(`metrics:${METRICS_TOKEN}`).toString("base64");
+      const res = await request(app).get("/metrics").set("Authorization", `Basic ${basic}`);
+      expect(res.status).toBe(200);
+    });
+
+    it("returns 401 without throwing for mismatched-length tokens", async () => {
+      const res = await scrape().set("Authorization", "Bearer short");
+      expect(res.status).toBe(401);
+    });
+
+    it("never logs the metrics token, even when sent in the query string", async () => {
+      logOutput.length = 0;
+      await request(app).get(`/metrics?token=${METRICS_TOKEN}`);
+      expect(JSON.stringify(logOutput)).not.toContain(METRICS_TOKEN);
     });
 
     it("returns 200 when the token is provided as a bearer credential", async () => {
