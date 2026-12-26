@@ -182,7 +182,7 @@ export async function buildChallengeTx(account: string): Promise<string> {
  */
 export async function verifyChallengeTx(
   challengeTx: string,
-  clientAccount: string
+  clientAccount?: string
 ): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
     sep10Config();
@@ -200,9 +200,10 @@ export async function verifyChallengeTx(
     )
   );
 
-  if (clientAccountID !== clientAccount) {
+  if (clientAccount !== undefined && clientAccountID !== clientAccount) {
     throw new AuthError("account_mismatch", "Challenge account mismatch");
   }
+  const expectedAccount = clientAccount ?? clientAccountID;
 
   // The client account must have signed the transaction. Done before the
   // challenge is consumed so an unsigned submission cannot burn it.
@@ -211,7 +212,7 @@ export async function verifyChallengeTx(
       challengeTx,
       serverAccount,
       networkPassphrase,
-      [clientAccount],
+      [expectedAccount],
       homeDomain,
       webAuthDomain
     )
@@ -223,7 +224,7 @@ export async function verifyChallengeTx(
   const { count } = await prisma.sep10Challenge.updateMany({
     where: {
       hash: challengeHash(tx),
-      account: clientAccount,
+      account: expectedAccount,
       consumedAt: null,
       expiresAt: { gt: now },
     },

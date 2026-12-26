@@ -204,11 +204,23 @@ app.get(
     });
   }
 
+  const homeDomain = req.query.home_domain;
+  if (homeDomain !== undefined && homeDomain !== "" && homeDomain !== config.homeDomain) {
+    logger.warn({ requestId, homeDomain }, "GET /auth: unsupported home_domain");
+    return res.status(400).json({ error: "invalid_home_domain" });
+  }
+
   try {
     const challenge = await buildChallengeTx(parsed.data.account);
     logger.info({ requestId, account }, "GET /auth: challenge generated");
     authChallengesIssued.inc();
-    res.json({ challenge });
+    // SEP-10 wire format: `transaction` + `network_passphrase`. `challenge` is
+    // a temporary legacy alias kept for the current frontend.
+    res.json({
+      transaction: challenge,
+      network_passphrase: config.networkPassphrase,
+      challenge,
+    });
   } catch (error) {
     logger.error(
       { requestId, account, error: error instanceof Error ? error.message : String(error) },
@@ -226,31 +238,38 @@ app.post(
   rateLimitMiddleware.postAuth,
   async (req: Request, res: Response) => {
   const requestId = (req as Request & { requestId?: string }).requestId;
-  const { transaction, account } = req.body as {
-    transaction?: string;
-    account?: string;
+  const body = (req.body ?? {}) as {
+    transaction?: unknown;
+    challenge?: unknown;
+    account?: unknown;
   };
+  // SEP-10 sends only `transaction`; `challenge` is a temporary legacy alias.
+  const transaction = body.transaction ?? body.challenge;
+  const account = body.account;
 
-  if (!transaction || !account) {
-    logger.warn({ requestId }, "POST /auth: missing transaction or account");
-    return res
-      .status(400)
-      .json({ error: "transaction and account are required" });
+  if (transaction === undefined || transaction === null || transaction === "") {
+    logger.warn({ requestId }, "POST /auth: missing transaction");
+    return res.status(400).json({ error: "transaction is required" });
   }
-  if (typeof transaction !== "string" || transaction === "") {
+  if (typeof transaction !== "string") {
     logger.warn({ requestId }, "POST /auth: invalid transaction");
     return res.status(400).json({ error: "invalid transaction" });
   }
-  if (!isValidAccount(account)) {
+  if (account !== undefined && account !== null && account !== "" && !isValidAccount(account)) {
     logger.warn({ requestId, account }, "POST /auth: invalid account");
     return res.status(400).json({ error: "invalid account" });
   }
 
   try {
-    const verifiedAccount = await verifyChallengeTx(transaction, account);
+    // `account` is optional in SEP-10: when omitted the account is taken from
+    // the challenge transaction itself.
+    const verifiedAccount = await verifyChallengeTx(
+      transaction,
+      typeof account === "string" && account !== "" ? account : undefined
+    );
     
     // Cap outstanding unconsumed challenges per account
-    await checkChallengeLimit(account, config.maxUnconsumedChallengesPerAccount);
+    await checkChallengeLimit(verifiedAccount, config.maxUnconsumedChallengesPerAccount);
     
     const session = await issueSession(verifiedAccount);
 

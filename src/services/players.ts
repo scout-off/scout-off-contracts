@@ -140,11 +140,63 @@ function decodeCursor(cursor: string): { level: number; playerId: bigint } | nul
 }
 
 /**
- * Check if a scout's tier allows viewing a player at a given level
+ * Discovery visibility policy (single source of truth for both endpoints):
+ *
+ *  - A scout may see a player in discovery only when their active subscription
+ *    tier is at least the minimum tier required for that player's level
+ *    (None -> level 0, Basic -> level 1, Pro -> level 2, Elite -> level 3).
+ *  - Under-tier players are filtered out entirely; they are never returned in
+ *    a redacted form.
+ *  - A scout without an active subscription (tier None) can only see level-0
+ *    players, and never receives a wallet address or IPFS hashes for any
+ *    player, including level 0.
  */
 function canViewLevel(scoutTier: SubscriptionTier, playerLevel: number): boolean {
   const minTier = LEVEL_TO_MIN_TIER[playerLevel as ProgressLevel];
+  if (minTier === undefined) return false;
   return TIER_RANK[scoutTier] >= TIER_RANK[minTier];
+}
+
+/**
+ * Whether a scout tier may receive contact data (wallet, IPFS hashes).
+ * Requires an active subscription: tier None never sees any wallet address.
+ */
+function canViewContact(scoutTier: SubscriptionTier): boolean {
+  return TIER_RANK[scoutTier] > TIER_RANK[SubscriptionTier.None];
+}
+
+/**
+ * Build the API representation of a player for a given scout tier.
+ * Shared by listPlayers and getPlayer so both endpoints apply the same policy.
+ */
+export function toPlayerSummary(
+  player: {
+    playerId: bigint;
+    age: number;
+    position: string;
+    region: string;
+    nationality: string;
+    level: number;
+    registeredAt: bigint;
+    updatedAt: bigint;
+    wallet: string;
+    ipfsHashes: string[];
+  },
+  scoutTier: SubscriptionTier
+): PlayerSummary {
+  const canViewFull = canViewLevel(scoutTier, player.level) && canViewContact(scoutTier);
+  return {
+    playerId: player.playerId,
+    age: player.age,
+    position: player.position,
+    region: player.region,
+    nationality: player.nationality,
+    level: player.level,
+    registeredAt: player.registeredAt,
+    updatedAt: player.updatedAt,
+    wallet: canViewFull ? player.wallet : undefined,
+    ipfsHashes: canViewFull ? player.ipfsHashes : undefined,
+  };
 }
 
 /**
@@ -278,22 +330,10 @@ export async function listPlayers(
     nextCursor = encodeCursor(last.level, last.playerId);
   }
 
-  // Apply tier visibility to each player (omit wallet/ipfs for under-tier)
-  const playerSummaries: PlayerSummary[] = results.map((player) => {
-    const canViewFull = canViewLevel(scoutTier, player.level);
-    return {
-      playerId: player.playerId,
-      age: player.age,
-      position: player.position,
-      region: player.region,
-      nationality: player.nationality,
-      level: player.level,
-      registeredAt: player.registeredAt,
-      updatedAt: player.updatedAt,
-      wallet: canViewFull ? player.wallet : undefined,
-      ipfsHashes: canViewFull ? player.ipfsHashes : undefined,
-    };
-  });
+  // Apply the shared discovery visibility policy to each player
+  const playerSummaries: PlayerSummary[] = results.map((player) =>
+    toPlayerSummary(player, scoutTier)
+  );
 
   return {
     players: playerSummaries,
@@ -321,37 +361,16 @@ export async function getPlayer(
 
   // If requester is the player themselves, return full data
   if (player.wallet.toLowerCase() === requesterWallet.toLowerCase()) {
-    return {
-      playerId: player.playerId,
-      age: player.age,
-      position: player.position,
-      region: player.region,
-      nationality: player.nationality,
-      level: player.level,
-      registeredAt: player.registeredAt,
-      updatedAt: player.updatedAt,
-      wallet: player.wallet,
-      ipfsHashes: player.ipfsHashes,
-    };
+    return toPlayerSummary(player, SubscriptionTier.Elite);
   }
 
-  // If requester is a scout, apply tier visibility
+  // If requester is a scout, apply the shared discovery visibility policy
   if (requesterRole === "scout") {
     const scoutTier = await getScoutTier(requesterWallet);
-    const canViewFull = canViewLevel(scoutTier, player.level);
-
-    return {
-      playerId: player.playerId,
-      age: player.age,
-      position: player.position,
-      region: player.region,
-      nationality: player.nationality,
-      level: player.level,
-      registeredAt: player.registeredAt,
-      updatedAt: player.updatedAt,
-      wallet: canViewFull ? player.wallet : undefined,
-      ipfsHashes: canViewFull ? player.ipfsHashes : undefined,
-    };
+    if (!canViewLevel(scoutTier, player.level)) {
+      return null;
+    }
+    return toPlayerSummary(player, scoutTier);
   }
 
   // Admin can see everything

@@ -63,6 +63,7 @@ export interface Config {
   cleanupIntervalSeconds: number;
   /** Timeout (ms) for the database check in GET /readyz. */
   readinessTimeoutMs: number;
+  cleanupEnabled: boolean;
 }
 
 /** SEP-1 [DOCUMENTATION] fields read from the env var of the same name. */
@@ -204,6 +205,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     0,
     MAX_CLEANUP_INTERVAL_SECONDS,
   );
+  const cleanupEnabled = env.CLEANUP_ENABLED?.trim()?.toLowerCase() === "true";
 
   const network = env.STELLAR_NETWORK?.trim() || "testnet";
   const networkIsSupported = (SUPPORTED_NETWORKS as readonly string[]).includes(network);
@@ -467,6 +469,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminIpLimit,
     maxUnconsumedChallengesPerAccount,
     cleanupIntervalSeconds,
+    cleanupEnabled,
     unknownRefreshTokenTtlSeconds,
     readinessTimeoutMs,
     sep10ChallengeTtlSeconds,
