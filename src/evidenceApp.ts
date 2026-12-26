@@ -1,5 +1,6 @@
 import express, { type Express, type NextFunction, type Request, type Response, type RequestHandler } from "express";
 import jwt from "jsonwebtoken";
+import { isRole } from "./roles";
 import { createEvidenceRouter, type EvidenceDatabase } from "./routes/evidence";
 import type { EvidenceGrantChecker } from "./services/evidenceGrantChecker";
 import { logger } from "./logger";
@@ -45,7 +46,7 @@ export function createAuthenticate(
 
     if (
       typeof payload.sub !== "string" ||
-      typeof payload.role !== "string" ||
+      !isRole(payload.role) ||
       typeof payload.jti !== "string" ||
       payload.jti.length === 0
     ) {
