@@ -9,7 +9,7 @@ import {
   refreshSession,
 } from "./services/sep10";
 import { AuthError } from "./services/errors";
-import { validate, RevokeBody } from "./requestValidation";
+import { validate, RevokeBody, AccountQuery } from "./requestValidation";
 import { requireAuth, requireAuthAllowUnknown, requireRole } from "./middleware/auth";
 import { initRateLimiting, checkChallengeLimit } from "./middleware/rateLimit";
 import { prisma } from "./db";
@@ -28,7 +28,6 @@ import {
 import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
 import { applyHttpHardening } from "./httpHardening";
-import { AccountQuery } from "./requestValidation";
 
 const app = express();
 
@@ -395,7 +394,7 @@ app.get(
   requireAuth,
   requireRole(["scout", "admin"]),
   async (req: Request, res: Response) => {
-    const { sub: scoutWallet, role } = req.user!;
+    const { sub: scoutWallet } = req.user!;
     const { region, position, minLevel, cursor, limit } = req.query;
 
     try {
