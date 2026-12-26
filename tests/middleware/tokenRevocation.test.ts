@@ -14,6 +14,9 @@ const migrationConfig = {
   jwtSecret: config.jwtSecret,
 };
 
+// Token claims must carry a valid Stellar account.
+const ACCOUNT = "GD2DO5BIZZDWS5URPBXFHFZJR3VFXGGAFSRSAGNJA5AWVKXE53LRZM5N";
+
 beforeEach(async () => {
   await prisma.revokedToken.deleteMany();
 });
@@ -25,7 +28,7 @@ afterAll(async () => {
 describe("Token revocation through real SEP-10 flow", () => {
   it("should include jti claim in JWT issued through sep10 signing path", async () => {
     const token = await issueSep10Token(
-      { sub: "user123", role: "validator" },
+      { sub: ACCOUNT, role: "validator" },
       migrationConfig
     );
 
@@ -38,7 +41,7 @@ describe("Token revocation through real SEP-10 flow", () => {
   it("should allow revoking a token via the admin endpoint when jti is present", async () => {
     // Issue an admin-role token so requireRole(["admin"]) is satisfied.
     const token = await issueSep10Token(
-      { sub: "admin1", role: "admin" },
+      { sub: ACCOUNT, role: "admin" },
       migrationConfig
     );
 
@@ -54,7 +57,7 @@ describe("Token revocation through real SEP-10 flow", () => {
 
   it("should block the revoked token on subsequent requests", async () => {
     const token = await issueSep10Token(
-      { sub: "admin1", role: "admin" },
+      { sub: ACCOUNT, role: "admin" },
       migrationConfig
     );
 
@@ -79,11 +82,11 @@ describe("Token revocation through real SEP-10 flow", () => {
     // Use an admin token to pass the auth middleware, but send a manual
     // (jti-free) token as the payload to revoke.
     const adminToken = await issueSep10Token(
-      { sub: "admin1", role: "admin" },
+      { sub: ACCOUNT, role: "admin" },
       migrationConfig
     );
     const manualToken = jwt.sign(
-      { sub: "user123", role: "validator" },
+      { sub: ACCOUNT, role: "validator" },
       config.jwtSecret,
       { algorithm: "HS256", issuer: config.jwtIssuer, audience: config.jwtAudience }
     );

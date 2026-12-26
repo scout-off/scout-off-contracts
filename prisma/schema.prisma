@@ -88,6 +88,10 @@ model Player {
   updatedAt    BigInt   @map("updated_at")
   createdAt    DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)
 
+  milestones   Milestone[]
+  levelHistory PlayerLevelHistory[]
+  disputes     MilestoneDispute[]
+
   @@index([region], map: "idx_players_region")
   @@index([position], map: "idx_players_position")
   @@index([level], map: "idx_players_level")
@@ -106,6 +110,8 @@ model Milestone {
   approvedAt     BigInt   @map("approved_at")
   createdAt      DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)
 
+  player Player @relation(fields: [playerId], references: [playerId], onDelete: NoAction, onUpdate: NoAction)
+
   @@unique([playerId, milestoneIndex])
   @@index([playerId], map: "idx_milestones_player")
   @@map("milestones")
@@ -113,13 +119,15 @@ model Milestone {
 
 /// Mirrors migrations/001_initial_schema.sql (player_level_history).
 model PlayerLevelHistory {
-  id          Int      @id @default(autoincrement())
-  playerId    BigInt   @map("player_id")
-  oldLevel    Int      @map("old_level") @db.SmallInt
-  newLevel    Int      @map("new_level") @db.SmallInt
-  source      String   @db.VarChar(16)
-  updatedBy   String?  @map("updated_by") @db.VarChar(56)
-  createdAt   DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)
+  id        Int      @id @default(autoincrement())
+  playerId  BigInt   @map("player_id")
+  oldLevel  Int      @map("old_level") @db.SmallInt
+  newLevel  Int      @map("new_level") @db.SmallInt
+  source    String   @db.VarChar(16)
+  updatedBy String?  @map("updated_by") @db.VarChar(56)
+  createdAt DateTime @default(now()) @map("created_db_at") @db.Timestamptz(6)
+
+  player Player @relation(fields: [playerId], references: [playerId], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([playerId], map: "idx_player_level_history_player")
   @@map("player_level_history")
@@ -137,7 +145,22 @@ model MilestoneDispute {
   resolvedAt     DateTime? @map("resolved_at") @db.Timestamptz(6)
   createdAt      DateTime  @default(now()) @map("created_db_at") @db.Timestamptz(6)
 
-  @@unique([playerId, milestoneIndex])
+  /// Jury fields (migrations/006).
+  impactScore    Int     @default(0) @map("impact_score")
+  juryRequired   Boolean @default(false) @map("jury_required")
+  quorum         Int     @default(0)
+  votingDeadline BigInt  @default(0) @map("voting_deadline")
+  votesFor       Int     @default(0) @map("votes_for")
+  votesAgainst   Int     @default(0) @map("votes_against")
+
+  /// Re-dispute rounds.
+  round          Int    @default(0)
+  resolvedAtUnix BigInt @default(0) @map("resolved_at_unix")
+
+  player Player @relation(fields: [playerId], references: [playerId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([playerId, milestoneIndex, round], map: "milestone_disputes_player_milestone_round_key")
+  @@index([playerId, milestoneIndex, round], map: "idx_milestone_disputes_round")
   @@index([playerId], map: "idx_milestone_disputes_player")
   @@map("milestone_disputes")
 }
