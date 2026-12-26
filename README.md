@@ -569,7 +569,7 @@ Both session-issuing endpoints — `POST /auth` (SEP-10 login) and `POST /auth/r
 | Field | Description |
 |-------|-------------|
 | `token` | Access token to send as `Authorization: Bearer <token>` on API calls |
-| `refreshToken` | Token to exchange at `POST /auth/refresh` for a new session |
+| `refreshToken` | Token to exchange at `POST /auth/refresh` for a new session. Omitted when `REFRESH_TOKEN_TRANSPORT=cookie`: the token is then set as an `HttpOnly` `sc_rt` cookie instead (see [docs/BACKEND_AUTH.md](docs/BACKEND_AUTH.md#refresh-token-transport-body-vs-cookie)) |
 | `expiresIn` | Access-token lifetime in seconds |
 | `refreshExpiresIn` | Refresh-token lifetime in seconds (default 7 days, configurable via `REFRESH_TOKEN_TTL_SECONDS`) |
 

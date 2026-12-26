@@ -299,6 +299,17 @@ export async function refreshSession(refreshToken: string) {
 }
 
 /**
+ * Revoke a refresh token (logout). Unknown or already-revoked tokens are a
+ * no-op, so logout stays idempotent.
+ */
+export async function revokeRefreshToken(refreshToken: string): Promise<void> {
+  await prisma.refreshToken.updateMany({
+    where: { tokenHash: sha256Hex(refreshToken), revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}
+
+/**
  * Derive the role for a verified Stellar account from on-chain / indexer
  * state.  The priority order is admin > validator > scout > player >
  * unknown.

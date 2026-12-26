@@ -1,15 +1,11 @@
 import pino, { Logger } from "pino";
 import { Request, Response } from "express";
 import { randomUUID } from "crypto";
+import { LOG_REDACT_PATHS } from "./logRedaction";
 
 const DEV_MODE = process.env.NODE_ENV !== "production";
 
-const redactPaths = [
-  "req.headers.authorization",
-  "*.transaction",
-  "*.refreshToken",
-  "*.token",
-];
+const redactPaths = [...LOG_REDACT_PATHS];
 
 const options: pino.LoggerOptions = {
   level: process.env.LOG_LEVEL || "info",
