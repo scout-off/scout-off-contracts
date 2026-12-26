@@ -71,6 +71,8 @@ describe("Token revocation through real SEP-10 flow", () => {
       .expect(401);
 
     expect(response.body.error).toContain("revoked");
+    expect(response.headers["www-authenticate"]).toMatch(/realm="scoutchain"/);
+    expect(response.headers["www-authenticate"]).toMatch(/error="invalid_token"/);
   });
 
   it("should return 400 if token does not contain jti claim (manual test helper tokens)", async () => {

@@ -281,7 +281,7 @@ export async function refreshSession(refreshToken: string) {
   const tokenHash = sha256Hex(refreshToken);
   const row = await prisma.refreshToken.findUnique({ where: { tokenHash } });
   if (!row) {
-    throw new Error("Invalid refresh token");
+    throw new AuthError("invalid_refresh_token");
   }
 
   const now = new Date();
@@ -290,7 +290,7 @@ export async function refreshSession(refreshToken: string) {
     data: { revokedAt: now },
   });
   if (count !== 1) {
-    throw new Error("Invalid refresh token");
+    throw new AuthError("invalid_refresh_token");
   }
 
   // issueSession re-derives the role, so the new token carries the current

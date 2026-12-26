@@ -92,3 +92,5 @@ changes.md
 TEST-CHANGES.md
 # Session change summaries (numbered)
 changes-*.md
+# Local issue change summaries
+CHANGES-*.md

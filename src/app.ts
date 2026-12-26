@@ -327,7 +327,7 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Reque
     authRefreshes.labels("ok").inc();
     sendSession(res, session);
   } catch (error) {
-    if (error instanceof Error && error.message === "Invalid refresh token") {
+    if (error instanceof AuthError && error.code === "invalid_refresh_token") {
       logger.warn({ requestId }, "POST /auth/refresh: invalid refresh token");
       authRefreshes.labels("invalid").inc();
       // A dead cookie is useless to the browser; drop it.

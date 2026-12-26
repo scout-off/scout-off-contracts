@@ -7,7 +7,8 @@ export type AuthErrorCode =
   | "challenge_replayed"
   | "account_mismatch"
   | "bad_signature"
-  | "invalid_challenge";
+  | "invalid_challenge"
+  | "invalid_refresh_token";
 
 export class AuthError extends Error {
   readonly code: AuthErrorCode;
