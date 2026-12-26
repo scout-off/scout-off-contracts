@@ -166,7 +166,7 @@ The backend service provides REST endpoints for player discovery and authenticat
   - Requires valid JWT with `scout` or `admin` role
   - Filters: `region` (ISO 3166-1 alpha-2), `position` (e.g., ST, FW, GK), `minLevel` (0-3)
   - Pagination: opaque `cursor` for keyset pagination, `limit` (1-50, default 20)
-  - Tier visibility: wallet and IPFS hashes omitted for under-tier scouts
+  - Tier visibility: players above the scout's tier are not returned (`GET /api/players/:playerId` answers 404); scouts without an active subscription never receive wallets or IPFS hashes
   - Deactivated/erased players are excluded
 - `GET /api/players/:playerId` — Get single player profile
   - Accessible to the player themselves (full data), scouts (tier-gated), or admins (full data)

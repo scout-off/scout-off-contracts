@@ -1,3 +1,5 @@
+import { logger } from "./logger";
+
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 export function getShutdownTimeoutMs(): number {
@@ -60,8 +62,7 @@ async function runShutdown({
   timeoutMs = getShutdownTimeoutMs(),
   exit = (code: number) => process.exit(code),
   log = (message: string) => {
-    // eslint-disable-next-line no-console
-    console.log(message);
+    logger.info(message);
   },
 }: ShutdownOptions): Promise<void> {
   log(`Received ${signal}, starting graceful shutdown...`);

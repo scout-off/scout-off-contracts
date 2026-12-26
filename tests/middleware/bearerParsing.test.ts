@@ -7,7 +7,7 @@ jest.mock("../../src/db", () => ({
 }));
 
 const token = jwt.sign(
-  { sub: "GTESTACCOUNT", role: "player", jti: "bearer-parse-jti" },
+  { sub: "GD2DO5BIZZDWS5URPBXFHFZJR3VFXGGAFSRSAGNJA5AWVKXE53LRZM5N", role: "player", jti: "bearer-parse-jti" },
   config.jwtSecret,
   { algorithm: "HS256", issuer: config.jwtIssuer, audience: config.jwtAudience }
 );

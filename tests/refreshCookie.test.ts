@@ -29,6 +29,7 @@ import {
 import { parseCookies } from "../src/refreshCookie";
 import { loadConfig } from "../src/config";
 import { LOG_REDACT_PATHS } from "../src/logRedaction";
+import { AuthError } from "../src/services/errors";
 
 const ACCOUNT = "GD2DO5BIZZDWS5URPBXFHFZJR3VFXGGAFSRSAGNJA5AWVKXE53LRZM5N";
 const ORIGIN = "https://app.example.com";
@@ -176,7 +177,7 @@ describe("refresh token transport: cookie mode", () => {
       .set("Origin", ORIGIN)
       .set("Cookie", "sc_rt=rt-1");
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "csrf_header_required" });
+    expect(res.body).toEqual({ error: "csrf_header_required", requestId: expect.any(String) });
     expect(refreshSession).not.toHaveBeenCalled();
   });
 
@@ -187,7 +188,7 @@ describe("refresh token transport: cookie mode", () => {
       .set("X-Requested-With", "XMLHttpRequest")
       .set("Cookie", "sc_rt=rt-1");
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "csrf_header_required" });
+    expect(res.body).toEqual({ error: "csrf_header_required", requestId: expect.any(String) });
     expect(refreshSession).not.toHaveBeenCalled();
   });
 
@@ -198,7 +199,7 @@ describe("refresh token transport: cookie mode", () => {
       .set("X-Requested-With", "scoutchain")
       .set("Cookie", "sc_rt=rt-1");
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "origin_not_allowed" });
+    expect(res.body).toEqual({ error: "origin_not_allowed", requestId: expect.any(String) });
     expect(refreshSession).not.toHaveBeenCalled();
   });
 
@@ -208,7 +209,7 @@ describe("refresh token transport: cookie mode", () => {
       .set("X-Requested-With", "scoutchain")
       .set("Cookie", "sc_rt=rt-1");
     expect(res.status).toBe(403);
-    expect(res.body).toEqual({ error: "origin_not_allowed" });
+    expect(res.body).toEqual({ error: "origin_not_allowed", requestId: expect.any(String) });
     expect(refreshSession).not.toHaveBeenCalled();
   });
 
@@ -223,14 +224,14 @@ describe("refresh token transport: cookie mode", () => {
   });
 
   it("clears the cookie when the cookie token is invalid", async () => {
-    (refreshSession as jest.Mock).mockRejectedValue(new Error("Invalid refresh token"));
+    (refreshSession as jest.Mock).mockRejectedValue(new AuthError("invalid_refresh_token"));
     const res = await request(app)
       .post("/auth/refresh")
       .set("Origin", ORIGIN)
       .set("X-Requested-With", "scoutchain")
       .set("Cookie", "sc_rt=stale");
     expect(res.status).toBe(401);
-    expect(res.body).toEqual({ error: "invalid_refresh_token" });
+    expect(res.body).toEqual({ error: "invalid_refresh_token", requestId: expect.any(String) });
     expect(setCookies(res).find((c) => c.startsWith("sc_rt="))).toContain("Max-Age=0");
   });
 

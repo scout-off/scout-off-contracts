@@ -1,6 +1,7 @@
 import { prisma as defaultPrisma } from "../db";
 import { config } from "../config";
 import { MAX_ACCESS_TOKEN_TTL_SECONDS } from "../constants";
+import { logger } from "../logger";
 
 /**
  * Cleanup policy intervals (in days), per migrations/016_cleanup_jobs.sql.
@@ -170,35 +171,41 @@ export async function runCleanup(
  */
 export function startCleanupJob(intervalSeconds?: number) {
   if (!config.cleanupEnabled) {
-    console.log("Cleanup job disabled (CLEANUP_ENABLED is not true)");
+    logger.info("Cleanup job disabled (CLEANUP_ENABLED is not true)");
     return;
   }
 
   const interval = intervalSeconds ?? config.cleanupIntervalSeconds;
 
   if (interval <= 0) {
-    console.log("Cleanup job disabled (CLEANUP_INTERVAL_SECONDS <= 0)");
+    logger.info("Cleanup job disabled (CLEANUP_INTERVAL_SECONDS <= 0)");
     return;
   }
 
-  console.log(`Starting cleanup job with interval ${interval}s`);
+  logger.info({ intervalSeconds: interval }, "Starting cleanup job");
 
   // Run immediately on startup
   runCleanup()
     .then((result) => {
-      console.log(`Initial cleanup: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Initial cleanup complete");
     })
     .catch((error) => {
-      console.error("Cleanup job failed on startup:", error);
+      logger.error(
+        { error: error instanceof Error ? error.message : String(error) },
+        "Cleanup job failed on startup"
+      );
     });
 
   // Then run on interval. unref() so the timer never keeps the process alive.
   const intervalId = setInterval(async () => {
     try {
       const result = await runCleanup();
-      console.log(`Scheduled cleanup: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Scheduled cleanup complete");
     } catch (error) {
-      console.error("Cleanup job failed:", error);
+      logger.error(
+        { error: error instanceof Error ? error.message : String(error) },
+        "Cleanup job failed"
+      );
     }
   }, interval * 1000);
   intervalId.unref();
@@ -210,12 +217,15 @@ export function startCleanupJob(intervalSeconds?: number) {
 if (require.main === module) {
   runCleanup()
     .then((result) => {
-      console.log(`Cleanup complete: ${JSON.stringify(result)}`);
+      logger.info({ result }, "Cleanup complete");
       return defaultPrisma.$disconnect();
     })
     .then(() => process.exit(0))
     .catch((error) => {
-      console.error("Cleanup job failed:", error);
+      logger.error(
+        { error: error instanceof Error ? error.message : String(error) },
+        "Cleanup job failed"
+      );
       process.exit(1);
     });
 }

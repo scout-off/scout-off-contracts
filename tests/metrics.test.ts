@@ -273,7 +273,7 @@ describe("GET /metrics", () => {
       const initialInvalidMatch = initialMetrics.text.match(/auth_refresh_total{result="invalid_refresh_token"} (\d+)/);
       const initialInvalid = initialInvalidMatch ? parseInt(initialInvalidMatch[1], 10) : 0;
 
-      (jest.mocked(require("../src/services/sep10").refreshSession)).mockRejectedValue(new Error("Invalid refresh token"));
+      (jest.mocked(require("../src/services/sep10").refreshSession)).mockRejectedValue(new AuthError("invalid_refresh_token"));
 
       await request(app).post("/auth/refresh").send({ refreshToken: "invalid-refresh-token" });
 
@@ -295,7 +295,7 @@ describe("GET /metrics", () => {
         audience: config.jwtAudience,
       };
       const adminToken = jwt.sign(
-        { sub: "admin", role: "admin", jti: "admin-jti" },
+        { sub: "GDIRRUA6VPPRJCHD2I3FNOVBHCLC6RJA3I7LVSEGIAXP4WEAMG7ARO3B", role: "admin", jti: "admin-jti" },
         config.jwtSecret,
         signOpts
       );

@@ -14,9 +14,8 @@ import { validate, RevokeBody, AccountQuery } from "./requestValidation";
 import { requireAuth, requireAuthAllowUnknown, requireRole } from "./middleware/auth";
 import { initRateLimiting, checkChallengeLimit } from "./middleware/rateLimit";
 import { prisma } from "./db";
-import { logger, generateRequestId, attachRequestIdToResponse } from "./logger";
+import { logger, generateRequestId } from "./logger";
 import pinoHttp from "pino-http";
-import { LOG_REDACT_PATHS } from "./logRedaction";
 import { metricsAuthMiddleware } from "./middleware/metricsAuth";
 import {
   httpRequestDuration,
@@ -95,6 +94,7 @@ app.get(STELLAR_TOML_PATH, (_req: Request, res: Response) => {
     .set("Cache-Control", "public, max-age=300")
     .send(stellarToml);
 });
+
 // Strip the query string from a URL before it is written to logs so that
 // sensitive query parameters (e.g. a metrics token) can never leak.
 function stripQuery(url: string | undefined): string | undefined {
@@ -103,7 +103,11 @@ function stripQuery(url: string | undefined): string | undefined {
   return idx === -1 ? url : url.slice(0, idx);
 }
 
-// Pino HTTP middleware for automatic request/response logging
+// Pino HTTP middleware for automatic request/response logging. It owns the
+// request id: the caller's x-request-id is reused when it is a safe token,
+// echoed on the response and attached to every log line for the request.
+// Request bodies are never logged and sensitive headers are redacted by the
+// shared logger (src/logger.ts).
 const pinoMiddleware = pinoHttp({
   logger,
   autoLogging: {
@@ -113,6 +117,11 @@ const pinoMiddleware = pinoHttp({
       return url === "/metrics" || url.startsWith("/metrics?") || url.startsWith("/metrics/");
     },
   },
+  genReqId: (req, res) => {
+    const id = generateRequestId(req as Request);
+    res.setHeader("x-request-id", id);
+    return id;
+  },
   customLogLevel: (req, res, err) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     if ((res as any).statusCode >= 500 || err) return "error";
@@ -121,6 +130,7 @@ const pinoMiddleware = pinoHttp({
     return "info";
   },
   customSuccessObject: (req, res) => ({
+    requestId: req.id,
     method: (req as Request).method,
     url: stripQuery((req as Request).url),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -128,7 +138,9 @@ const pinoMiddleware = pinoHttp({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     duration: (res as any).responseTime,
   }),
+  customErrorObject: (req, _res, _err, val) => ({ ...val, requestId: req.id }),
   customReceivedObject: (req) => ({
+    requestId: req.id,
     method: (req as Request).method,
     url: stripQuery((req as Request).url),
   }),
@@ -139,11 +151,6 @@ const pinoMiddleware = pinoHttp({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const response = res as any;
     return `${request.method || "UNKNOWN"} ${stripQuery(request.url) || "UNKNOWN"} failed with status ${response.statusCode || "UNKNOWN"}: ${err instanceof Error ? err.message : String(err)}`;
-  },
-  // Redact sensitive fields from request/response
-  redact: {
-    paths: [...LOG_REDACT_PATHS, "error", "*.error"],
-    censor: "[REDACTED]",
   },
 });
 
@@ -168,8 +175,23 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
 // Manual request ID middleware to ensure consistent x-request-id header
 app.use((req: Request, res: Response, next: NextFunction) => {
-  (req as Request & { requestId?: string }).requestId = generateRequestId(req);
-  attachRequestIdToResponse(req, res);
+  const requestId = String(req.id);
+  (req as Request & { requestId?: string }).requestId = requestId;
+  // Include the request id in JSON error bodies so users can quote it to support.
+  const json = res.json.bind(res);
+  res.json = (body?: unknown) => {
+    if (
+      res.statusCode >= 400 &&
+      body !== null &&
+      typeof body === "object" &&
+      !Array.isArray(body) &&
+      "error" in body &&
+      !("requestId" in body)
+    ) {
+      return json({ ...body, requestId });
+    }
+    return json(body);
+  };
   next();
 });
 
@@ -198,6 +220,15 @@ function isValidAccount(account: unknown): account is string {
  */
 function classifyAuthError(error: unknown): string | null {
   return error instanceof AuthError ? error.code : null;
+}
+
+/**
+ * Loggable description of an unexpected error on the auth routes. Only the
+ * error type is kept: SDK / token library messages can embed the challenge
+ * XDR, account ids or token fragments.
+ */
+function authErrorType(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
 }
 
 // SEP-10 challenge endpoint — returns a server-signed challenge
@@ -244,7 +275,7 @@ app.get(
     });
   } catch (error) {
     logger.error(
-      { requestId, account, error: error instanceof Error ? error.message : String(error) },
+      { requestId, account, errorType: authErrorType(error) },
       "GET /auth: failed to build challenge"
     );
     return res.status(500).json({ error: "Internal server error" });
@@ -303,10 +334,7 @@ app.post(
   } catch (error) {
     const code = classifyAuthError(error);
     if (code === null) {
-      logger.error(
-        { requestId, error: error instanceof Error ? error.message : String(error) },
-        "POST /auth: unexpected error"
-      );
+      logger.error({ requestId, errorType: authErrorType(error) }, "POST /auth: unexpected error");
       return res.status(500).json({ error: "Internal server error" });
     }
     logger.warn({ requestId, code }, `POST /auth: verification failed (${code})`);
@@ -375,7 +403,7 @@ app.post("/auth/refresh", rateLimitMiddleware.postAuthRefresh, async (req: Reque
       return res.status(401).json({ error: "invalid_refresh_token" });
     }
     logger.error(
-      { requestId, error: error instanceof Error ? error.message : String(error) },
+      { requestId, errorType: authErrorType(error) },
       "POST /auth/refresh: unexpected error"
     );
     authRefreshes.labels("error").inc();
@@ -563,7 +591,10 @@ app.get(
           return res.status(400).json({ error: "invalid_cursor" });
         }
       }
-      console.error("GET /api/players: unexpected error", error);
+      logger.error(
+        { requestId: req.id, error: error instanceof Error ? error.message : String(error) },
+        "GET /api/players: unexpected error"
+      );
       return res.status(500).json({ error: "Internal server error" });
     }
   }
@@ -591,7 +622,10 @@ app.get(
 
       res.json(player);
     } catch (error) {
-      console.error("GET /api/players/:playerId: unexpected error", error);
+      logger.error(
+        { requestId: req.id, error: error instanceof Error ? error.message : String(error) },
+        "GET /api/players/:playerId: unexpected error"
+      );
       return res.status(500).json({ error: "Internal server error" });
     }
   }

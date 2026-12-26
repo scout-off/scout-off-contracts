@@ -1,5 +1,8 @@
 import request from "supertest";
 
+// Each test re-imports the whole app after jest.resetModules().
+jest.setTimeout(30_000);
+
 // Save original env before any modules load
 const ORIGINAL_ENV = { ...process.env };
 
@@ -140,7 +143,7 @@ describe("GET /auth rate limiting", () => {
     });
 
     it("a different account from the same IP still passes until its own limit", async () => {
-      const ACCOUNT_2 = "GDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABBBB";
+      const ACCOUNT_2 = "GDIRRUA6VPPRJCHD2I3FNOVBHCLC6RJA3I7LVSEGIAXP4WEAMG7ARO3B";
       const { app } = createFreshApp({ GET_AUTH_ACCOUNT_LIMIT: "5" });
 
       // Exhaust account 1's limit
@@ -164,7 +167,8 @@ describe("GET /auth rate limiting", () => {
 
       for (let i = 0; i < 3; i++) {
         const res = await request(app).get("/auth");
-        expect(res.status).toBe(200);
+        // Rejected by validation (400), but still counted against the IP.
+        expect(res.status).toBe(400);
       }
 
       // 4th request should be rate limited
@@ -178,7 +182,8 @@ describe("GET /auth rate limiting", () => {
 
       for (let i = 0; i < 3; i++) {
         const res = await request(app).get("/auth").query({ account: "" });
-        expect(res.status).toBe(200);
+        // Rejected by validation (400), but still counted against the IP.
+        expect(res.status).toBe(400);
       }
 
       const res = await request(app).get("/auth").query({ account: "" });

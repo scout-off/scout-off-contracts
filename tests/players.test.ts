@@ -66,7 +66,7 @@ describe("GET /api/players", () => {
 
     const res = await request(app).get("/api/players").query({ region: "INVALID" });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_region" });
+    expect(res.body).toEqual({ error: "invalid_region", requestId: expect.any(String) });
   });
 
   it("returns 400 for invalid position code", async () => {
@@ -81,7 +81,7 @@ describe("GET /api/players", () => {
 
     const res = await request(app).get("/api/players").query({ position: "INVALID" });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_position" });
+    expect(res.body).toEqual({ error: "invalid_position", requestId: expect.any(String) });
   });
 
   it("returns 400 for invalid minLevel", async () => {
@@ -96,7 +96,7 @@ describe("GET /api/players", () => {
 
     const res = await request(app).get("/api/players").query({ minLevel: 5 });
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_min_level" });
+    expect(res.body).toEqual({ error: "invalid_min_level", requestId: expect.any(String) });
   });
 
   it("returns paginated players for authenticated scout", async () => {
@@ -284,7 +284,7 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/invalid");
     expect(res.status).toBe(400);
-    expect(res.body).toEqual({ error: "invalid_player_id" });
+    expect(res.body).toEqual({ error: "invalid_player_id", requestId: expect.any(String) });
   });
 
   it("returns 404 for non-existent player", async () => {
@@ -294,7 +294,7 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/999");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "player_not_found" });
+    expect(res.body).toEqual({ error: "player_not_found", requestId: expect.any(String) });
   });
 
   it("returns 404 for deactivated player", async () => {
@@ -315,7 +315,7 @@ describe("GET /api/players/:playerId", () => {
 
     const res = await request(app).get("/api/players/1");
     expect(res.status).toBe(404);
-    expect(res.body).toEqual({ error: "player_not_found" });
+    expect(res.body).toEqual({ error: "player_not_found", requestId: expect.any(String) });
   });
 
   it("returns full data for the player themselves", async () => {
@@ -344,7 +344,7 @@ describe("GET /api/players/:playerId", () => {
     expect(res.body.wallet).toBe(mockPlayerWallet);
   });
 
-  it("applies tier visibility for scouts", async () => {
+  it("hides players above the scout's tier", async () => {
     mockUser = { sub: mockScoutWallet, role: "scout", jti: "test-jti" };
 
     // Basic tier scout
@@ -372,9 +372,8 @@ describe("GET /api/players/:playerId", () => {
     (prisma.player.findUnique as jest.Mock).mockResolvedValue(mockPlayer);
 
     const res = await request(app).get("/api/players/1");
-    expect(res.status).toBe(200);
-    expect(res.body.wallet).toBeUndefined(); // Basic cannot see Level 2 wallet
-    expect(res.body.ipfsHashes).toBeUndefined();
+    expect(res.status).toBe(404); // Basic cannot see Level 2 players at all
+    expect(res.body).toEqual({ error: "player_not_found", requestId: expect.any(String) });
   });
 
   it("returns full data for admins", async () => {
