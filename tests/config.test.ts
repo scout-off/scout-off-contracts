@@ -152,6 +152,22 @@ describe("loadConfig", () => {
     ).toThrow(/JWT_SIGNING_KEYS is required/);
   });
 
+  describe("READINESS_TIMEOUT_MS", () => {
+    it("defaults to 2000 ms when unset", () => {
+      expect(loadConfig(VALID).readinessTimeoutMs).toBe(2000);
+    });
+
+    it("accepts a value within bounds", () => {
+      expect(loadConfig({ ...VALID, READINESS_TIMEOUT_MS: "800" }).readinessTimeoutMs).toBe(800);
+    });
+
+    it.each(["abc", "1.5", "-500", "99", "30001"])("rejects %s", (value) => {
+      expect(() => loadConfig({ ...VALID, READINESS_TIMEOUT_MS: value })).toThrow(
+        /READINESS_TIMEOUT_MS must be an integer between 100 and 30000/
+      );
+    });
+  });
+
   describe("ADMIN_ADDRESS", () => {
     it("accepts a valid G-address", () => {
       const config = loadConfig({ ...VALID, ADMIN_ADDRESS: VALID_ADMIN_ADDRESS });
