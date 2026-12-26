@@ -32,6 +32,13 @@ export interface Config {
   sep10SigningSecret: string;
   homeDomain: string;
   webAuthDomain: string;
+  /**
+   * SEP-10 endpoint advertised as WEB_AUTH_ENDPOINT in stellar.toml.
+   * WEB_AUTH_ENDPOINT env, or `https://<WEB_AUTH_DOMAIN>/auth` by default.
+   */
+  webAuthEndpoint: string;
+  /** Optional SEP-1 [DOCUMENTATION] fields (ORG_* env vars), keyed by TOML name. */
+  stellarTomlDocumentation: Partial<Record<StellarTomlDocumentationField, string>>;
   stellarNetwork: StellarNetwork;
   networkPassphrase: string;
   adminAddress?: string;
@@ -57,6 +64,20 @@ export interface Config {
   /** Timeout (ms) for the database check in GET /readyz. */
   readinessTimeoutMs: number;
 }
+
+/** SEP-1 [DOCUMENTATION] fields read from the env var of the same name. */
+export const STELLAR_TOML_DOCUMENTATION_FIELDS = [
+  "ORG_NAME",
+  "ORG_URL",
+  "ORG_LOGO",
+  "ORG_DESCRIPTION",
+  "ORG_OFFICIAL_EMAIL",
+  "ORG_SUPPORT_EMAIL",
+] as const;
+export type StellarTomlDocumentationField = (typeof STELLAR_TOML_DOCUMENTATION_FIELDS)[number];
+
+/** Documentation fields that SEP-1 requires to be https URLs. */
+const URL_DOCUMENTATION_FIELDS: readonly StellarTomlDocumentationField[] = ["ORG_URL", "ORG_LOGO"];
 
 export interface JwtPayload {
   sub: string;
@@ -358,6 +379,43 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   validateHostname("HOME_DOMAIN", homeDomain);
   validateHostname("WEB_AUTH_DOMAIN", webAuthDomain);
 
+  /**
+   * Parse `value` as an absolute https URL. Plain http is accepted on the
+   * development networks only (e.g. http://localhost:3000/auth).
+   */
+  const validateHttpsUrl = (name: string, value: string): void => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      errors.push(`${name} must be an absolute https URL`);
+      return;
+    }
+    const httpAllowed = isDevNetwork && url.protocol === "http:";
+    if (url.protocol !== "https:" && !httpAllowed) {
+      errors.push(
+        `${name} must be an https URL${isDevNetwork ? " (or http on testnet/local)" : ""}`,
+      );
+    } else if (url.search || url.hash || url.username || url.password) {
+      errors.push(`${name} must not contain credentials, a query string or a fragment`);
+    }
+  };
+
+  // WEB_AUTH_ENDPOINT is published in stellar.toml; wallets POST signed
+  // challenges there, so it must point at this server's /auth route.
+  const webAuthEndpointRaw = env.WEB_AUTH_ENDPOINT?.trim() || "";
+  if (webAuthEndpointRaw) validateHttpsUrl("WEB_AUTH_ENDPOINT", webAuthEndpointRaw);
+  const webAuthEndpoint =
+    webAuthEndpointRaw || (webAuthDomain ? `https://${webAuthDomain}/auth` : "");
+
+  const stellarTomlDocumentation: Config["stellarTomlDocumentation"] = {};
+  for (const field of STELLAR_TOML_DOCUMENTATION_FIELDS) {
+    const value = env[field]?.trim();
+    if (!value) continue;
+    if (URL_DOCUMENTATION_FIELDS.includes(field)) validateHttpsUrl(field, value);
+    stellarTomlDocumentation[field] = value;
+  }
+
   const adminAddress = env.ADMIN_ADDRESS?.trim() || undefined;
   if (adminAddress) {
     if (StrKey.isValidEd25519SecretSeed(adminAddress)) {
@@ -385,6 +443,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sep10SigningSecret,
     homeDomain,
     webAuthDomain,
+    webAuthEndpoint,
+    stellarTomlDocumentation,
     stellarNetwork: network as StellarNetwork,
     networkPassphrase,
     adminAddress,

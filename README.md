@@ -1026,6 +1026,6 @@ Quick checklist:
 
 ## Wallet login (SEP-10)
 
-Wallets request a challenge with `GET /auth?account=G…`, sign it, and submit it with `POST /auth`, which returns an access token and a refresh token. `POST /auth/refresh` rotates them. Only single-signer (master key) accounts are supported for now. Full flow, error codes and config: [docs/BACKEND_AUTH.md](docs/BACKEND_AUTH.md) and [docs/AUTH_SESSIONS.md](docs/AUTH_SESSIONS.md).
+Wallets discover the signing key and auth endpoint at `/.well-known/stellar.toml`, request a challenge with `GET /auth?account=G…`, sign it, and submit it with `POST /auth`, which returns an access token and a refresh token. `POST /auth/refresh` rotates them. Only single-signer (master key) accounts are supported for now. Full flow, error codes and config: [docs/BACKEND_AUTH.md](docs/BACKEND_AUTH.md) and [docs/AUTH_SESSIONS.md](docs/AUTH_SESSIONS.md).
 
-Not yet supported: stellar.toml discovery ([#2052](https://github.com/scout-off/scout-off-contracts/issues/2052)), multisig accounts ([#2006](https://github.com/scout-off/scout-off-contracts/issues/2006)) and client_domain attribution ([#2005](https://github.com/scout-off/scout-off-contracts/issues/2005)).
+Not yet supported: multisig accounts ([#2006](https://github.com/scout-off/scout-off-contracts/issues/2006)) and client_domain attribution ([#2005](https://github.com/scout-off/scout-off-contracts/issues/2005)).

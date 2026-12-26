@@ -896,7 +896,7 @@ docker build -f Dockerfile.backend -t scoutchain-backend .
 docker run --rm -p 3000:3000 --env-file .env.production scoutchain-backend
 ```
 
-Required environment variables: `JWT_SECRET`, `SEP10_SIGNING_SECRET`, `HOME_DOMAIN`, `WEB_AUTH_DOMAIN`, `DATABASE_URL`; optional `STELLAR_NETWORK` (`testnet`|`mainnet`) and `PORT` (default 3000). Pass secrets at runtime; they are never baked into the image (`.dockerignore` excludes `.env*`).
+Required environment variables: `JWT_SECRET`, `SEP10_SIGNING_SECRET`, `HOME_DOMAIN`, `WEB_AUTH_DOMAIN`, `DATABASE_URL`; optional `STELLAR_NETWORK` (`testnet`|`mainnet`), `PORT` (default 3000), `WEB_AUTH_ENDPOINT` and the `ORG_*` fields (see [stellar.toml](#stellartoml-sep-1)). Pass secrets at runtime; they are never baked into the image (`.dockerignore` excludes `.env*`).
 
 Run database migrations before starting a new version:
 
@@ -906,3 +906,60 @@ docker run --rm --env-file .env.production scoutchain-backend:migrate npx prisma
 ```
 
 The image `HEALTHCHECK` requests `GET /auth` and treats any HTTP response as alive. CI (`.github/workflows/backend-docker.yml`) builds the image on PRs touching `src/`, `prisma/` or `package*.json` without pushing.
+
+### stellar.toml (SEP-1)
+
+SEP-10 wallets do not hard-code the auth endpoint. They fetch
+`https://<HOME_DOMAIN>/.well-known/stellar.toml`, read `WEB_AUTH_ENDPOINT` to
+find the auth endpoint and `SIGNING_KEY` to check that a challenge was signed
+by ScoutChain, and reject the challenge if either is missing or wrong. **The
+file must be served from `HOME_DOMAIN` itself**, over HTTPS, with
+`Access-Control-Allow-Origin: *`. Serving it on a different host has no effect.
+
+The backend generates the file from its validated config:
+
+```toml
+NETWORK_PASSPHRASE = "<network passphrase for STELLAR_NETWORK>"
+SIGNING_KEY = "<public key of SEP10_SIGNING_SECRET>"
+WEB_AUTH_ENDPOINT = "<WEB_AUTH_ENDPOINT, default https://<WEB_AUTH_DOMAIN>/auth>"
+
+[DOCUMENTATION]            # only if any ORG_* variable is set
+ORG_NAME = "..."           # ORG_NAME, ORG_URL, ORG_LOGO, ORG_DESCRIPTION,
+                           # ORG_OFFICIAL_EMAIL, ORG_SUPPORT_EMAIL
+```
+
+`SIGNING_KEY` is derived from the same secret that signs challenges, so the
+two always match. After rotating `SEP10_SIGNING_SECRET`, publish the file again
+(option B) or restart the backend (option A).
+
+Pick one of the following, depending on which host answers for `HOME_DOMAIN`.
+
+**Option A: the backend serves `HOME_DOMAIN`.** No extra step is needed. The
+backend answers `GET /.well-known/stellar.toml` as
+`text/plain; charset=utf-8` with `Access-Control-Allow-Origin: *`. The route
+is unauthenticated, is not rate limited, and is exempt from the `CORS_ORIGINS`
+allow-list. If a reverse proxy sits in front of the backend, forward this path
+unchanged and do not strip the CORS header.
+
+**Option B: `HOME_DOMAIN` is served by another host (for example, the static
+frontend).** Generate the file with the production environment and publish it
+on that host at `/.well-known/stellar.toml`:
+
+```bash
+# From a checkout (builds dist/ first)
+npm run stellar-toml > stellar.toml
+
+# Or from the released backend image
+docker run --rm --env-file .env.production scoutchain-backend node dist/stellarToml.js > stellar.toml
+```
+
+Configure that host to send `Access-Control-Allow-Origin: *` and a
+`text/plain` (or `application/toml`) content type for the file.
+`WEB_AUTH_ENDPOINT` must still point to the backend's `/auth` route. Set it
+explicitly if the backend is not reachable at `https://<WEB_AUTH_DOMAIN>/auth`.
+
+Check the published file:
+
+```bash
+curl -si https://<HOME_DOMAIN>/.well-known/stellar.toml | grep -iE 'access-control-allow-origin|SIGNING_KEY|WEB_AUTH_ENDPOINT'
+```
