@@ -41,7 +41,10 @@ fn vitals(env: &Env) -> PlayerVitals {
 
 fn one_hash(env: &Env) -> Vec<String> {
     let mut v = Vec::new(env);
-    v.push_back(String::from_str(env, "bafytest123"));
+    v.push_back(String::from_str(
+        env,
+        "bafytesti23xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
     v
 }
 

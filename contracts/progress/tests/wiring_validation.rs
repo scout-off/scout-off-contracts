@@ -25,7 +25,10 @@ fn valid_vitals(env: &Env) -> PlayerVitals {
 /// Helper to create valid IPFS hashes.
 fn one_hash(env: &Env) -> Vec<String> {
     let mut v = Vec::new(env);
-    v.push_back(String::from_str(env, "bafytestcid"));
+    v.push_back(String::from_str(
+        env,
+        "bafytestcidxaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
     v
 }
 

@@ -806,7 +806,7 @@ Each contract defines its own error enum. The same numeric code can mean differe
 | 10 | `Unauthorized` | Wrong account for a privileged operation | Confirm you are using the correct Stellar account |
 | 11 | `Overflow` | Counter or fee arithmetic overflowed | Use amounts within safe range |
 | 12 | `ScoutNotFound` | Invalid `scout_id` | Verify the `scout_id` from the registration transaction |
-| 13 | `InvalidInput` | Field too long, bad hash count, or empty value | Check field length limits in the function docs |
+| 13 | `InvalidInput` | Field too long, bad hash count, invalid or duplicate content hash (CID), or empty value | Check field length limits in the function docs; every `ipfs_hashes` entry must be a distinct CIDv0 (`Qm…`) or CIDv1 base32 (`baf…`) |
 | 14 | `PendingAdminNotSet` | `accept_admin` called without a proposal | Call `propose_admin` first |
 | 15 | `PlayerCapReached` | Player registration cap reached | Hard stop; no retry — the platform is full |
 | 16 | `RegistrationCooldown` | Caller attempted to register again before the cooldown period elapsed | Wait for the cooldown window to pass, then retry |

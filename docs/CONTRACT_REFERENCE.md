@@ -164,11 +164,11 @@ Returns the assigned `player_id`.
 | | |
 |---|---|
 | **Auth** | `wallet` must sign |
-| **Errors** | `AlreadyRegistered` · `InvalidInput` (field too long or bad hash count) · `NotInitialized` · `ContractPaused` · `Overflow` |
+| **Errors** | `AlreadyRegistered` · `InvalidInput` (field too long, bad hash count, invalid CID, or duplicate hash) · `NotInitialized` · `ContractPaused` · `Overflow` |
 
 Constraints:
 - `position`, `region` and `nationality` max 64 bytes each before canonicalisation; `region` and `nationality` must use an assigned ISO 3166-1 alpha-2 country code (`region` may add an ISO 3166-2 subdivision, e.g. `NG-LA`)
-- `ipfs_hashes` must contain 1–10 entries
+- `ipfs_hashes` must contain 1–10 entries, each a syntactically valid IPFS CID — CIDv0 (`Qm…`, exactly 46 base58btc characters) or CIDv1 base32 (`baf…`, 59–128 lowercase base32 characters) — with no duplicate entries. Empty strings, whitespace, URLs (`https://…`, `ipfs://…`, `javascript:…`) and other arbitrary strings are rejected with `InvalidInput`. Validation is shared with `verification`/`scout_access` via `scoutchain_shared_types::validate_cid`. Bare Arweave transaction ids are not accepted.
 - Player vitals (`position`, `region`, `nationality`, `age`) are write-once at registration time and immutable post-registration. Length limits are strictly enforced during `register_player` and cannot be bypassed via post-registration mutation.
 
 ```bash
@@ -176,7 +176,7 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- register_player \
   --wallet $PLAYER_ADDRESS \
   --vitals '{"age":20,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
-  --ipfs_hashes '["QmHighlightCID"]'
+  --ipfs_hashes '["QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"]'
 ```
 
 ---
@@ -188,7 +188,7 @@ Replace a player's IPFS content hashes (highlight reels, photos). Note that `upd
 | | |
 |---|---|
 | **Auth** | Player's wallet must sign |
-| **Errors** | `PlayerNotFound` · `InvalidInput` (empty or >10 hashes) · `ContractPaused` |
+| **Errors** | `PlayerNotFound` · `InvalidInput` (empty or >10 hashes, invalid CID, or duplicate hash; same rules as `register_player`) · `ContractPaused` |
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
@@ -852,14 +852,14 @@ The signed message covers: `wallet || role(Player=0) || profile_data_hash || new
 | | |
 |---|---|
 | **Auth** | None (signature-based authorization) |
-| **Errors** | `NotInitialized` · `ContractPaused` · `InvalidInput` (bad signature, expired, wrong role, mismatched hash, or replayed nonce) · `PlayerNotFound` (if player already exists) · `AlreadyRegistered` |
+| **Errors** | `NotInitialized` · `ContractPaused` · `InvalidInput` (bad signature, expired, wrong role, mismatched hash, replayed nonce, or `ipfs_hashes` failing the `register_player` CID/duplicate rules) · `PlayerNotFound` (if player already exists) · `AlreadyRegistered` |
 
 ```bash
 stellar contract invoke --id $NEW_REGISTRATION_CONTRACT_ID \
   -- redeem_migration_player \
   --wallet $PLAYER_ADDRESS \
   --vitals '{"age":20,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
-  --ipfs_hashes '["QmHighlightCID"]' \
+  --ipfs_hashes '["QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"]' \
   --level Unverified \
   --player_id 1 \
   --registered_at 1700000000 \
@@ -954,9 +954,9 @@ registration is permitted; duplicate prevention is enforced per role only.
 
 | Function | Auth | Description |
 |----------|------|-------------|
-| `admin_seed_player(wallet, vitals, ipfs_hashes, level, player_id, registered_at, updated_at) -> Result<u64, ScoutChainError>` | admin | Seed a historical player profile at a fixed `player_id` and timestamps during a migration window. |
+| `admin_seed_player(wallet, vitals, ipfs_hashes, level, player_id, registered_at, updated_at) -> Result<u64, ScoutChainError>` | admin | Seed a historical player profile at a fixed `player_id` and timestamps during a migration window. Seeded `ipfs_hashes` must pass the same CID and no-duplicate checks as `register_player`; legacy records with bad hashes fail with `InvalidInput` so the migration surfaces them instead of copying them. |
 | `admin_seed_scout(wallet, region, scout_id, registered_at, verified) -> Result<u64, ScoutChainError>` | admin | Seed a historical scout profile at a fixed `scout_id` during a migration window. |
-| `restore_player_record(player_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived player record and re-insert it into the filter indexes before it is permanently evicted. Errors `PlayerRecordEvicted` if the key is already gone. |
+| `restore_player_record(player_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived player record and re-insert it into the filter indexes before it is permanently evicted. Errors `PlayerRecordEvicted` if the key is already gone. Writes no profile content, so stored `ipfs_hashes` are not re-validated (a legacy record must stay restorable; fix its hashes afterwards with `update_profile`). |
 | `restore_scout_record(scout_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived scout record before it is permanently evicted. Errors `ScoutRecordEvicted` if the key is already gone. |
 | `is_player_deactivated(player_id) -> bool` | none | Whether the player is currently soft-hidden from `filter_players` results. Never errors: returns `false` for unknown or deregistered ids. |
 | `is_player_hidden(player_id) -> bool` | none | Whether the player has hidden themselves via `set_profile_visibility`. Never errors. |
@@ -5740,7 +5740,7 @@ pub struct TrialOffer {
 | 10 | `Unauthorized` | Wrong account for a privileged operation |
 | 11 | `Overflow` | Counter or fee arithmetic overflowed |
 | 12 | `ScoutNotFound` | Invalid `scout_id` |
-| 13 | `InvalidInput` | Field too long, bad hash count, or empty value |
+| 13 | `InvalidInput` | Field too long, bad hash count, invalid or duplicate content hash (CID), or empty value |
 | 14 | `PendingAdminNotSet` | `accept_admin` called without a pending proposal |
 | 15 | `PlayerCapReached` | Player registration cap reached — a hard stop, not retryable |
 | 16 | `RegistrationCooldown` | Caller registered again before the cooldown elapsed — retryable |

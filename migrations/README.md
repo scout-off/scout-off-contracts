@@ -142,6 +142,7 @@ deployment guide.
 | `017_player_discovery_pagination_index.sql` | `idx_players_level_player_id` on `players (level DESC, player_id ASC)` for keyset pagination in the discovery API (commit `bef7d5c`). Idempotent; no own transaction |
 | `018_session_management.sql` | Refresh-token families (#1978): `sessions` and `session_refresh_tokens` tables with `(account, revoked_at)` / `(session_id, revoked_at)` indexes. Idempotent; no own transaction |
 | `019_evidence_key_wrapping.sql` | `evidence_data_keys` (AES-256-GCM encrypted per-milestone data keys) and append-only `evidence_key_releases` audit log with player/requester indexes (commit `bef7d5c`). Idempotent; no own transaction |
+| `020_player_hidden.sql` | `players.hidden` (player-controlled discovery opt-out, mirrors registration `PlayerHidden`). Idempotent; no own transaction |
 
 ## Related documentation
 

@@ -39,7 +39,7 @@ pub enum ScoutChainError {
     InsufficientFee = 7,
 
     // ── Validation & arithmetic ──
-    /// Field too long, bad hash count, or empty value.
+    /// Field too long, bad hash count, invalid or duplicate content hash (CID), or empty value.
     InvalidInput = 13,
     /// Counter or fee arithmetic overflowed.
     Overflow = 11,
