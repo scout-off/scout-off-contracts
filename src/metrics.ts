@@ -70,6 +70,8 @@ export const dbQueryDuration = new client.Histogram({
  *   /auth -> /auth
  *   /api/tokens/me -> /api/tokens/me
  *   /api/admin/tokens/revoke -> /api/admin/tokens/revoke
+ *   /api/players/123 -> /api/players/:id
+ *   /api/scouts/GABC.../stats -> /api/scouts/:account/stats
  */
 export function getRouteLabel(path: string): string {
   // Remove query parameters
@@ -79,7 +81,8 @@ export function getRouteLabel(path: string): string {
   const templates: Array<[RegExp, string]> = [
     [/\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/g, ":uuid"],
     [/\b[a-f0-9]{64}\b/g, ":hash"], // 64-char hex (e.g., transaction hashes)
-    [/\b[a-f0-9]{56}\b/g, ":account"], // 56-char base58 (e.g., Stellar addresses)
+    [/\bM[A-Z2-7]{68}\b/g, ":account"], // 69-char base32 Stellar muxed accounts (M...)
+    [/\b[GCM][A-Z2-7]{55}\b/g, ":account"], // 56-char base32 Stellar addresses (G... accounts, C... contracts)
     [/\b\d+\b/g, ":id"],
   ];
 
