@@ -18,7 +18,7 @@ for arg in "$@"; do
       ;;
   esac
 done
-# shellcheck source=network.sh
+# shellcheck source=scripts/network.sh disable=SC1091
 source "$(dirname "$0")/network.sh" "$NETWORK"
 # `stellar contract invoke` requires a --source-account even for read-only
 # calls. Any funded account works for a simulation-only read; callers set
