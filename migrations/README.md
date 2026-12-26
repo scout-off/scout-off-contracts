@@ -106,15 +106,14 @@ CREATE INDEX IF NOT EXISTS idx_my_table_name ON my_table (name);
 indexes missing and causes silent indexer errors at runtime.
 
 ```bash
-psql $DATABASE_URL -f migrations/001_initial_schema.sql
-psql $DATABASE_URL -f migrations/002_cursor_upsert_helper.sql
-psql $DATABASE_URL -f migrations/003_diagnostic_events.sql
-psql $DATABASE_URL -f migrations/004_scout_subscriptions_auto_renew.sql
-psql $DATABASE_URL -f migrations/005_evidence_access_grants.sql
-psql $DATABASE_URL -f migrations/006_dispute_jury.sql
-psql $DATABASE_URL -f migrations/007_milestone_flags.sql
-psql $DATABASE_URL -f migrations/019_evidence_key_wrapping.sql
+for f in migrations/[0-9][0-9][0-9]_*.sql; do psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"; done
 ```
+
+Prefer `scripts/migrate-db.sh` (see [Running migrations](#running-migrations)):
+it globs `migrations/[0-9][0-9][0-9]_*.sql` in lexical (= numeric) order,
+skips versions already recorded in `schema_migrations`, and wraps each pending
+file in its own `BEGIN;` / `COMMIT;`, so a file should not open its own
+transaction (only `008` currently does; see #2048).
 
 The backend service applies all migrations automatically on startup in the
 same order. See [docs/DEPLOYMENT.md](../docs/DEPLOYMENT.md) for the full
@@ -131,7 +130,18 @@ deployment guide.
 | `005_evidence_access_grants.sql` | `evidence_access_grants` table (off-chain mirror of `scout_access.EvidenceAccessGrant`) |
 | `006_dispute_jury.sql` | Jury-escalation columns on `milestone_disputes`; `dispute_votes` table |
 | `007_milestone_flags.sql` | `milestone_flags` and `revocation_records` tables |
-| `019_evidence_key_wrapping.sql` | Encrypted evidence-key storage, key-release audit log, and JWT revocations |
+| `008_align_player_column_limits.sql` | Widens `players.region` / `players.nationality` to `VARCHAR(64)` to match on-chain limits (#1471). Own `BEGIN/COMMIT`; re-runnable (type change is a no-op the second time) |
+| `009_revoked_tokens.sql` | `revoked_tokens` table (JWT `jti` deny-list) and `idx_revoked_tokens_created_at` (#1594). Idempotent (`IF NOT EXISTS`); no own transaction |
+| `010_deactivated_scout.sql` | `deactivated BOOLEAN` column on `scouts` (#1594). Idempotent; no own transaction |
+| `011_admins.sql` | `admins` table (#1594). Idempotent; no own transaction |
+| `012_dispute_rounds.sql` | `round` / `resolved_at_unix` on `milestone_disputes`, `round` on `dispute_votes`, per-round unique constraints and `idx_milestone_disputes_round` (#1594). Idempotent (`DROP CONSTRAINT IF EXISTS` before re-adding); no own transaction |
+| `013_scout_deregistration.sql` | Scout GDPR erasure (#1641, PR #1749): only sets a `COMMENT ON TABLE scouts`; documents that the indexer deletes the `scouts` row on `scout_deregistered`. Idempotent; no own transaction |
+| `014_sep10_sessions.sql` | SEP-10 auth (PR #1750): `sep10_challenges` and `refresh_tokens` tables plus their `expires_at` indexes. Idempotent; no own transaction |
+| `015_revoked_tokens_expires_at.sql` | `expires_at TIMESTAMPTZ` column on `revoked_tokens` and `idx_revoked_tokens_expires_at` (#1932, PR #1968). Idempotent; no own transaction |
+| `016_cleanup_jobs.sql` | Indexes for the auth cleanup job: `idx_sep10_challenges_expires_at_consumed_at`, `idx_refresh_tokens_expires_at_revoked_at` (#1932, PR #1968). Header documents the cleanup policy. Idempotent; no own transaction |
+| `017_player_discovery_pagination_index.sql` | `idx_players_level_player_id` on `players (level DESC, player_id ASC)` for keyset pagination in the discovery API (commit `bef7d5c`). Idempotent; no own transaction |
+| `018_session_management.sql` | Refresh-token families (#1978): `sessions` and `session_refresh_tokens` tables with `(account, revoked_at)` / `(session_id, revoked_at)` indexes. Idempotent; no own transaction |
+| `019_evidence_key_wrapping.sql` | `evidence_data_keys` (AES-256-GCM encrypted per-milestone data keys) and append-only `evidence_key_releases` audit log with player/requester indexes (commit `bef7d5c`). Idempotent; no own transaction |
 
 ## Related documentation
 
