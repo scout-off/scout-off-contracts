@@ -28,6 +28,9 @@
 
 set -euo pipefail
 
+# Use here-strings, not `echo | grep -q`: with pipefail, grep -q closing the
+# pipe early can kill echo with SIGPIPE and turn a match into a false failure.
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DOCS_FILE="$REPO_ROOT/docs/CONTRACT_REFERENCE.md"
 FAIL=0
@@ -117,7 +120,7 @@ check_contract_events() {
     [[ -z "$topic" ]] && continue
     # The topic must appear as `topic_name` (backtick-wrapped) anywhere in
     # the section (covers both the main table and any Diagnostic sub-table).
-    if ! echo "$section" | grep -qF "\`${topic}\`"; then
+    if ! grep -qF "\`${topic}\`" <<< "$section"; then
       missing+=("$topic")
     fi
   done < <(extract_event_topics "$events_rs")

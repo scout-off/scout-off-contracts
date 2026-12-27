@@ -37,7 +37,9 @@ describe.skipIf(!hasLiveConfig)("updateProfile (live contract)", () => {
     const network = INTEGRATION_NETWORK as keyof typeof networks;
     const keypair = Keypair.fromSecret(INTEGRATION_SECRET as string);
     const playerId = BigInt(INTEGRATION_PLAYER_ID as string);
-    const metadataUri = `QmIntegrationTest${Date.now()}`;
+    // update_profile only accepts syntactically valid CIDs, so build a unique
+    // CIDv0 (`Qm` + 44 base58btc chars; `0` is not in that alphabet).
+    const metadataUri = `QmintegrationTest${Date.now()}`.replace(/0/g, "o").padEnd(46, "x");
 
     const result = await updateProfile({
       playerId,

@@ -7,7 +7,7 @@ jest.mock("../../src/db", () => ({
 }));
 
 const token = jwt.sign(
-  { sub: "GTESTACCOUNT", role: "player", jti: "bearer-parse-jti" },
+  { sub: "GD2DO5BIZZDWS5URPBXFHFZJR3VFXGGAFSRSAGNJA5AWVKXE53LRZM5N", role: "player", jti: "bearer-parse-jti" },
   config.jwtSecret,
   { algorithm: "HS256", issuer: config.jwtIssuer, audience: config.jwtAudience }
 );
@@ -41,18 +41,31 @@ describe("#1867 requireAuth Bearer parsing", () => {
     ["non-JWT token", "Bearer not-a-jwt"],
     ["empty token", "Bearer "],
     ["scheme only", "Bearer"],
-  ])("rejects %s as malformed", async (_n, header) => {
+  ])("rejects %s as malformed with invalid_request", async (_n, header) => {
     const { res, next } = await run(header);
     expect(next).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(401);
-    if (header.trim() !== "Bearer") {
-      expect(res.set).toHaveBeenCalledWith("WWW-Authenticate", 'Bearer error="invalid_request"');
-    }
+    expect(res.set).toHaveBeenCalledWith(
+      "WWW-Authenticate",
+      expect.stringContaining('error="invalid_request"')
+    );
+    expect(res.set).toHaveBeenCalledWith(
+      "WWW-Authenticate",
+      expect.stringContaining('realm="scoutchain"')
+    );
   });
 
-  it("rejects a missing header", async () => {
+  it("rejects a missing header with realm-only challenge", async () => {
     const { res, next } = await run();
     expect(next).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.set).toHaveBeenCalledWith(
+      "WWW-Authenticate",
+      expect.stringContaining('realm="scoutchain"')
+    );
+    expect(res.set).toHaveBeenCalledWith(
+      "WWW-Authenticate",
+      expect.not.stringContaining("error=")
+    );
   });
 });

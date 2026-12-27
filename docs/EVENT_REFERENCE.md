@@ -92,6 +92,15 @@ for how to verify the event after running `scripts/upgrade.sh`.
 | Topics | `("player_reactivated", admin: Address)` |
 | Data   | `player_id: u64` |
 
+### `profile_visibility_changed`
+| Field  | Value |
+|--------|-------|
+| Topics | `("profile_visibility_changed", wallet: Address)` |
+| Data   | `{ player_id: u64, visible: bool }` |
+
+Emitted by `set_profile_visibility` only when the player's `PlayerHidden` flag
+actually changes. Indexer mapping: `players.hidden = NOT visible`.
+
 ### `player_level_synced`
 | Field  | Value |
 |--------|-------|
@@ -365,7 +374,14 @@ when `renew_if_due` renews.
 | Field  | Value |
 |--------|-------|
 | Topics | `("fees_withdrawn", admin: Address)` |
-| Data   | `(to: Address, amount: i128, timestamp: u64)` |
+| Data   | `(to: Address, amount: i128, remaining: i128, timestamp: u64)` |
+
+Emitted by `withdraw_fees` (withdraw all) and `withdraw_fees_amount` (partial
+withdrawal). `amount` is the number of stroops transferred to `to`;
+`remaining` is the `AccumulatedFees` balance left in the contract after the
+withdrawal, so it is always `0` for `withdraw_fees`. For any two consecutive
+`fees_withdrawn` events with no fee-accruing calls between them,
+`remaining₁ - amount₂ == remaining₂`.
 
 ### `player_data_purged`
 | Field  | Value |

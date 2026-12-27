@@ -6,7 +6,7 @@
 #        ./scripts/rollback.sh --snapshot <file> [testnet|mainnet|local]
 set -euo pipefail
 
-# shellcheck source=scripts/network.sh
+# shellcheck source=scripts/network.sh disable=SC1091
 source "$(dirname "$0")/network.sh" "${1:-}"
 
 SNAPSHOT=".env.contracts.snapshot"

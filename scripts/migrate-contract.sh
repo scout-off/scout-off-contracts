@@ -38,6 +38,12 @@
 #   auto-renew flags. It opens the new contracts' migration windows only for
 #   the duration of the replay and closes them before returning.
 #
+#   The replay step runs in export/seed/verify parity mode: after seeding, it
+#   re-reads every replayed category from the NEW contracts and compares it
+#   byte-for-byte against the OLD export, including the recomputed progress
+#   Merkle root. Any mismatch is a hard failure (non-zero exit) — the migration
+#   stops before the health-check and manual cutover steps.
+#
 #   Sharded index rechunking (#1037): replay-state.sh exports logical records
 #   from the OLD contracts through public getters and re-seeds them through the
 #   NEW contracts' admin seeders, which rebuild all sharded indexes

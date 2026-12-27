@@ -26,6 +26,28 @@ The initial v0.1.0 entry below retains the year-only date because no exact histo
 - Summary: Replaced every unbounded per-key `Vec` index (registration `PlayersByLevelRegion`/`PlayersByLevel`, scout_access `ScoutContacts`/`PlayerContacts`/`ScoutTrialOffers`, verification `ValidatorMilestones`) with the shared bounded, paginated sharded index in `scoutchain_shared_types::sharded_index` (fixed 64-entry shard cap, O(1) amortised insert and swap-remove, dense shards so page reads seek directly to the overlapping shard(s)). `filter_players` now bounds per-call scanning by `limit` and advances its cursor by raw index offset; `get_validator_milestones_page` / `get_validator_milestones_page_v2` and the scout contact/trial getters read from the sharded layout. `shared-types` adds `ShardedIndexMeta` and `ShardedIndexPos` storage types.
 - Classification: `Breaking (MAJOR)` — storage keys and value shapes changed in all three contracts (`DataKey::PlayersByLevelRegion`/`PlayersByLevel`, `ScoutContacts`/`PlayerContacts`/`ScoutTrialOffers`, `ValidatorMilestones` replaced by `*Meta`/`*Shard`/`*Pos` variants). Existing state must be exported and replayed through the migration seeders; see `docs/breaking-change-ack-1037.md` and `docs/MIGRATION_GAPS.md` row 15.
 
+### Registration: ISO 3166-1 validation for region and nationality (#2135, #2136, #2137)
+
+- Contracts affected: `registration`
+- Summary: `canonicalize_region` and `canonicalize_nationality` now reject unassigned ISO 3166-1 alpha-2 country codes (e.g. `ZZ`, `QQ`, `AA`, `ZZ-LA`) with `InvalidInput`. This applies to player and scout regions, player nationality, and the `filter_players` region filter. `XK` (Kosovo) is accepted. The misleading `MAX_REGION_LEN` (100) constant is removed; the region pre-canonicalisation bound is now `MAX_STRING_LEN` (64 bytes), shared with position and nationality. Existing on-chain records with invalid codes are not migrated.
+- Classification: `Non-breaking (MINOR)` — no signature or error-code changes; previously accepted invalid codes are now rejected.
+
+### Player self-service profile visibility
+
+- **registration**: new `set_profile_visibility(player_id, visible)` (player wallet
+  auth), `is_profile_visible(player_id)` and `is_player_hidden(player_id)`. A hidden
+  player (`PlayerHidden(player_id)` flag, present only while hidden) is skipped by
+  `filter_players`. Admin deactivation stays authoritative: un-hiding a deactivated
+  player fails with the new `PlayerDeactivated` error (code 23). `deregister_player`
+  clears the flag. Emits `profile_visibility_changed` (topics `wallet`, data
+  `player_id`, `visible`). Hidden players stay contactable via `pay_to_contact`.
+- **backend / indexer**: migration `020_player_hidden.sql` adds `players.hidden`;
+  `GET /api/players` excludes hidden players, and `GET /api/players/:playerId`
+  shows them only to the player, admins, and scouts with an existing contact record.
+  The reconciler diffs `players.hidden` against `is_player_hidden`.
+- Classification: Non-breaking (MINOR). New `DataKey` variant appended; new error
+  code appended.
+
 ### Bug fixes (#1784, #1785)
 
 - **scout_access** (#1784): `purge_player_data` now preserves `TrialCounter` until the final

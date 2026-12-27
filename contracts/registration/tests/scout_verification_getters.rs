@@ -17,7 +17,7 @@ fn setup() -> (Env, Address, RegistrationContractClient<'static>) {
 
 fn register_scout(env: &Env, client: &RegistrationContractClient) -> u64 {
     let wallet = Address::generate(env);
-    client.register_scout(&wallet, &String::from_str(env, "EU"))
+    client.register_scout(&wallet, &String::from_str(env, "GB"))
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn test_unverify_scout_non_admin_fails_auth() {
     let client = RegistrationContractClient::new(&env, &contract_id);
 
     let wallet = Address::generate(&env);
-    let id = client.register_scout(&wallet, &String::from_str(&env, "EU"));
+    let id = client.register_scout(&wallet, &String::from_str(&env, "GB"));
     client.verify_scout(&id);
 
     let non_admin = Address::generate(&env);

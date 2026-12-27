@@ -7,7 +7,7 @@ version: "3.9"
 # Services:
 #   stellar   – Stellar/Soroban local sandbox (quickstart --local)
 #   postgres  – PostgreSQL 15 for the backend
-#   backend   – ScoutChain HTTP backend (built from Dockerfile)
+#   backend   – ScoutChain HTTP backend (built from Dockerfile.backend)
 
 services:
   # ── Stellar/Soroban local sandbox ──────────────────────────────────────────
@@ -53,7 +53,7 @@ services:
   backend:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.backend
     env_file:
       - .env.local          # written by scripts/dev-up.sh
     ports:
@@ -62,7 +62,11 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:3000/health || exit 1"]
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
       interval: 5s
       timeout: 5s
       retries: 12

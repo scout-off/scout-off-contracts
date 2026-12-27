@@ -208,7 +208,7 @@ invoke_idempotent \
     -- register_player \
     --wallet "$PLAYER_ADDRESS" \
     --vitals '{"age":19,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
-    --ipfs_hashes '["QmTestHighlight1","QmTestPhoto1"]'
+    --ipfs_hashes '["QmTestHighLight1x11111111111111111111111111111","QmTestPhoto1x111111111111111111111111111111111"]'
 
 invoke_idempotent \
   "Registering test scout" \

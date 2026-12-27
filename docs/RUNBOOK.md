@@ -906,6 +906,38 @@ A surplus alone does not require pausing. Investigate via `audit-event-history.j
 and document the finding. If it cannot be explained, treat it as a potential
 accounting regression and escalate.
 
+## Operational Node Tools
+
+Install once with `npm install`. Both tools read contract IDs from the environment or from `.env.contracts`.
+
+### Indexer reconciliation
+
+```bash
+npm run reconcile-indexer
+```
+
+See [INDEXER.md](INDEXER.md) for options and exit codes.
+
+### Event-history audit
+
+Rebuilds a player's state from raw contract events and cross-checks it against live contract state and, when `DATABASE_URL` is set, the indexer. Run `npm run audit-events -- --help` for all flags. Exit codes: `0` clean, `1` inconsistencies found, `2` configuration error.
+
+```bash
+# Testnet example: audit player 42 and emit JSON
+RPC_URL=https://soroban-testnet-rpc.stellar.org \
+REGISTRATION_CONTRACT_ID=C... VERIFICATION_CONTRACT_ID=C... \
+PROGRESS_CONTRACT_ID=C... SCOUT_ACCESS_CONTRACT_ID=C... \
+DATABASE_URL=postgres://... \
+  npm run audit-events -- 42 --json
+
+# Sample the first 50 players
+npm run audit-events -- all --sample 50
+```
+
+See [EVENT_AUDIT.md](EVENT_AUDIT.md) for how to interpret the findings.
+
+---
+
 ## Related Documentation
 
 - [DEPLOYMENT.md](DEPLOYMENT.md) — contract deployment order and initialization
@@ -1002,3 +1034,11 @@ node scripts/audit-event-history.js all --from-ledger 95000
 
 **Note:** An RPC-only audit of a partial range cannot guarantee tamper-proof
 progress claims for history outside the window.
+
+## Backend Logging
+
+The backend logs JSON lines through pino (`src/logger.ts`). `LOG_LEVEL` sets the level (default `info`); pretty output is only enabled when `NODE_ENV=development`. `console.*` is banned in `src/` by ESLint (`no-console`).
+
+**Request ids.** Every request gets an id: a caller-supplied `x-request-id` is reused when it is 1–64 characters of `[A-Za-z0-9._-]`, otherwise a UUID is generated. The id is returned in the `x-request-id` response header, included as `requestId` on every log line for the request, and added to JSON error bodies (`{ "error": "...", "requestId": "..." }`). Ask users for the `requestId` and search logs for it.
+
+**Redaction.** These never reach the logs: `Authorization`/`Cookie` request headers, `Set-Cookie`, and any `token`, `refreshToken`, `transaction` or `challenge` field (top level or one level nested). Request bodies are not logged. Auth verification failures log the stable `classifyAuthError` code (e.g. `bad_signature`); unexpected errors on `/auth` and `/auth/refresh` log only the error type, because SDK messages can embed the challenge XDR.

@@ -1,4 +1,4 @@
-import { loadConfig } from "../src/config";
+import { config, loadConfig } from "../src/config";
 import { generateKeyPairSync } from "crypto";
 import { accessTokenTtlSeconds, refreshTokenTtlSeconds } from "../src/services/sep10";
 
@@ -152,6 +152,22 @@ describe("loadConfig", () => {
     ).toThrow(/JWT_SIGNING_KEYS is required/);
   });
 
+  describe("READINESS_TIMEOUT_MS", () => {
+    it("defaults to 2000 ms when unset", () => {
+      expect(loadConfig(VALID).readinessTimeoutMs).toBe(2000);
+    });
+
+    it("accepts a value within bounds", () => {
+      expect(loadConfig({ ...VALID, READINESS_TIMEOUT_MS: "800" }).readinessTimeoutMs).toBe(800);
+    });
+
+    it.each(["abc", "1.5", "-500", "99", "30001"])("rejects %s", (value) => {
+      expect(() => loadConfig({ ...VALID, READINESS_TIMEOUT_MS: value })).toThrow(
+        /READINESS_TIMEOUT_MS must be an integer between 100 and 30000/
+      );
+    });
+  });
+
   describe("ADMIN_ADDRESS", () => {
     it("accepts a valid G-address", () => {
       const config = loadConfig({ ...VALID, ADMIN_ADDRESS: VALID_ADMIN_ADDRESS });
@@ -238,6 +254,36 @@ describe("loadConfig", () => {
           WEB_AUTH_DOMAIN: "auth.scoutchain.test:443",
         })
       ).toThrow(/must be a hostname/);
+    });
+  });
+
+  describe("METRICS_TOKEN", () => {
+    const VALID_METRICS_TOKEN = "m".repeat(24);
+
+    it("accepts a token of at least 24 bytes and marks metrics as configured", () => {
+      const config = loadConfig({ ...VALID, METRICS_TOKEN: VALID_METRICS_TOKEN });
+      expect(config.metricsTokenConfigured).toBe(true);
+    });
+
+    it("rejects a short token with an error mentioning the minimum length", () => {
+      expect(() =>
+        loadConfig({ ...VALID, METRICS_TOKEN: "too-short" })
+      ).toThrow(/METRICS_TOKEN.*at least 24 bytes/);
+    });
+
+    it("defaults metricsTokenConfigured and metricsAllowQueryToken to false when unset", () => {
+      const config = loadConfig(VALID);
+      expect(config.metricsTokenConfigured).toBe(false);
+      expect(config.metricsAllowQueryToken).toBe(false);
+    });
+
+    it("parses METRICS_ALLOW_QUERY_TOKEN=true into metricsAllowQueryToken=true", () => {
+      const config = loadConfig({
+        ...VALID,
+        METRICS_TOKEN: VALID_METRICS_TOKEN,
+        METRICS_ALLOW_QUERY_TOKEN: "true",
+      });
+      expect(config.metricsAllowQueryToken).toBe(true);
     });
   });
 
@@ -384,50 +430,22 @@ describe("accessTokenTtlSeconds", () => {
   });
 });
 
+// Parsing, bounds and defaults are validated by loadConfig (covered above);
+// the helper only exposes the configured value.
 describe("accessTokenTtlSeconds", () => {
-  const ORIGINAL_ENV = process.env;
-
-  beforeEach(() => {
-    process.env = { ...ORIGINAL_ENV };
-    delete process.env.ACCESS_TOKEN_TTL_SECONDS;
-  });
+  const original = config.accessTokenTtlSeconds;
 
   afterEach(() => {
-    process.env = ORIGINAL_ENV;
+    config.accessTokenTtlSeconds = original;
   });
 
-  it("defaults to 900 when unset", () => {
+  it("defaults to 900", () => {
     expect(accessTokenTtlSeconds()).toBe(900);
   });
 
-  it("parses a valid value", () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "60";
+  it("returns the configured lifetime", () => {
+    config.accessTokenTtlSeconds = 60;
     expect(accessTokenTtlSeconds()).toBe(60);
-  });
-
-  it("clamps values above the 15-minute ceiling to 900", () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "3600";
-    expect(accessTokenTtlSeconds()).toBe(900);
-  });
-
-  it("falls back to the default for non-numeric values", () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "abc";
-    expect(accessTokenTtlSeconds()).toBe(900);
-  });
-
-  it("falls back to the default for zero", () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "0";
-    expect(accessTokenTtlSeconds()).toBe(900);
-  });
-
-  it("falls back to the default for negative values", () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "-5";
-    expect(accessTokenTtlSeconds()).toBe(900);
-  });
-
-  it("floors fractional values", () => {
-    process.env.ACCESS_TOKEN_TTL_SECONDS = "90.7";
-    expect(accessTokenTtlSeconds()).toBe(90);
   });
 });
 

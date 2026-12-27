@@ -105,7 +105,10 @@ impl Harness {
                 },
                 &{
                     let mut hashes = Vec::new(&env);
-                    hashes.push_back(String::from_str(&env, "QmCID1"));
+                    hashes.push_back(String::from_str(
+                        &env,
+                        "QmCiD1x111111111111111111111111111111111111111",
+                    ));
                     hashes
                 },
             );
@@ -190,7 +193,7 @@ impl Harness {
     }
 
     /// Deterministically generate a syntactically valid CIDv0 (46 chars,
-    /// "Qm" prefix, base58btc charset) so successive approve/log calls
+    /// "Qmx1111111111111111111111111111111111111111111" prefix, base58btc charset) so successive approve/log calls
     /// don't collide on the global evidence-hash uniqueness constraint.
     pub fn next_cid(&mut self) -> String {
         const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";

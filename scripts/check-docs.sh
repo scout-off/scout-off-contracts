@@ -17,6 +17,9 @@
 
 set -euo pipefail
 
+# Use here-strings, not `echo | grep -q`: with pipefail, grep -q closing the
+# pipe early can kill echo with SIGPIPE and turn a match into a false failure.
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DOCS_FILE="$REPO_ROOT/docs/CONTRACT_REFERENCE.md"
 FAIL=0
@@ -160,9 +163,9 @@ PYEOF
   while IFS=' ' read -r code variant; do
     [[ -z "$code" || -z "$variant" ]] && continue
     # Each row must contain the numeric code and the backtick-quoted variant name
-    if ! echo "$section" | grep -qE "^\|\s*${code}\s*\|.*\`${variant}\`"; then
+    if ! grep -qE "^\|\s*${code}\s*\|.*\`${variant}\`" <<< "$section"; then
       # Distinguish: variant present but with wrong code vs entirely absent
-      if echo "$section" | grep -qE "\`${variant}\`"; then
+      if grep -qE "\`${variant}\`" <<< "$section"; then
         wrong_code+=("${variant} (expected code ${code})")
       else
         missing+=("${code} = ${variant}")
@@ -352,7 +355,7 @@ PYEOF
     target=$(echo "$call" | cut -d. -f1)
     method=$(echo "$call" | cut -d. -f2)
 
-    if ! echo "$fn_doc_section" | grep -qiE "\*\*Cross-contract calls:\*\*.*${target}\.${method}"; then
+    if ! grep -qiE "\*\*Cross-contract calls:\*\*.*${target}\.${method}" <<< "$fn_doc_section"; then
       mismatches+=("${fn_name}: code calls ${call} but doc has no '**Cross-contract calls:** ${call}' annotation")
     fi
   done < <(extract_cross_contract_calls "$src")

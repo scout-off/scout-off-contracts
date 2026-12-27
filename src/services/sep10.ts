@@ -6,25 +6,20 @@ import { prisma } from "../db";
 import { config } from "../config";
 import type { SigningKeys } from "../keys";
 import { AuthError, wrapSdkAuth } from "./errors";
+import { Role, UNKNOWN_ROLE } from "../roles";
+import {
+  DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+  DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS,
+  MAX_ACCESS_TOKEN_TTL_SECONDS,
+} from "../constants";
 
-interface Sep10TokenPayload {
+export interface Sep10TokenPayload {
   sub: string;
-  role: string;
+  role: Role;
   /** Optional OAuth-style scope, e.g. `onboarding` for unknown-role wallets. */
   scope?: string;
 }
 
-/** Challenge validity window; also used as the WebAuth `timeout`. */
-const CHALLENGE_TTL_SECONDS = 300;
-/** Hard ceiling on access-token lifetime (#1606). */
-const MAX_ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
-const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
-/**
- * Refresh lifetime for unregistered wallets (#1821). Short-lived so an
- * `unknown` session cannot be kept alive indefinitely; the wallet must
- * register (or re-authenticate) to obtain a normal session.
- */
-const DEFAULT_UNKNOWN_REFRESH_TOKEN_TTL_SECONDS = 60 * 60;
 /** Scope claim carried by tokens issued to unregistered wallets. */
 export const ONBOARDING_SCOPE = "onboarding";
 
@@ -49,7 +44,7 @@ export function accessTokenTtlSeconds(): number {
   return config.accessTokenTtlSeconds;
 }
 
-export function refreshTokenTtlSeconds(role?: string): number {
+export function refreshTokenTtlSeconds(role?: Role): number {
   if (role === "unknown") {
     const configured = Number(process.env.UNKNOWN_REFRESH_TOKEN_TTL_SECONDS);
     return Number.isFinite(configured) && configured > 0
@@ -72,7 +67,7 @@ export async function issueSep10Token(
 ): Promise<string> {
   const jti = uuidv4();
   const { signingKeys, allowHs256Migration, jwtSecret } = cfg;
-  const claims: { sub: string; role: string; scope?: string } = {
+  const claims: { sub: string; role: Role; scope?: string } = {
     sub: payload.sub,
     role: payload.role,
     ...(payload.scope ? { scope: payload.scope } : {}),
@@ -148,7 +143,7 @@ export function decodeTokenExpiry(token: string): number | null {
  * record it in `sep10_challenges` so it can be consumed exactly once.
  *
  * The SDK derives the time bounds from the current server time
- * (`minTime = now`, `maxTime = now + CHALLENGE_TTL_SECONDS`).
+ * (`minTime = now`, `maxTime = now + config.sep10ChallengeTtlSeconds`).
  */
 export async function buildChallengeTx(account: string): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
@@ -158,7 +153,7 @@ export async function buildChallengeTx(account: string): Promise<string> {
     serverKeypair,
     account,
     homeDomain,
-    CHALLENGE_TTL_SECONDS,
+    config.sep10ChallengeTtlSeconds,
     networkPassphrase,
     webAuthDomain
   );
@@ -169,7 +164,7 @@ export async function buildChallengeTx(account: string): Promise<string> {
     data: {
       hash: challengeHash(challengeTx),
       account,
-      expiresAt: new Date(Date.now() + CHALLENGE_TTL_SECONDS * 1000),
+      expiresAt: new Date(Date.now() + config.sep10ChallengeTtlSeconds * 1000),
     },
   });
 
@@ -187,7 +182,7 @@ export async function buildChallengeTx(account: string): Promise<string> {
  */
 export async function verifyChallengeTx(
   challengeTx: string,
-  clientAccount: string
+  clientAccount?: string
 ): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
     sep10Config();
@@ -205,9 +200,10 @@ export async function verifyChallengeTx(
     )
   );
 
-  if (clientAccountID !== clientAccount) {
+  if (clientAccount !== undefined && clientAccountID !== clientAccount) {
     throw new AuthError("account_mismatch", "Challenge account mismatch");
   }
+  const expectedAccount = clientAccount ?? clientAccountID;
 
   // The client account must have signed the transaction. Done before the
   // challenge is consumed so an unsigned submission cannot burn it.
@@ -216,7 +212,7 @@ export async function verifyChallengeTx(
       challengeTx,
       serverAccount,
       networkPassphrase,
-      [clientAccount],
+      [expectedAccount],
       homeDomain,
       webAuthDomain
     )
@@ -228,7 +224,7 @@ export async function verifyChallengeTx(
   const { count } = await prisma.sep10Challenge.updateMany({
     where: {
       hash: challengeHash(tx),
-      account: clientAccount,
+      account: expectedAccount,
       consumedAt: null,
       expiresAt: { gt: now },
     },
@@ -286,7 +282,7 @@ export async function refreshSession(refreshToken: string) {
   const tokenHash = sha256Hex(refreshToken);
   const row = await prisma.refreshToken.findUnique({ where: { tokenHash } });
   if (!row) {
-    throw new Error("Invalid refresh token");
+    throw new AuthError("invalid_refresh_token");
   }
 
   const now = new Date();
@@ -295,7 +291,7 @@ export async function refreshSession(refreshToken: string) {
     data: { revokedAt: now },
   });
   if (count !== 1) {
-    throw new Error("Invalid refresh token");
+    throw new AuthError("invalid_refresh_token");
   }
 
   // issueSession re-derives the role, so the new token carries the current
@@ -304,47 +300,59 @@ export async function refreshSession(refreshToken: string) {
 }
 
 /**
+ * Revoke a refresh token (logout). Unknown or already-revoked tokens are a
+ * no-op, so logout stays idempotent.
+ */
+export async function revokeRefreshToken(refreshToken: string): Promise<void> {
+  await prisma.refreshToken.updateMany({
+    where: { tokenHash: sha256Hex(refreshToken), revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}
+
+/**
  * Derive the role for a verified Stellar account from on-chain / indexer
  * state.  The priority order is admin > validator > scout > player >
  * unknown.
  */
-export async function deriveRole(wallet: string): Promise<string> {
+export async function deriveRole(wallet: string): Promise<Role> {
   // Check admin addresses first (from env and on-chain admin registry).
   const { adminAddress } = config;
   if (adminAddress && wallet === adminAddress) {
     return "admin";
   }
 
-  const admin = await prisma.admin.findUnique({
-    where: { address: wallet },
-  });
+  // Check validators table, scouts table and players table concurrently;
+  // role priority is applied below (admin > validator > scout > player).
+  const [admin, validator, scout, player] = await Promise.all([
+    prisma.admin.findUnique({
+      where: { address: wallet },
+      select: { address: true },
+    }),
+    prisma.validator.findUnique({
+      where: { wallet },
+      select: { active: true },
+    }),
+    prisma.scout.findUnique({
+      where: { wallet },
+      select: { wallet: true },
+    }),
+    prisma.player.findUnique({
+      where: { wallet },
+      select: { wallet: true },
+    }),
+  ]);
   if (admin) {
     return "admin";
   }
-
-  // Check validators table (must be active).
-  const validator = await prisma.validator.findUnique({
-    where: { wallet },
-  });
-  if (validator && validator.active) {
+  if (validator?.active) {
     return "validator";
   }
-
-  // Check scouts table.
-  const scout = await prisma.scout.findUnique({
-    where: { wallet },
-  });
   if (scout) {
     return "scout";
   }
-
-  // Check players table.
-  const player = await prisma.player.findUnique({
-    where: { wallet },
-  });
   if (player) {
     return "player";
   }
-
   return "unknown";
 }

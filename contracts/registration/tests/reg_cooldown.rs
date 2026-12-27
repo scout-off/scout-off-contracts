@@ -37,14 +37,17 @@ fn valid_vitals(env: &Env) -> PlayerVitals {
     PlayerVitals {
         age: 20,
         position: String::from_str(env, "ST"),
-        region: String::from_str(env, "EU"),
+        region: String::from_str(env, "GB"),
         nationality: String::from_str(env, "FR"),
     }
 }
 
 fn one_hash(env: &Env) -> Vec<String> {
     let mut v = Vec::new(env);
-    v.push_back(String::from_str(env, "bafytestcid"));
+    v.push_back(String::from_str(
+        env,
+        "bafytestcidxaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
     v
 }
 
@@ -115,7 +118,7 @@ fn reg_cooldown_event_emitted() {
 fn get_scout_verification_extends_scout_ttl() {
     let (env, client) = setup();
     let scout = Address::generate(&env);
-    let scout_id = client.register_scout(&scout, &String::from_str(&env, "EU"));
+    let scout_id = client.register_scout(&scout, &String::from_str(&env, "GB"));
 
     // Read only via `get_scout_verification` to exercise its TTL extension.
     let _ = client.get_scout_verification(&scout_id);
@@ -142,7 +145,7 @@ fn cooldown_wins_over_invalid_region_for_both_entrypoints() {
     // First registrations (valid input) succeed and start each entrypoint's
     // cooldown window (players and scouts are rate-limited separately).
     client.register_player(&wallet, &valid_vitals(&env), &one_hash(&env));
-    client.register_scout(&wallet, &String::from_str(&env, "EU"));
+    client.register_scout(&wallet, &String::from_str(&env, "GB"));
 
     // Still inside the cooldown window: cooldown must win over the invalid
     // region for both entrypoints.

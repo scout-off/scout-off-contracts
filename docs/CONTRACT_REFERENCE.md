@@ -164,31 +164,33 @@ Returns the assigned `player_id`.
 | | |
 |---|---|
 | **Auth** | `wallet` must sign |
-| **Errors** | `AlreadyRegistered` · `InvalidInput` (field too long or bad hash count) · `NotInitialized` · `ContractPaused` · `Overflow` |
+| **Errors** | `AlreadyRegistered` · `InvalidInput` (field too long, bad hash count, invalid CID, or duplicate hash) · `NotInitialized` · `ContractPaused` · `Overflow` |
 
 Constraints:
-- `position` and `nationality` max 64 bytes each; `region` max 100 bytes
-- `ipfs_hashes` must contain 1–10 entries
-- Player vitals (`position`, `region`, `nationality`, `age`) are write-once at registration time and immutable post-registration. Length limits are strictly enforced during `register_player` and cannot be bypassed via post-registration mutation.
+- `position` max 64 bytes
+- `region`: assigned ISO 3166-1 alpha-2 country code, optionally followed by `-` and a 1–3 character alphanumeric ISO 3166-2 subdivision (e.g. `NG`, `NG-LA`); input is trimmed and upper-cased, and raw input must be ≤ 64 bytes
+- `nationality`: an assigned ISO 3166-1 alpha-2 code (e.g. `NG`) after trimming and upper-casing; raw input must be ≤ 64 bytes
+- `ipfs_hashes` must contain 1–10 entries, each a syntactically valid IPFS CID — CIDv0 (`Qm…`, exactly 46 base58btc characters) or CIDv1 base32 (`baf…`, 59–128 lowercase base32 characters) — with no duplicate entries. Empty strings, whitespace, URLs (`https://…`, `ipfs://…`, `javascript:…`) and other arbitrary strings are rejected with `InvalidInput`. Validation is shared with `verification`/`scout_access` via `scoutchain_shared_types::validate_cid`. Bare Arweave transaction ids are not accepted.
+- Player vitals (`position`, `region`, `nationality`, `age`) are write-once at registration time and immutable post-registration. Length and format checks are strictly enforced during `register_player` and cannot be bypassed via post-registration mutation.
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- register_player \
   --wallet $PLAYER_ADDRESS \
-  --vitals '{"age":20,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
-  --ipfs_hashes '["QmHighlightCID"]'
+  --vitals '{"age":20,"position":"Forward","region":"NG-LA","nationality":"NG"}' \
+  --ipfs_hashes '["QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"]'
 ```
 
 ---
 
 #### `update_profile(player_id: u64, ipfs_hashes: Vec<String>) -> Result<(), ScoutChainError>`
 
-Replace a player's IPFS content hashes (highlight reels, photos). Note that `update_profile` accepts only `ipfs_hashes` and does not take or modify `PlayerVitals` fields. Because player vitals are write-once at registration time and immutable post-registration, length validation runs exclusively during `register_player` and no post-registration update path exists to set or modify vitals.
+Replace a player's IPFS content hashes (highlight reels, photos). Note that `update_profile` accepts only `ipfs_hashes` and does not take or modify `PlayerVitals` fields. Because player vitals are write-once at registration time and immutable post-registration, length and format validation (including the ISO 3166 `region` / `nationality` checks) runs exclusively during `register_player` and no post-registration update path exists to set or modify vitals.
 
 | | |
 |---|---|
 | **Auth** | Player's wallet must sign |
-| **Errors** | `PlayerNotFound` · `InvalidInput` (empty or >10 hashes) · `ContractPaused` |
+| **Errors** | `PlayerNotFound` · `InvalidInput` (empty or >10 hashes, invalid CID, or duplicate hash; same rules as `register_player`) · `ContractPaused` |
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
@@ -278,6 +280,70 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
 
 ---
 
+#### `set_profile_visibility(player_id: u64, visible: bool) -> Result<(), ScoutChainError>`
+
+Player self-service discovery opt-out (for example after signing with a club,
+during an injury, or for privacy), without the irreversible GDPR erasure path.
+`visible = false` sets the `PlayerHidden(player_id)` flag and `filter_players`
+skips the player; `visible = true` removes the flag. The flag key exists only
+while the player is hidden.
+
+Semantics:
+
+- **Separate from admin deactivation, which is authoritative.** A player can
+  always hide, but `visible = true` on a player with the `PlayerDeactivated`
+  flag fails with `PlayerDeactivated` (23); this includes a player with
+  erasure pending, since `begin_erasure` deactivates. Admin
+  `reactivate_player` does not clear `PlayerHidden`, so a player who hid
+  stays hidden until they un-hide themselves.
+- **Discovery only.** `get_player`, `get_player_summary`, `get_players` and
+  `get_player_by_wallet` still return the profile: on-chain reads are public
+  and cannot be gated per caller. The backend applies the per-requester rule
+  (see [`GET /api/players/:playerId`](#hidden-players-in-the-backend)).
+- **Still contactable.** `scout_access.pay_to_contact` does not consult the
+  flag: hiding removes the player from discovery but a scout who already knows
+  the `player_id` (for example from an earlier contact) can still pay to
+  contact them. Contact gating is owned by the player contact controls
+  (#2004), not by this flag.
+- **Erasure.** `deregister_player` removes `PlayerHidden`, so a later
+  registration starts visible.
+- Calls that do not change the stored flag return `Ok` without an event.
+
+Emits `profile_visibility_changed` when the flag changes.
+
+| | |
+|---|---|
+| **Auth** | Player wallet must sign |
+| **Errors** | `PlayerNotFound` · `PlayerDeactivated` · `NotInitialized` · `ContractPaused` |
+
+```bash
+stellar contract invoke --id $REGISTRATION_CONTRACT_ID --source player \
+  -- set_profile_visibility --player_id 1 --visible false
+```
+
+#### `is_profile_visible(player_id: u64) -> bool`
+
+`true` only when the player exists, has not hidden their profile, and is not
+admin-deactivated; this is exactly the set of players `filter_players` can
+return. Never errors: `false` for unknown or deregistered ids.
+
+#### `is_player_hidden(player_id: u64) -> bool`
+
+The raw player-controlled `PlayerHidden` flag, independent of admin
+deactivation. The indexer reconciler diffs it against `players.hidden`. Never
+errors: `false` for unknown or deregistered ids.
+
+##### Hidden players in the backend
+
+The indexer maps `profile_visibility_changed` to `players.hidden = NOT visible`
+(migration `020_player_hidden.sql`) and clears it on `player_deregistered`.
+`GET /api/players` excludes rows where `hidden` or `deactivated` is true.
+`GET /api/players/:playerId` returns a hidden player only to the player
+themselves, to admins, and to scouts with an existing `contact_records` row
+for that player; everyone else gets `404 player_not_found`.
+
+---
+
 #### `register_scout(wallet: Address, region: String) -> Result<u64, ScoutChainError>`
 
 Create a new scout profile. Returns the assigned `scout_id`.
@@ -286,13 +352,13 @@ Scouts start as unverified (`verified: false`); call `verify_scout` to promote.
 | | |
 |---|---|
 | **Auth** | `wallet` must sign |
-| **Errors** | `AlreadyRegistered` · `InvalidInput` (region >128 bytes) · `NotInitialized` · `ContractPaused` · `Overflow` |
+| **Errors** | `AlreadyRegistered` · `InvalidInput` (region not `AA` / `AA-XXX` after trim + upper-case, or raw input > 64 bytes) · `NotInitialized` · `ContractPaused` · `Overflow` |
 
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- register_scout \
   --wallet $SCOUT_ADDRESS \
-  --region '"West Africa"'
+  --region '"NG-LA"'
 ```
 
 ---
@@ -606,6 +672,8 @@ stellar contract invoke --id $REGISTRATION_CONTRACT_ID -- get_scout_count
 Scout discovery query. Returns up to 50 player profiles matching the given
 region, position, and minimum progress level.
 
+A non-empty `region` filter is canonicalised the same way as at registration (ISO 3166-1 alpha-2 country code, optionally followed by `-` and a 1–3 character alphanumeric ISO 3166-2 subdivision (e.g. `NG`, `NG-LA`); input is trimmed and upper-cased, and raw input must be ≤ 64 bytes); a malformed value returns `InvalidInput`. Pass `""` for no region filter.
+
 Uses the sharded composite `PlayersByLevelRegion` index as the entry point so
 only shards overlapping the requested page are read. Each shard holds at most
 64 player IDs, so per-call CPU cost is bounded by `limit` (≤ 50), not by bucket
@@ -648,7 +716,7 @@ Pagination:
 ```bash
 stellar contract invoke --id $REGISTRATION_CONTRACT_ID \
   -- filter_players \
-  --region '"West Africa"' \
+  --region '"NG-LA"' \
   --position '"Forward"' \
   --min_level '"Unverified"' \
   --offset 0 \
@@ -789,14 +857,14 @@ The signed message covers: `wallet || role(Player=0) || profile_data_hash || new
 | | |
 |---|---|
 | **Auth** | None (signature-based authorization) |
-| **Errors** | `NotInitialized` · `ContractPaused` · `InvalidInput` (bad signature, expired, wrong role, mismatched hash, or replayed nonce) · `PlayerNotFound` (if player already exists) · `AlreadyRegistered` |
+| **Errors** | `NotInitialized` · `ContractPaused` · `InvalidInput` (bad signature, expired, wrong role, mismatched hash, replayed nonce, or `ipfs_hashes` failing the `register_player` CID/duplicate rules) · `PlayerNotFound` (if player already exists) · `AlreadyRegistered` |
 
 ```bash
 stellar contract invoke --id $NEW_REGISTRATION_CONTRACT_ID \
   -- redeem_migration_player \
   --wallet $PLAYER_ADDRESS \
-  --vitals '{"age":20,"position":"Forward","region":"West Africa","nationality":"Ghana"}' \
-  --ipfs_hashes '["QmHighlightCID"]' \
+  --vitals '{"age":20,"position":"Forward","region":"NG-LA","nationality":"NG"}' \
+  --ipfs_hashes '["QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"]' \
   --level Unverified \
   --player_id 1 \
   --registered_at 1700000000 \
@@ -824,7 +892,7 @@ The signed message covers: `wallet || role(Scout=1) || region_hash || new_contra
 stellar contract invoke --id $NEW_REGISTRATION_CONTRACT_ID \
   -- redeem_migration_scout \
   --wallet $SCOUT_ADDRESS \
-  --region '"West Africa"' \
+  --region '"NG-LA"' \
   --scout_id 1 \
   --registered_at 1700000000 \
   --verified false \
@@ -873,6 +941,7 @@ registration is permitted; duplicate prevention is enforced per role only.
 | `scout_deregistered` | event_name, admin (Address) | (scout_id (u64), wallet (Address)) | Scout profile erased |
 | `player_deactivated` | event_name, admin (Address) | player_id (u64) | Player hidden from discovery |
 | `player_reactivated` | event_name, admin (Address) | player_id (u64) | Player restored to discovery |
+| `profile_visibility_changed` | event_name, wallet (Address) | player_id (u64), visible (bool) | Player hid (`visible = false`) or un-hid their profile from discovery |
 | `player_level_synced` | event_name, caller (Address) | player_id (u64) | Player level updated by progress contract |
 | `scout_verified` | event_name, admin (Address) | scout_id (u64) | Scout marked verified |
 | `scout_unverified` | event_name, wallet (Address) | scout_id (u64), admin (Address) | Scout verification revoked (`unverify_scout`) |
@@ -890,11 +959,13 @@ registration is permitted; duplicate prevention is enforced per role only.
 
 | Function | Auth | Description |
 |----------|------|-------------|
-| `admin_seed_player(wallet, vitals, ipfs_hashes, level, player_id, registered_at, updated_at) -> Result<u64, ScoutChainError>` | admin | Seed a historical player profile at a fixed `player_id` and timestamps during a migration window. |
+| `admin_seed_player(wallet, vitals, ipfs_hashes, level, player_id, registered_at, updated_at) -> Result<u64, ScoutChainError>` | admin | Seed a historical player profile at a fixed `player_id` and timestamps during a migration window. Seeded `ipfs_hashes` must pass the same CID and no-duplicate checks as `register_player`; legacy records with bad hashes fail with `InvalidInput` so the migration surfaces them instead of copying them. |
 | `admin_seed_scout(wallet, region, scout_id, registered_at, verified) -> Result<u64, ScoutChainError>` | admin | Seed a historical scout profile at a fixed `scout_id` during a migration window. |
-| `restore_player_record(player_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived player record and re-insert it into the filter indexes before it is permanently evicted. Errors `PlayerRecordEvicted` if the key is already gone. |
+| `restore_player_record(player_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived player record and re-insert it into the filter indexes before it is permanently evicted. Errors `PlayerRecordEvicted` if the key is already gone. Writes no profile content, so stored `ipfs_hashes` are not re-validated (a legacy record must stay restorable; fix its hashes afterwards with `update_profile`). |
 | `restore_scout_record(scout_id) -> Result<(), ScoutChainError>` | admin | Re-extend the TTL of an archived scout record before it is permanently evicted. Errors `ScoutRecordEvicted` if the key is already gone. |
 | `is_player_deactivated(player_id) -> bool` | none | Whether the player is currently soft-hidden from `filter_players` results. Never errors: returns `false` for unknown or deregistered ids. |
+| `is_player_hidden(player_id) -> bool` | none | Whether the player has hidden themselves via `set_profile_visibility`. Never errors. |
+| `is_profile_visible(player_id) -> bool` | none | Whether the player exists and is neither hidden nor deactivated (i.e. eligible for `filter_players`). Never errors. |
 | `get_player_status(player_id) -> Result<PlayerStatus, ScoutChainError>` | none | Combined existence / deactivation status for a player. |
 | `get_scout_status(scout_id) -> ScoutStatus` | none | Registration / verification status for a scout (`NotRegistered`, `Registered`, `Verified`). |
 
@@ -3472,7 +3543,7 @@ greater than zero; either function returns `InvalidInput` otherwise.
 | `pro_sub_stroops` | `i128` | stroops | > 0 | `3000000` (0.3 XLM) |
 | `elite_sub_stroops` | `i128` | stroops | > 0 | `7000000` (0.7 XLM) |
 | `sub_duration_secs` | `u64` | duration in seconds (not a Unix timestamp) | > 0 | `2592000` (30 days = 30 × 24 × 3600) |
-| `pro_contact_limit` | `u32` | count | > 0 | `10` (10 contacts/period) |
+| `pro_contact_limit` | `u32` | count | > 0 | `10` (10 contacts per 30-day quota bucket; buckets are epoch-aligned, not anniversary-aligned) |
 | `trial_offer_escrow_stroops` | `i128` | stroops | >= 0 (0 disables trial offers) | `500000` (0.05 XLM) |
 | `trial_offer_expiry_secs` | `u64` | duration in seconds | > 0 | `3600` (1 hour) |
 
@@ -3543,7 +3614,7 @@ for audit but `has_evidence_access` returns `false`.
 > **Historical Fee Configs & Auditability**
 > The `scout_access` contract stores the *current* `FeeConfig` on-chain (retrievable via `get_fee_config`) and a bounded on-chain trail of the **last 5 previous configs** (retrievable via `get_fee_config_history`). The history list is maintained oldest-first and is capped at 5 entries; when the cap is reached the oldest entry is evicted on the next `update_fee_config` call.
 >
-> This lightweight on-chain trail lets you read the immediately-previous fee configuration without depending on the off-chain indexer, making it suitable for quick audits or on-chain fee-change verification. For a *complete*, unbounded audit trail — including all historical fee rates for verifying that a contact fee or subscription payment matched the rate in effect at that time — replay the `fee_config_updated` event logs via the off-chain indexer's `fee_config_history` table (see [001_initial_schema.sql](migrations/001_initial_schema.sql#L135-L148)).
+> This lightweight on-chain trail lets you read the immediately-previous fee configuration without depending on the off-chain indexer, making it suitable for quick audits or on-chain fee-change verification. For a *complete*, unbounded audit trail — including all historical fee rates for verifying that a contact fee or subscription payment matched the rate in effect at that time — replay the `fee_config_updated` event logs via the off-chain indexer's `fee_config_history` table (see [`fee_config_history` in 001_initial_schema.sql](../migrations/001_initial_schema.sql)).
 
 ### Functions
 
@@ -3790,7 +3861,7 @@ decrease).
 
 > [!NOTE]
 > **Historical Fee Configs & Auditability**
-> Adjusting the fee config emits the `fee_config_updated` event containing both the old and new `FeeConfig` values and also pushes the previous config into the bounded on-chain history (last 5 entries, oldest-first, accessible via `get_fee_config_history`). For a complete unbounded audit trail, replay events into the indexer's `fee_config_history` table (see [001_initial_schema.sql](migrations/001_initial_schema.sql#L135-L148)).
+> Adjusting the fee config emits the `fee_config_updated` event containing both the old and new `FeeConfig` values and also pushes the previous config into the bounded on-chain history (last 5 entries, oldest-first, accessible via `get_fee_config_history`). For a complete unbounded audit trail, replay events into the indexer's `fee_config_history` table (see [`fee_config_history` in 001_initial_schema.sql](../migrations/001_initial_schema.sql)).
 >
 > **This call also emits a second, additive event: `fee_config_delay_bypassed`** — same `(old_config, new_config)` data shape as `fee_config_updated`, emitted in the same transaction — specifically so that indexers/auditors can distinguish "this fee change bypassed the 7-day delay via `update_fee_config`" from "this fee change went through `activate_fee_config` after the full delay," which otherwise emit an identical `fee_config_updated` event and are not otherwise distinguishable from the event stream alone. See [`docs/FEE_CONFIG_PROPOSAL_DESIGN.md`](FEE_CONFIG_PROPOSAL_DESIGN.md#fee_config_delay_bypassed-new-1055).
 
@@ -4084,16 +4155,38 @@ stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID -- cancel_fee_config_prop
 #### `withdraw_fees(to: Address) -> Result<i128, ScoutAccessError>`
 
 Transfer all accumulated platform fees to the given address. Returns the amount
-withdrawn in stroops.
+withdrawn in stroops. Equivalent to `withdraw_fees_amount` with the full balance.
 
 | | |
 |---|---|
 | **Auth** | Admin must sign |
-| **Errors** | `Unauthorized` · `InsufficientFee` (zero balance) |
+| **Errors** | `Unauthorized` · `NoFeesToWithdraw` (zero balance) · `InvalidInput` (`to` is the contract itself) |
+| **Event** | `fees_withdrawn` with `remaining = 0` |
 
 ```bash
 stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
   -- withdraw_fees --to $TREASURY_ADDRESS
+```
+
+---
+
+#### `withdraw_fees_amount(to: Address, amount: i128) -> Result<i128, ScoutAccessError>`
+
+Transfer exactly `amount` stroops of accumulated platform fees to `to`, leaving
+the rest in `AccumulatedFees`. Use it to pay an invoice, keep an operating
+buffer, or split fees between wallets without withdrawing everything. Returns
+`amount`. `AccumulatedFees` is decremented before the token transfer
+(checks-effects-interactions).
+
+| | |
+|---|---|
+| **Auth** | Admin must sign |
+| **Errors** | `Unauthorized` · `InvalidInput` (`amount <= 0`, or `to` is the contract itself) · `NoFeesToWithdraw` (`amount` > `AccumulatedFees`, including a zero balance) |
+| **Event** | `fees_withdrawn` with `amount` and `remaining` (the balance left after the withdrawal) |
+
+```bash
+stellar contract invoke --id $SCOUT_ACCESS_CONTRACT_ID \
+  -- withdraw_fees_amount --to $TREASURY_ADDRESS --amount 5000000
 ```
 
 ---
@@ -5376,8 +5469,22 @@ pub struct ContractHealth {
     /// Always `false` for contracts that have no `pay_to_contact` function
     /// (`registration`, `verification`, `progress`).
     pub pay_to_contact_paused: bool,
+    /// Whether the one-time migration window is open.
+    pub migration_window_open: bool,
 }
 ```
+
+Which fields are meaningful per contract (N/A fields are always `false`):
+
+| Field | registration | verification | progress | scout_access |
+|---|---|---|---|---|
+| `initialized` | Meaningful | Meaningful | Meaningful | Meaningful |
+| `paused` | Meaningful | Meaningful | Meaningful | Meaningful |
+| `pay_to_contact_paused` | N/A | N/A | N/A | Meaningful |
+| `migration_window_open` | N/A | Meaningful | Meaningful | Meaningful |
+
+`scripts/health-check.sh` only alerts when a field is `true` (or `initialized` is
+`false`), so N/A fields, which are always `false`, never alert.
 
 ### `PlayerVitals`
 
@@ -5385,8 +5492,8 @@ pub struct ContractHealth {
 pub struct PlayerVitals {
     pub age: u32,
     pub position: String,  // max 64 bytes
-    pub region: String,    // max 64 bytes
-    pub nationality: String, // max 64 bytes
+    pub region: String,    // assigned ISO 3166-1 alpha-2 + optional "-" + 1–3 char subdivision, e.g. "NG", "NG-LA" (trimmed, upper-cased; raw ≤ 64 bytes)
+    pub nationality: String, // assigned ISO 3166-1 alpha-2 code after trim + upper-case; raw ≤ 64 bytes
 }
 ```
 
@@ -5410,7 +5517,7 @@ pub struct PlayerProfile {
 pub struct ScoutProfile {
     pub scout_id: u64,
     pub wallet: Address,
-    pub region: String,   // max 128 bytes
+    pub region: String,   // ISO 3166-1 alpha-2 + optional "-" + 1–3 char subdivision, e.g. "NG", "NG-LA" (trimmed, upper-cased; raw ≤ 64 bytes)
     pub verified: bool,
     pub registered_at: u64, // Unix seconds
 }
@@ -5652,7 +5759,7 @@ pub struct TrialOffer {
 | 10 | `Unauthorized` | Wrong account for a privileged operation |
 | 11 | `Overflow` | Counter or fee arithmetic overflowed |
 | 12 | `ScoutNotFound` | Invalid `scout_id` |
-| 13 | `InvalidInput` | Field too long, bad hash count, or empty value |
+| 13 | `InvalidInput` | Field too long, bad hash count, invalid or duplicate content hash (CID), or empty value |
 | 14 | `PendingAdminNotSet` | `accept_admin` called without a pending proposal |
 | 15 | `PlayerCapReached` | Player registration cap reached — a hard stop, not retryable |
 | 16 | `RegistrationCooldown` | Caller registered again before the cooldown elapsed — retryable |
@@ -5662,6 +5769,7 @@ pub struct TrialOffer {
 | 20 | `ScoutCapReached` | `register_scout` / `admin_seed_scout` would exceed `MAX_SCOUTS` (10,000) live scouts — a hard stop (#1641) |
 | 21 | `InvalidPeerContract` | Wiring target failed the `contract_kind`/`version` handshake (#1610). |
 | 22 | `PlayerErased` | The player has been erased via `deregister_player`; all player-scoped writes are permanently blocked for this `player_id`. |
+| 23 | `PlayerDeactivated` | `set_profile_visibility(.., true)` on an admin-deactivated player (or one with erasure pending); admin deactivation is authoritative |
 
 ### `VerificationError` (verification contract)
 
@@ -5675,7 +5783,7 @@ pub struct TrialOffer {
 | 6 | `ValidatorInactive` | Validator has been revoked |
 | 7 | `ValidatorAlreadyRegistered` | Wallet already registered as validator |
 | 8 | `PlayerNotFound` | Invalid `player_id` |
-| 9 | `InvalidInput` | Bad evidence hash, credentials too long, or region too long |
+| 9 | `InvalidInput` | Bad evidence hash, credentials too long, or malformed region (not `AA` / `AA-XXX`) |
 | 10 | `ReasonTooLong` | Revocation reason exceeds 128 bytes |
 | 11 | `AlreadyConfigured` | `set_progress_contract` called twice |
 | 12 | `ProgressCallFailed` | Cross-contract `advance_level` failed |
@@ -5791,11 +5899,11 @@ pub struct TrialOffer {
 | 12 | `SubscriptionDowngradeNotAllowed` | Downgrade attempted while subscription active |
 | 14 | `ProgressCallFailed` | Cross-contract `advance_level` failed |
 | 15 | `InvalidInput` | Zero or negative fee field in `FeeConfig` |
-| 16 | `NoFeesToWithdraw` | No accumulated fees available to withdraw |
+| 16 | `NoFeesToWithdraw` | No accumulated fees available to withdraw, or `withdraw_fees_amount` asked for more than the accumulated balance |
 | 17 | `UpgradeTooSoon` | Subscribe called before minimum interval elapsed |
 | 18 | `ContactQuotaExceeded` | **DEPRECATED** — slot reserved; callers should use `ProContactLimitReached` (20) for the Pro-tier monthly contact limit condition |
 | 19 | `TrialOfferRateLimited` | Elite scout sent a trial offer to the same player within the cooldown window — the offer was already logged; retry after the cooldown expires |
-| 20 | `ProContactLimitReached` | Pro-tier scout has reached the `pro_contact_limit` contacts for the current subscription period (Elite scouts are exempt from this limit) |
+| 20 | `ProContactLimitReached` | Pro-tier scout has reached the `pro_contact_limit` contacts for the current 30-day quota bucket (`timestamp / (30 * 86400)`, aligned to the Unix epoch rather than the subscription start, so up to 2× the limit can be used across a bucket boundary) (Elite scouts are exempt from this limit) |
 | 21 | `PendingAdminNotSet` | `accept_admin` called before an admin transfer was proposed via `propose_admin` |
 | 22 | `TrialOfferAlreadyConfirmed` | `confirm_trial_offer` called twice for the same trial offer |
 | 23 | `TrialOfferExpired` | Legacy compatibility code; expiry confirmation now commits the refund and returns success |
@@ -5858,6 +5966,7 @@ All events follow the unified `(Symbol, actor)` topic schema introduced in #246.
 | `scout_deregistered` | event_name, admin (Address) | (scout_id (u64), wallet (Address)) | Admin erases a scout profile |
 | `player_deactivated` | event_name, admin (Address) | player_id (u64) | Admin soft-hides a player from filter results |
 | `player_reactivated` | event_name, admin (Address) | player_id (u64) | Admin restores a soft-hidden player to filter results |
+| `profile_visibility_changed` | event_name, wallet (Address) | player_id (u64), visible (bool) | Player hides (`visible = false`) or un-hides their own profile from `filter_players` (`set_profile_visibility`) |
 | `scout_verified` | event_name, wallet (Address) | scout_id (u64) | Admin verifies a scout |
 | `player_level_synced` | event_name, progress_contract (Address) | (player_id (u64), level (ProgressLevel)) | Progress contract syncs a player's level to the given level |
 | `admin_transfer_proposed` | event_name, old_admin (Address) | new_admin (Address) | Current admin proposes a replacement |
@@ -5981,7 +6090,7 @@ stellar contract invoke --id $VERIFICATION_CONTRACT_ID \
 | `trial_offer_logged` | event_name, scout (Address) | player_id (u64) | Elite scout records a trial offer |
 | `trial_offer_confirmed` | event_name, scout (Address) | player_id (u64), index (u32) | Player confirms a pending trial offer before its expiry window closes; escrow released |
 | `trial_offer_expired` | event_name, scout (Address) | player_id (u64), index (u32) | Trial offer confirmation window elapsed; escrowed fee refunded to scout |
-| `fees_withdrawn` | event_name, admin (Address) | to (Address), amount (i128), timestamp (u64) | Admin withdraws accumulated fees |
+| `fees_withdrawn` | event_name, admin (Address) | to (Address), amount (i128), remaining (i128), timestamp (u64) | Admin withdraws all (`withdraw_fees`) or part (`withdraw_fees_amount`) of the accumulated fees; `remaining` is the `AccumulatedFees` balance left afterwards |
 | `subscription_refunded` | event_name, scout (Address) | (admin (Address), amount (i128)) | Admin issues emergency refund to a scout |
 | `fee_config_updated` | event_name, admin (Address) | old_config (FeeConfig), new_config (FeeConfig) | Fee configuration changed (emitted by `update_fee_config`, `activate_fee_config`, and `propose_fee_config`'s immediate-decrease path) |
 | `fee_config_proposed` | event_name, admin (Address) | proposed_config (FeeConfig), proposed_at (u64) | Admin proposes a fee change via `propose_fee_config` — always emitted; also accompanied by `fee_config_updated` in the same transaction if the proposal was an immediate decrease |

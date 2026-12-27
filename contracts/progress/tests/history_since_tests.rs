@@ -32,10 +32,16 @@ fn setup() -> Harness {
     let vitals = PlayerVitals {
         age: 20,
         position: String::from_str(&env, "ST"),
-        region: String::from_str(&env, "EU"),
+        region: String::from_str(&env, "GB"),
         nationality: String::from_str(&env, "FR"),
     };
-    let hashes = Vec::from_array(&env, [String::from_str(&env, "bafytestcid")]);
+    let hashes = Vec::from_array(
+        &env,
+        [String::from_str(
+            &env,
+            "bafytestcidxaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )],
+    );
     let player_id = registration.register_player(&Address::generate(&env), &vitals, &hashes);
 
     Harness {

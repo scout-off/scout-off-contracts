@@ -705,3 +705,40 @@ fn test_seed_fee_config_history_then_update_maintains_cap() {
         prev = ts;
     }
 }
+
+// ── Fee-config history seeding respects FEE_CONFIG_HISTORY_CAP (Issue #2139) ──
+
+/// Mirrors the private `FEE_CONFIG_HISTORY_CAP` module constant.
+const FEE_CONFIG_HISTORY_CAP: u32 = 5;
+
+fn fee_history(env: &Env, n: u32) -> soroban_sdk::Vec<FeeConfigHistoryEntry> {
+    let mut v = soroban_sdk::Vec::new(env);
+    for i in 0..n {
+        v.push_back(FeeConfigHistoryEntry {
+            config: make_fee_config(),
+            updated_at: 1_699_000_000 + i as u64,
+        });
+    }
+    v
+}
+
+#[test]
+fn test_seed_fee_config_history_cap_boundary() {
+    let (env, client, _admin) = setup();
+    client.open_migration_window();
+
+    let over = fee_history(&env, FEE_CONFIG_HISTORY_CAP + 1);
+    assert_eq!(
+        client.try_admin_seed_fee_config(&make_fee_config(), &over),
+        Err(Ok(ScoutAccessError::InvalidInput))
+    );
+    assert_eq!(
+        client.try_admin_seed_fee_config_history(&over),
+        Err(Ok(ScoutAccessError::InvalidInput))
+    );
+
+    let at_cap = fee_history(&env, FEE_CONFIG_HISTORY_CAP);
+    client.admin_seed_fee_config(&make_fee_config(), &at_cap);
+    client.admin_seed_fee_config_history(&at_cap);
+    assert_eq!(client.get_fee_config_history(), at_cap);
+}

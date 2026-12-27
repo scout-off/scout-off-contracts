@@ -1,3 +1,4 @@
+import { Request } from "express";
 import client, { collectDefaultMetrics, register } from "prom-client";
 
 // Collect default process metrics (CPU, memory, event loop lag, etc.)
@@ -65,30 +66,14 @@ export const dbQueryDuration = new client.Histogram({
 });
 
 /**
- * Generate a route label from a request URL, using templates for parameters.
- * Examples:
- *   /auth -> /auth
- *   /api/tokens/me -> /api/tokens/me
- *   /api/admin/tokens/revoke -> /api/admin/tokens/revoke
+ * Route label for HTTP metrics: the Express route template that handled the
+ * request (e.g. `/api/players/:playerId`), never the concrete URL, so account
+ * ids, player ids and scanner paths cannot create unbounded label values.
+ * Requests that matched no route are grouped under `unmatched`.
  */
-export function getRouteLabel(path: string): string {
-  // Remove query parameters
-  const basePath = path.split("?")[0];
-
-  // Template common patterns
-  const templates: Array<[RegExp, string]> = [
-    [/\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/g, ":uuid"],
-    [/\b[a-f0-9]{64}\b/g, ":hash"], // 64-char hex (e.g., transaction hashes)
-    [/\b[a-f0-9]{56}\b/g, ":account"], // 56-char base58 (e.g., Stellar addresses)
-    [/\b\d+\b/g, ":id"],
-  ];
-
-  let result = basePath;
-  for (const [pattern, replacement] of templates) {
-    result = result.replace(pattern, replacement);
-  }
-
-  return result;
+export function routeLabel(req: Request): string {
+  const route = (req as Request & { route?: { path?: unknown } }).route;
+  return typeof route?.path === "string" ? `${req.baseUrl}${route.path}` : "unmatched";
 }
 
 // Export the metrics registry for the metrics endpoint

@@ -1,21 +1,18 @@
-use scoutchain_progress::{ProgressContract, ProgressContractClient};
-use scoutchain_registration::{RegistrationContract, RegistrationContractClient};
 use scoutchain_scout_access::{FeeConfig, ScoutAccessContract, ScoutAccessContractClient};
-use scoutchain_verification::{VerificationContract, VerificationContractClient};
 use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
-#[test]
-fn test_all_contracts_version_consistency() {
-    let env = Env::default();
+/// Current workspace version documented in docs/VERSIONING.md (no `v` prefix).
+/// Update this literal in all four contracts' tests/version_consistency.rs files
+/// together with Cargo.toml, docs/VERSIONING.md and CHANGELOG.md.
+const DOCUMENTED_VERSION: &str = "2.0.0";
 
-    // Deploy all four contracts
+#[test]
+fn test_version_consistency() {
+    let env = Env::default();
     let admin = Address::generate(&env);
     let xlm = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
-    let reg_id = env.register(RegistrationContract, (admin.clone(),));
-    let ver_id = env.register(VerificationContract, (admin.clone(),));
-    let prog_id = env.register(ProgressContract, (admin.clone(),));
     let sa_id = env.register(
         ScoutAccessContract,
         (
@@ -33,41 +30,19 @@ fn test_all_contracts_version_consistency() {
             },
         ),
     );
-
-    let reg_client = RegistrationContractClient::new(&env, &reg_id);
-    let ver_client = VerificationContractClient::new(&env, &ver_id);
-    let prog_client = ProgressContractClient::new(&env, &prog_id);
     let sa_client = ScoutAccessContractClient::new(&env, &sa_id);
 
-    // Call version() on each contract
-    let reg_ver = reg_client.version();
-    let ver_ver = ver_client.version();
-    let prog_ver = prog_client.version();
-    let sa_ver = sa_client.version();
+    let version = sa_client.version();
 
-    // Expected workspace version from CARGO_PKG_VERSION at compile time
-    let expected_ver = String::from_str(&env, env!("CARGO_PKG_VERSION"));
-
-    // Assert all four contracts report the exact same version string
     assert_eq!(
-        reg_ver, ver_ver,
-        "Registration and Verification contract versions differ"
+        version,
+        String::from_str(&env, DOCUMENTED_VERSION),
+        "scout_access version() does not match the version documented in docs/VERSIONING.md / CHANGELOG.md"
     );
     assert_eq!(
-        ver_ver, prog_ver,
-        "Verification and Progress contract versions differ"
+        version,
+        String::from_str(&env, env!("CARGO_PKG_VERSION")),
+        "scout_access version() does not match workspace CARGO_PKG_VERSION"
     );
-    assert_eq!(
-        prog_ver, sa_ver,
-        "Progress and ScoutAccess contract versions differ"
-    );
-
-    // Assert each contract matches the workspace Cargo.toml version
-    assert_eq!(
-        reg_ver, expected_ver,
-        "Contract version does not match workspace CARGO_PKG_VERSION"
-    );
-
-    // Assert non-empty
-    assert!(!reg_ver.is_empty(), "Contract version string is empty");
+    assert!(!version.is_empty(), "version string is empty");
 }

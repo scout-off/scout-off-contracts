@@ -27,7 +27,8 @@ pub use types::{MigrationAuthorization, MigrationRole, PlayerStatus, ScoutStatus
 pub use types::PlayerVitals;
 
 use scoutchain_shared_types::{
-    read_wiring_link, require_admin, safe_math::safe_add_u64, sharded_index, write_wiring_link,
+    read_wiring_link, require_admin, safe_math::safe_add_u64, sharded_index, validate_cid,
+    write_wiring_link,
     MAX_REG_COOLDOWN_SECS,
 };
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
@@ -68,11 +69,9 @@ mod scout_access_contract {
     }
 }
 
-// Bounded well below the Stellar ledger key size limit (250 bytes): the
-// `PlayersByLevelRegion(level, region)` composite index embeds this string
-// directly in a persistent ledger key, so a region anywhere near 128 bytes
-// can push that key past the network limit and make registration fail.
-const MAX_REGION_LEN: u32 = 100;
+/// Pre-canonicalisation byte bound shared by position, region and nationality.
+/// Canonical regions are at most 6 bytes, which keeps the
+/// `PlayersByLevelRegion(level, region)` ledger key well under network limits.
 const MAX_STRING_LEN: u32 = 64;
 const MAX_IPFS_HASHES: u32 = 10;
 const MAX_BATCH_SIZE: u32 = 20;
@@ -179,6 +178,9 @@ fn canonicalize_region(env: &Env, region: &String) -> Result<String, ScoutChainE
     if !bytes[0].is_ascii_uppercase() || !bytes[1].is_ascii_uppercase() {
         return Err(ScoutChainError::InvalidInput);
     }
+    if !types::is_valid_alpha2(&[bytes[0], bytes[1]]) {
+        return Err(ScoutChainError::InvalidInput);
+    }
 
     // If there's a subdivision, it must start with '-' and have 1-3 alphanumeric chars
     if bytes.len() > 2 {
@@ -227,7 +229,7 @@ fn canonicalize_position(env: &Env, position: &String) -> Result<String, ScoutCh
 /// Canonicalize a nationality string to ISO 3166-1 alpha-2.
 /// - Trims whitespace
 /// - Uppercases the string
-/// - Validates exactly 2 uppercase letters
+/// - Validates an assigned ISO 3166-1 alpha-2 code
 fn canonicalize_nationality(env: &Env, nationality: &String) -> Result<String, ScoutChainError> {
     let mut buf = [0u8; MAX_STRING_LEN as usize];
     let (start, end) = trim_upper_into(nationality, &mut buf)?;
@@ -237,6 +239,9 @@ fn canonicalize_nationality(env: &Env, nationality: &String) -> Result<String, S
     }
 
     if !bytes[0].is_ascii_uppercase() || !bytes[1].is_ascii_uppercase() {
+        return Err(ScoutChainError::InvalidInput);
+    }
+    if !types::is_valid_alpha2(&[bytes[0], bytes[1]]) {
         return Err(ScoutChainError::InvalidInput);
     }
 
@@ -620,7 +625,7 @@ impl RegistrationContract {
 
         // Validate vitals string lengths (pre-canonicalization bounds)
         if vitals.position.len() > MAX_STRING_LEN
-            || vitals.region.len() > MAX_REGION_LEN
+            || vitals.region.len() > MAX_STRING_LEN
             || vitals.nationality.len() > MAX_STRING_LEN
         {
             return Err(ScoutChainError::InvalidInput);
@@ -636,10 +641,8 @@ impl RegistrationContract {
             return Err(ScoutChainError::InvalidInput);
         }
 
-        // Validate ipfs_hashes: non-empty and at most MAX_IPFS_HASHES
-        if ipfs_hashes.is_empty() || ipfs_hashes.len() > MAX_IPFS_HASHES {
-            return Err(ScoutChainError::InvalidInput);
-        }
+        // Validate ipfs_hashes: count bounds, CID syntax, no duplicates.
+        Self::validate_content_hashes(&ipfs_hashes)?;
 
         let player_id = Self::next_player_id(&env)?;
         let now = env.ledger().timestamp();
@@ -712,6 +715,11 @@ impl RegistrationContract {
     }
 
     /// Update a player's IPFS content hashes (player auth required).
+    ///
+    /// `ipfs_hashes` replaces the stored list and is subject to the same rules
+    /// as `register_player`: 1..=10 entries, each a valid CID (see
+    /// `scoutchain_shared_types::validate_cid`), no duplicates. Any violation
+    /// returns `InvalidInput` and leaves the stored profile unchanged.
     pub fn update_profile(
         env: Env,
         player_id: u64,
@@ -721,14 +729,19 @@ impl RegistrationContract {
         Self::require_initialized(&env)?;
         let mut profile = Self::load_stored_player(&env, player_id)?;
         profile.wallet.require_auth();
-        if ipfs_hashes.is_empty() || ipfs_hashes.len() > MAX_IPFS_HASHES {
-            return Err(ScoutChainError::InvalidInput);
-        }
+        Self::validate_content_hashes(&ipfs_hashes)?;
         profile.ipfs_hashes = ipfs_hashes;
         profile.updated_at = env.ledger().timestamp();
         env.storage()
             .persistent()
             .set(&DataKey::Player(player_id), &profile);
+        // Bump the Player entry explicitly after the write rather than relying
+        // on the read-side extension in `load_stored_player`.
+        env.storage().persistent().extend_ttl(
+            &DataKey::Player(player_id),
+            PERSISTENT_TTL_MIN,
+            PERSISTENT_TTL_MAX,
+        );
         events::profile_updated(&env, player_id, &profile.wallet);
         Ok(())
     }
@@ -801,6 +814,10 @@ impl RegistrationContract {
         env.storage()
             .persistent()
             .remove(&DataKey::ErasurePending(player_id));
+        // Remove the player's self-service hidden flag if present.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PlayerHidden(player_id));
 
         // Remove from player index
         let mut player_ids: Vec<u64> = env
@@ -963,6 +980,86 @@ impl RegistrationContract {
         Ok(())
     }
 
+    /// Player-controlled discovery visibility (player auth required).
+    ///
+    /// `visible = false` sets the `PlayerHidden(player_id)` flag, which makes
+    /// `filter_players` skip the player; `visible = true` removes it. The flag
+    /// key exists only while the player is hidden.
+    ///
+    /// This is separate from the admin-owned `PlayerDeactivated` flag, and
+    /// admin deactivation is authoritative: hiding is always allowed, but
+    /// `visible = true` on a deactivated player fails with `PlayerDeactivated`
+    /// (this also covers a player with erasure pending, since `begin_erasure`
+    /// deactivates). Calls that do not change the stored flag return `Ok`
+    /// without emitting an event.
+    ///
+    /// Hiding is a discovery control only: `get_player` and the other
+    /// direct-by-id getters still return the profile (on-chain reads cannot be
+    /// gated per caller), and scouts can still `pay_to_contact` the player.
+    pub fn set_profile_visibility(
+        env: Env,
+        player_id: u64,
+        visible: bool,
+    ) -> Result<(), ScoutChainError> {
+        Self::require_not_paused(&env)?;
+        Self::require_initialized(&env)?;
+        let profile = Self::load_stored_player(&env, player_id)?;
+        profile.wallet.require_auth();
+
+        let key = DataKey::PlayerHidden(player_id);
+        let currently_hidden = env.storage().persistent().has(&key);
+        if visible {
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::PlayerDeactivated(player_id))
+            {
+                return Err(ScoutChainError::PlayerDeactivated);
+            }
+            if !currently_hidden {
+                return Ok(());
+            }
+            env.storage().persistent().remove(&key);
+        } else {
+            if currently_hidden {
+                return Ok(());
+            }
+            env.storage().persistent().set(&key, &true);
+            // Keep the flag alive as long as the profile so a hidden player
+            // does not silently reappear in discovery when the flag archives.
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_MIN, PERSISTENT_TTL_MAX);
+        }
+        events::profile_visibility_changed(&env, player_id, &profile.wallet, visible);
+        Ok(())
+    }
+
+    /// Whether the player is currently discoverable through `filter_players`:
+    /// `true` only when the profile exists, the player has not hidden it, and
+    /// the admin has not deactivated it. Never errors: returns `false` for
+    /// unknown or deregistered ids.
+    ///
+    /// Use `is_player_hidden` / `is_player_deactivated` to tell which flag is
+    /// responsible.
+    pub fn is_profile_visible(env: Env, player_id: u64) -> bool {
+        let storage = env.storage().persistent();
+        storage.has(&DataKey::Player(player_id))
+            && !storage.has(&DataKey::PlayerHidden(player_id))
+            && !storage
+                .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
+                .unwrap_or(false)
+    }
+
+    /// Raw player-controlled hidden flag (`PlayerHidden`), independent of
+    /// admin deactivation. Used by the indexer and reconciler to mirror
+    /// `players.hidden`. Returns `false` for unknown or deregistered ids.
+    pub fn is_player_hidden(env: Env, player_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::PlayerHidden(player_id))
+    }
+
     /// Deactivate a scout (admin only).
     ///
     /// Sets a `ScoutDeactivated(scout_id)` flag that causes `get_scout_status`
@@ -1110,6 +1207,11 @@ impl RegistrationContract {
     }
 
     /// Seed a player profile directly using admin authority.
+    ///
+    /// Seeded legacy data is held to the same content-hash policy as
+    /// `register_player`: every entry in `ipfs_hashes` must be a valid CID and
+    /// the list must be free of duplicates, otherwise `InvalidInput` is
+    /// returned so a migration surfaces bad source data instead of copying it.
     #[allow(clippy::too_many_arguments)]
     pub fn admin_seed_player(
         env: Env,
@@ -1147,9 +1249,7 @@ impl RegistrationContract {
         if vitals.age > MAX_PLAYER_AGE {
             return Err(ScoutChainError::InvalidInput);
         }
-        if ipfs_hashes.is_empty() || ipfs_hashes.len() > MAX_IPFS_HASHES {
-            return Err(ScoutChainError::InvalidInput);
-        }
+        Self::validate_content_hashes(&ipfs_hashes)?;
 
         let stored = StoredPlayerProfile {
             player_id,
@@ -1331,6 +1431,11 @@ impl RegistrationContract {
         )) {
             return Err(ScoutChainError::InvalidInput);
         }
+
+        // Reject malformed or duplicate content hashes before signature
+        // verification so a ticket carrying bad legacy data fails with a typed
+        // error (admin_seed_player re-checks this as well).
+        Self::validate_content_hashes(&ipfs_hashes)?;
 
         // Canonicalize vitals before hashing and storing
         let canon_position = canonicalize_position(&env, &vitals.position)?;
@@ -1580,6 +1685,12 @@ impl RegistrationContract {
     ///
     /// Admin-only. Returns `PlayerRecordEvicted` if the entry has already been
     /// fully evicted (key absent) and is no longer recoverable.
+    ///
+    /// This entrypoint only extends the TTL of the existing entry; it writes no
+    /// content, so it deliberately does **not** re-validate `ipfs_hashes`.
+    /// Refusing to restore a record because of pre-validation legacy hashes
+    /// would let it age into permanent eviction. Such a record can be
+    /// corrected afterwards via `update_profile`.
     pub fn restore_player_record(env: Env, player_id: u64) -> Result<(), ScoutChainError> {
         let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
         let _profile: StoredPlayerProfile = env
@@ -1946,6 +2057,11 @@ impl RegistrationContract {
             .unwrap_or(0u64)
     }
 
+    /// Returns the contract health status.
+    ///
+    /// Meaningful fields: `initialized`, `paused`.
+    /// N/A fields: `pay_to_contact_paused` and `migration_window_open` are always
+    /// `false` here; registration has no pay-to-contact breaker and no migration window.
     pub fn health(env: Env) -> ContractHealth {
         let initialized = env
             .storage()
@@ -1973,10 +2089,12 @@ impl RegistrationContract {
     ///   `next_cursor` value as `offset` to fetch the next page.
     ///   `next_cursor` = 0 in the response means no further results.
     /// - `limit` is clamped to 1..=50 internally.
-    /// - Deactivated players (those with a `PlayerDeactivated` flag) are excluded
-    ///   from results. Their profiles are still accessible via `get_player`.
+    /// - Deactivated players (`PlayerDeactivated`, admin-owned) and players who
+    ///   hid themselves (`PlayerHidden`, see `set_profile_visibility`) are
+    ///   excluded from results. Their profiles are still accessible via
+    ///   `get_player`.
     ///
-    /// `offset` is a count of eligible (non-deactivated, filter-matching)
+    /// `offset` is a count of eligible (non-deactivated, non-hidden, filter-matching)
     /// entries to skip, NOT a player_id.  `next_cursor` is the count of
     /// eligible entries processed across all pages so far, so passing it
     /// back as `offset` on the next call correctly resumes from where
@@ -2105,13 +2223,9 @@ impl RegistrationContract {
                 .unwrap_or_else(|| Vec::new(&env));
 
             for player_id in all_ids.iter() {
-                // Skip deactivated players entirely (don't count toward offset).
-                if env
-                    .storage()
-                    .persistent()
-                    .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
-                    .unwrap_or(false)
-                {
+                // Skip deactivated and self-hidden players entirely
+                // (don't count toward offset).
+                if Self::is_excluded_from_discovery(&env, player_id) {
                     continue;
                 }
                 if let Ok(profile) = Self::load_player(&env, player_id) {
@@ -2167,6 +2281,16 @@ impl RegistrationContract {
         Ok(())
     }
 
+    /// `true` when `filter_players` must skip the player: either the admin
+    /// deactivated it or the player hid it.
+    fn is_excluded_from_discovery(env: &Env, player_id: u64) -> bool {
+        let storage = env.storage().persistent();
+        storage.has(&DataKey::PlayerHidden(player_id))
+            || storage
+                .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
+                .unwrap_or(false)
+    }
+
     fn require_not_paused(env: &Env) -> Result<(), ScoutChainError> {
         if env
             .storage()
@@ -2207,6 +2331,31 @@ impl RegistrationContract {
                 safe_add_u64(last_sent, cooldown_secs).map_err(|_| ScoutChainError::Overflow)?;
             if now < next_allowed {
                 return Err(ScoutChainError::RegistrationCooldown);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a player's content-hash list: 1..=`MAX_IPFS_HASHES` entries,
+    /// each a syntactically valid IPFS CID (`validate_cid`: CIDv0 `Qm…` or
+    /// CIDv1 base32 `baf…`), with no duplicate entries.
+    ///
+    /// Empty strings, whitespace, oversized blobs and arbitrary URLs all fail
+    /// `validate_cid`. Every failure maps to `InvalidInput`.
+    fn validate_content_hashes(hashes: &Vec<String>) -> Result<(), ScoutChainError> {
+        let len = hashes.len();
+        if len == 0 || len > MAX_IPFS_HASHES {
+            return Err(ScoutChainError::InvalidInput);
+        }
+        for i in 0..len {
+            let hash = hashes.get_unchecked(i);
+            validate_cid(&hash).map_err(|_| ScoutChainError::InvalidInput)?;
+            // Bounded by MAX_IPFS_HASHES, so the quadratic scan is at most 45
+            // comparisons.
+            for j in 0..i {
+                if hashes.get_unchecked(j) == hash {
+                    return Err(ScoutChainError::InvalidInput);
+                }
             }
         }
         Ok(())
@@ -2471,7 +2620,10 @@ mod tests {
             l.max_entry_ttl = PERSISTENT_TTL_MAX + 1;
         });
         let wallet = Address::generate(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmRestorePlayer")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmRestorePLayerx111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &dummy_vitals(&env), &hashes);
         env.ledger().with_mut(|l| l.sequence_number = 4_100);
         let key = DataKey::Player(player_id);
@@ -2508,7 +2660,10 @@ mod tests {
     fn test_restore_player_record_rejects_non_admin() {
         let env = setup_env();
         let client = deploy(&env, &Address::generate(&env));
-        let hashes = vec![&env, String::from_str(&env, "QmRestoreAuth")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmRestoreAuthx11111111111111111111111111111111"),
+        ];
         let id = client.register_player(&Address::generate(&env), &dummy_vitals(&env), &hashes);
         env.mock_auths(&[]);
         assert!(client.try_restore_player_record(&id).is_err());
@@ -2539,6 +2694,18 @@ mod tests {
         let env = setup_env();
         let client = deploy(&env, &Address::generate(&env));
         (env, client)
+    }
+
+    /// `n` distinct, syntactically valid CIDv0 strings (n <= 58).
+    fn distinct_cids(env: &Env, n: u32) -> soroban_sdk::Vec<String> {
+        const B58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut out = soroban_sdk::Vec::new(env);
+        for i in 0..n {
+            let mut buf = *b"QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbd1";
+            buf[45] = B58[i as usize];
+            out.push_back(String::from_bytes(env, &buf));
+        }
+        out
     }
 
     fn dummy_vitals(env: &Env) -> PlayerVitals {
@@ -2762,7 +2929,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes: soroban_sdk::Vec<String> = vec![&env, String::from_str(&env, "QmTest123")];
+        let hashes: soroban_sdk::Vec<String> = vec![
+            &env,
+            String::from_str(&env, "QmTest123x111111111111111111111111111111111111"),
+        ];
 
         let player_id = client.register_player(&wallet, &vitals, &hashes);
         assert_eq!(player_id, 1);
@@ -2780,7 +2950,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes: soroban_sdk::Vec<String> = vec![&env, String::from_str(&env, "QmTest123")];
+        let hashes: soroban_sdk::Vec<String> = vec![
+            &env,
+            String::from_str(&env, "QmTest123x111111111111111111111111111111111111"),
+        ];
 
         let player_id = client.register_player(&wallet, &vitals, &hashes);
         let profile = client.get_player(&player_id);
@@ -2811,7 +2984,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes: soroban_sdk::Vec<String> = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes: soroban_sdk::Vec<String> = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         client.register_player(&wallet, &vitals, &hashes);
         // second call should panic with AlreadyRegistered
@@ -2852,7 +3028,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         client.register_player(&wallet, &vitals, &hashes);
     }
 
@@ -2874,7 +3053,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(
@@ -2899,7 +3081,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         assert_eq!(
             client.try_register_player(&wallet, &vitals, &hashes),
             Err(Ok(ScoutChainError::InvalidInput))
@@ -2924,7 +3109,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::InvalidInput)));
     }
@@ -2943,7 +3131,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::InvalidInput)));
     }
@@ -2962,7 +3153,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert!(
             result.is_ok(),
@@ -2988,7 +3182,10 @@ mod tests {
             region: String::from_str(&env, "ke-30"),
             nationality: String::from_str(&env, " ke"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmBoundaryTest2")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmBoundaryTest2x111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         let profile = client.get_player(&player_id);
@@ -3005,7 +3202,7 @@ mod tests {
         let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
-        // 129 bytes — beyond MAX_REGION_LEN (100)
+        // 129 bytes — beyond MAX_STRING_LEN (64)
         let long = String::from_str(&env, &"A".repeat(129));
         let vitals = PlayerVitals {
             age: 20,
@@ -3013,30 +3210,60 @@ mod tests {
             region: long,
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         client.register_player(&wallet, &vitals, &hashes);
     }
 
     // -------------------------------------------------------------------------
-    // Issue #415: MAX_REGION_LEN (100) boundary tests for register_player
+    // Issue #415 / #2137: MAX_STRING_LEN (64) region boundary tests
     // -------------------------------------------------------------------------
 
-    /// A 101-byte region string must be rejected with InvalidInput.
+    /// A 64-byte region that trims to a valid code is accepted.
     #[test]
-    fn test_register_player_region_101_bytes_returns_invalid_input() {
+    fn test_register_player_region_64_bytes_accepted() {
         let env = setup_env();
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
-        let region_101 = String::from_str(&env, &"A".repeat(101));
+        let padded = format!("{}NG", " ".repeat(62));
         let vitals = PlayerVitals {
             age: 20,
             position: String::from_str(&env, "ST"),
-            region: region_101,
+            region: String::from_str(&env, &padded),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
+        assert!(client
+            .try_register_player(&wallet, &vitals, &hashes)
+            .is_ok());
+    }
+
+    /// A 65-byte region string must be rejected with InvalidInput.
+    #[test]
+    fn test_register_player_region_65_bytes_returns_invalid_input() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+
+        let wallet = Address::generate(&env);
+        let region_65 = String::from_str(&env, &format!("{}NG", " ".repeat(63)));
+        let vitals = PlayerVitals {
+            age: 20,
+            position: String::from_str(&env, "ST"),
+            region: region_65,
+            nationality: String::from_str(&env, "GH"),
+        };
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::InvalidInput)));
@@ -3056,7 +3283,10 @@ mod tests {
             region: String::from_str(&env, &"A".repeat(100)),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         assert_eq!(
             client.try_register_player(&wallet, &vitals, &hashes),
             Err(Ok(ScoutChainError::InvalidInput))
@@ -3078,7 +3308,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: long,
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         client.register_player(&wallet, &vitals, &hashes);
     }
 
@@ -3107,20 +3340,7 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let h = String::from_str(&env, "QmHash");
-        let hashes = vec![
-            &env,
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-        ];
+        let hashes = distinct_cids(&env, 10);
 
         let player_id = client.register_player(&wallet, &vitals, &hashes);
         assert_eq!(player_id, 1);
@@ -3137,21 +3357,7 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let h = String::from_str(&env, "QmHash");
-        let hashes = vec![
-            &env,
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-        ];
+        let hashes = distinct_cids(&env, 11);
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::InvalidInput)));
@@ -3166,21 +3372,7 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let h = String::from_str(&env, "QmHash");
-        let hashes = vec![
-            &env,
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-        ];
+        let hashes = distinct_cids(&env, 11);
         client.register_player(&wallet, &vitals, &hashes);
     }
 
@@ -3193,7 +3385,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         let empty: soroban_sdk::Vec<String> = vec![&env];
@@ -3208,24 +3403,13 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let initial_hashes = vec![&env, String::from_str(&env, "QmInitial")];
+        let initial_hashes = vec![
+            &env,
+            String::from_str(&env, "QminitiaLx111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &initial_hashes);
 
-        let h = String::from_str(&env, "QmHash");
-        let too_many = vec![
-            &env,
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-            h.clone(),
-        ];
+        let too_many = distinct_cids(&env, 11);
         let rejected = client.try_update_profile(&player_id, &too_many);
         assert_eq!(rejected, Err(Ok(ScoutChainError::InvalidInput)));
 
@@ -3233,21 +3417,21 @@ mod tests {
         assert_eq!(profile_after_rejection.ipfs_hashes.len(), 1);
         assert_eq!(
             profile_after_rejection.ipfs_hashes.get(0).unwrap(),
-            String::from_str(&env, "QmInitial")
+            String::from_str(&env, "QminitiaLx111111111111111111111111111111111111")
         );
 
         let valid_ten = vec![
             &env,
-            String::from_str(&env, "QmUpdated1"),
-            String::from_str(&env, "QmUpdated2"),
-            String::from_str(&env, "QmUpdated3"),
-            String::from_str(&env, "QmUpdated4"),
-            String::from_str(&env, "QmUpdated5"),
-            String::from_str(&env, "QmUpdated6"),
-            String::from_str(&env, "QmUpdated7"),
-            String::from_str(&env, "QmUpdated8"),
-            String::from_str(&env, "QmUpdated9"),
-            String::from_str(&env, "QmUpdated10"),
+            String::from_str(&env, "QmUpdated1x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated2x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated3x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated4x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated5x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated6x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated7x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated8x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated9x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated1ox1111111111111111111111111111111111"),
         ];
         client.update_profile(&player_id, &valid_ten);
 
@@ -3255,7 +3439,7 @@ mod tests {
         assert_eq!(profile_after_update.ipfs_hashes.len(), 10);
         assert_eq!(
             profile_after_update.ipfs_hashes.get(0).unwrap(),
-            String::from_str(&env, "QmUpdated1")
+            String::from_str(&env, "QmUpdated1x11111111111111111111111111111111111")
         );
     }
 
@@ -3267,18 +3451,243 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmOld")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmoLdx1111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         let new_hashes = vec![
             &env,
-            String::from_str(&env, "QmNew1"),
-            String::from_str(&env, "QmNew2"),
+            String::from_str(&env, "QmNew1x111111111111111111111111111111111111111"),
+            String::from_str(&env, "QmNew2x111111111111111111111111111111111111111"),
         ];
         client.update_profile(&player_id, &new_hashes);
 
         let profile = client.get_player(&player_id);
         assert_eq!(profile.ipfs_hashes.len(), 2);
+    }
+
+    // -------------------------------------------------------------------------
+    // Content-hash validation: every ipfs_hashes entry must pass validate_cid
+    // and the list must be free of duplicates (register / update / seed /
+    // migration redeem). All violations map to InvalidInput (13).
+    // -------------------------------------------------------------------------
+
+    const VALID_CID_V0: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const VALID_CID_V0_B: &str = "QmRhbYsqpiYgUY9KfNCcbfopHPbLnWSVKBpDNs37aZ3kVC";
+    const VALID_CID_V1: &str = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+    const VALID_CID_V1_RAW: &str = "bafkreidgvpkjawlxz6sffxzwgooowe5yt7i6wsyg236mfoks77nywkptdq";
+
+    /// Invalid content-hash inputs: empty, whitespace (leading, trailing and
+    /// embedded), wrong prefix, wrong length, URLs, uppercase CIDv1, and an
+    /// oversized blob.
+    fn invalid_content_hashes(env: &Env) -> soroban_sdk::Vec<String> {
+        let blob = std::string::String::from("Qm") + &"a".repeat(10_240);
+        let mut out = soroban_sdk::Vec::new(env);
+        for s in [
+            "",
+            " ",
+            "\t",
+            " QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+            "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG ",
+            "QmYwAPJzv5CZsnA625s3Xf2nem YgPpHdWEz79ojWnPbdG",
+            "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG\n",
+            "QmTest",
+            "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbd0",
+            "javascript:alert(1)",
+            "https://example.com/reel.mp4",
+            "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG",
+            "BAFYBEIGDYRZT5SFP7UDM7HU76UH7Y26NF3EFUYLQABF3OCLGTQY55FBZDI",
+            "bafytestcid",
+            blob.as_str(),
+        ] {
+            out.push_back(String::from_str(env, s));
+        }
+        out
+    }
+
+    #[test]
+    fn test_register_player_accepts_cid_v0_and_v1() {
+        let (env, client) = setup();
+        let hashes = vec![
+            &env,
+            String::from_str(&env, VALID_CID_V0),
+            String::from_str(&env, VALID_CID_V1),
+            String::from_str(&env, VALID_CID_V1_RAW),
+        ];
+        let player_id =
+            client.register_player(&Address::generate(&env), &dummy_vitals(&env), &hashes);
+        assert_eq!(client.get_player(&player_id).ipfs_hashes, hashes);
+    }
+
+    #[test]
+    fn test_register_player_rejects_invalid_content_hashes() {
+        let (env, client) = setup();
+        for bad in invalid_content_hashes(&env).iter() {
+            // Alone, and alongside a valid CID so a single bad entry is caught.
+            for hashes in [
+                vec![&env, bad.clone()],
+                vec![&env, String::from_str(&env, VALID_CID_V0), bad.clone()],
+            ] {
+                let res = client.try_register_player(
+                    &Address::generate(&env),
+                    &dummy_vitals(&env),
+                    &hashes,
+                );
+                assert_eq!(
+                    res,
+                    Err(Ok(ScoutChainError::InvalidInput)),
+                    "accepted {bad:?}"
+                );
+            }
+        }
+        assert_eq!(client.get_player_count(), 0);
+    }
+
+    #[test]
+    fn test_register_player_rejects_duplicate_hashes() {
+        let (env, client) = setup();
+        for hashes in [
+            vec![
+                &env,
+                String::from_str(&env, VALID_CID_V0),
+                String::from_str(&env, VALID_CID_V0),
+            ],
+            vec![
+                &env,
+                String::from_str(&env, VALID_CID_V1),
+                String::from_str(&env, VALID_CID_V0),
+                String::from_str(&env, VALID_CID_V1),
+            ],
+        ] {
+            let res =
+                client.try_register_player(&Address::generate(&env), &dummy_vitals(&env), &hashes);
+            assert_eq!(res, Err(Ok(ScoutChainError::InvalidInput)));
+        }
+    }
+
+    #[test]
+    fn test_update_profile_validates_and_dedupes_hashes() {
+        let (env, client) = setup();
+        let original = vec![&env, String::from_str(&env, VALID_CID_V0)];
+        let player_id =
+            client.register_player(&Address::generate(&env), &dummy_vitals(&env), &original);
+
+        for bad in invalid_content_hashes(&env).iter() {
+            let res = client.try_update_profile(&player_id, &vec![&env, bad.clone()]);
+            assert_eq!(
+                res,
+                Err(Ok(ScoutChainError::InvalidInput)),
+                "accepted {bad:?}"
+            );
+        }
+        let dupes = vec![
+            &env,
+            String::from_str(&env, VALID_CID_V0_B),
+            String::from_str(&env, VALID_CID_V0_B),
+        ];
+        assert_eq!(
+            client.try_update_profile(&player_id, &dupes),
+            Err(Ok(ScoutChainError::InvalidInput))
+        );
+        assert_eq!(client.get_player(&player_id).ipfs_hashes, original);
+
+        let updated = vec![
+            &env,
+            String::from_str(&env, VALID_CID_V0_B),
+            String::from_str(&env, VALID_CID_V1),
+        ];
+        client.update_profile(&player_id, &updated);
+        assert_eq!(client.get_player(&player_id).ipfs_hashes, updated);
+    }
+
+    #[test]
+    fn test_update_profile_bumps_player_ttl() {
+        use soroban_sdk::testutils::{storage::Persistent as _, Ledger as _};
+        let (env, client) = setup();
+        let hashes = vec![&env, String::from_str(&env, VALID_CID_V0)];
+        let player_id =
+            client.register_player(&Address::generate(&env), &dummy_vitals(&env), &hashes);
+
+        // Age the entry below the PERSISTENT_TTL_MIN threshold (the default
+        // persistent TTL is 4096 ledgers), then update: the Player key must be
+        // back at the full TTL.
+        env.ledger()
+            .with_mut(|l| l.sequence_number += 4_096 - PERSISTENT_TTL_MIN + 100);
+        client.update_profile(
+            &player_id,
+            &vec![&env, String::from_str(&env, VALID_CID_V1)],
+        );
+        let ttl = env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Player(player_id))
+        });
+        assert_eq!(ttl, PERSISTENT_TTL_MAX);
+    }
+
+    #[test]
+    fn test_admin_seed_player_rejects_invalid_or_duplicate_hashes() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let client = deploy(&env, &admin);
+        let seed = |hashes: &soroban_sdk::Vec<String>| {
+            client.try_admin_seed_player(
+                &Address::generate(&env),
+                &dummy_vitals(&env),
+                hashes,
+                &ProgressLevel::Unverified,
+                &1u64,
+                &100u64,
+                &200u64,
+            )
+        };
+        for bad in invalid_content_hashes(&env).iter() {
+            assert_eq!(
+                seed(&vec![&env, bad.clone()]),
+                Err(Ok(ScoutChainError::InvalidInput)),
+                "accepted {bad:?}"
+            );
+        }
+        let dupes = vec![
+            &env,
+            String::from_str(&env, VALID_CID_V1),
+            String::from_str(&env, VALID_CID_V1),
+        ];
+        assert_eq!(seed(&dupes), Err(Ok(ScoutChainError::InvalidInput)));
+        assert!(client.try_get_player(&1u64).is_err());
+
+        let ok = vec![&env, String::from_str(&env, VALID_CID_V0)];
+        assert_eq!(seed(&ok), Ok(Ok(1u64)));
+    }
+
+    #[test]
+    fn test_redeem_migration_player_rejects_invalid_hashes_before_signature() {
+        let (env, client) = setup();
+        let wallet = Address::generate(&env);
+        let authorization = MigrationAuthorization {
+            wallet: wallet.clone(),
+            role: MigrationRole::Player,
+            profile_data_hash: Bytes::new(&env),
+            new_contract_hint: client.address.clone(),
+            nonce: 1,
+            expires_at: 0,
+            signature: BytesN::from_array(&env, &[0u8; 64]),
+        };
+        let bad = vec![&env, String::from_str(&env, "javascript:alert(1)")];
+        let res = client.try_redeem_migration_player(
+            &wallet,
+            &dummy_vitals(&env),
+            &bad,
+            &ProgressLevel::Unverified,
+            &1u64,
+            &100u64,
+            &200u64,
+            &authorization,
+        );
+        // A typed InvalidInput, not a host trap from the (garbage) signature.
+        assert_eq!(res, Err(Ok(ScoutChainError::InvalidInput)));
     }
 
     // -------------------------------------------------------------------------
@@ -3323,7 +3732,10 @@ mod tests {
         // Register a player so we confirm persistent data also survives
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
@@ -3352,7 +3764,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         let scout_id = client.register_scout(&wallet, &String::from_str(&env, "FR"));
@@ -3384,7 +3799,10 @@ mod tests {
         let client = deploy(&env, &admin);
 
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         for _ in 0..3 {
             let wallet = Address::generate(&env);
@@ -3420,7 +3838,10 @@ mod tests {
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         // Player 1: Forward, West Africa
         let wallet1 = Address::generate(&env);
@@ -3472,7 +3893,10 @@ mod tests {
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         // Register 5 Forwards in West Africa
         for _ in 0..5 {
@@ -3543,7 +3967,10 @@ mod tests {
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         // Region A players (West Africa)
         let wallet1 = Address::generate(&env);
@@ -3604,7 +4031,10 @@ mod tests {
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         // All players are in West Africa
         let wallet1 = Address::generate(&env);
@@ -3640,7 +4070,10 @@ mod tests {
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         // Register two players in the same region/position
         let wallet1 = Address::generate(&env);
@@ -3695,7 +4128,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         client.deactivate_player(&player_id);
@@ -3721,7 +4157,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         // Deactivate then reactivate
@@ -3771,7 +4210,10 @@ mod tests {
         let admin = Address::generate(&env);
         let client = deploy(&env, &admin);
 
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         // Register 5 Forwards in West Africa
         for _ in 0..5 {
@@ -3875,7 +4317,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.admin_seed_player(
             &wallet,
             &vitals,
@@ -3906,7 +4351,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let level = ProgressLevel::PerformanceMilestones;
         client.admin_seed_player(&wallet, &vitals, &hashes, &level, &7u64, &100u64, &200u64);
 
@@ -3966,7 +4414,10 @@ mod tests {
         let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &dummy_vitals(&env), &hashes);
 
         // Clear any events from registration so we only inspect deactivation events.
@@ -4000,7 +4451,10 @@ mod tests {
         let client = deploy(&env, &admin);
 
         let wallet = Address::generate(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &dummy_vitals(&env), &hashes);
 
         client.deactivate_player(&player_id);
@@ -4169,7 +4623,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         let progress_contract = scoutchain_shared_types::testutils::peer_stub(&env, "progress");
@@ -4287,7 +4744,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::ContractPaused)));
@@ -4316,12 +4776,18 @@ mod tests {
         // Register the player before pausing so the player exists.
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmOld")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmoLdx1111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         client.pause_contract();
 
-        let new_hashes = vec![&env, String::from_str(&env, "QmNew")];
+        let new_hashes = vec![
+            &env,
+            String::from_str(&env, "QmNewx1111111111111111111111111111111111111111"),
+        ];
         let result = client.try_update_profile(&player_id, &new_hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::ContractPaused)));
     }
@@ -4335,7 +4801,10 @@ mod tests {
         // Register a player and a scout before pausing.
         let player_wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&player_wallet, &vitals, &hashes);
 
         let scout_wallet = Address::generate(&env);
@@ -4364,7 +4833,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
 
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
@@ -4502,7 +4974,10 @@ mod tests {
             region: String::from_str(&env, "FR"),
             nationality: String::from_str(&env, "FR"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         // Deactivate first
@@ -4541,7 +5016,10 @@ mod tests {
         // Confirm the contract is paused.
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         assert_eq!(
             client.try_register_player(&wallet, &vitals, &hashes),
             Err(Ok(ScoutChainError::ContractPaused))
@@ -4566,7 +5044,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let initial_hashes = vec![&env, String::from_str(&env, "QmInitial1")];
+        let initial_hashes = vec![
+            &env,
+            String::from_str(&env, "QminitiaL1x11111111111111111111111111111111111"),
+        ];
 
         // Step 1: Register player
         let player_id = client.register_player(&wallet, &vitals, &initial_hashes);
@@ -4580,15 +5061,15 @@ mod tests {
         assert_eq!(profile_v1.ipfs_hashes.len(), 1);
         assert_eq!(
             profile_v1.ipfs_hashes.get(0).unwrap(),
-            String::from_str(&env, "QmInitial1")
+            String::from_str(&env, "QminitiaL1x11111111111111111111111111111111111")
         );
         let updated_at_v1 = profile_v1.updated_at;
 
         // Step 3: Update profile with new hashes
         let updated_hashes = vec![
             &env,
-            String::from_str(&env, "QmUpdated1"),
-            String::from_str(&env, "QmUpdated2"),
+            String::from_str(&env, "QmUpdated1x11111111111111111111111111111111111"),
+            String::from_str(&env, "QmUpdated2x11111111111111111111111111111111111"),
         ];
         client.update_profile(&player_id, &updated_hashes);
 
@@ -4600,11 +5081,11 @@ mod tests {
         assert_eq!(profile_v2.ipfs_hashes.len(), 2);
         assert_eq!(
             profile_v2.ipfs_hashes.get(0).unwrap(),
-            String::from_str(&env, "QmUpdated1")
+            String::from_str(&env, "QmUpdated1x11111111111111111111111111111111111")
         );
         assert_eq!(
             profile_v2.ipfs_hashes.get(1).unwrap(),
-            String::from_str(&env, "QmUpdated2")
+            String::from_str(&env, "QmUpdated2x11111111111111111111111111111111111")
         );
 
         // Step 5: Verify timestamps
@@ -4653,7 +5134,10 @@ mod tests {
         // 8. Register player in registration contract
         let player_wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmPlayerEvidence")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmPLayerEvidencex11111111111111111111111111111"),
+        ];
         let player_id = reg_client.register_player(&player_wallet, &vitals, &hashes);
 
         // 9. Register validator in verification contract
@@ -4693,7 +5177,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmEvidence")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmEvidencex11111111111111111111111111111111111"),
+        ];
         let original_id = 42u64;
         let original_ts = 1_600_000_000u64;
 
@@ -4724,7 +5211,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmEvidence")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmEvidencex11111111111111111111111111111111111"),
+        ];
 
         client.admin_seed_player(
             &wallet,
@@ -4796,7 +5286,10 @@ mod tests {
         // Register a player — the persistent key is created at sequence 100.
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTTLTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTTLTestx111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         // Advance the ledger past the default Soroban persistent TTL (4096 ledgers).
@@ -4962,7 +5455,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmAgeTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmAgeTestx111111111111111111111111111111111111"),
+        ];
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert!(result.is_ok(), "age == MAX_PLAYER_AGE should succeed");
@@ -4982,7 +5478,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmAgeTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmAgeTestx111111111111111111111111111111111111"),
+        ];
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::InvalidInput)));
@@ -5002,7 +5501,10 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmAgeTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmAgeTestx111111111111111111111111111111111111"),
+        ];
 
         let result = client.try_register_player(&wallet, &vitals, &hashes);
         assert_eq!(result, Err(Ok(ScoutChainError::InvalidInput)));
@@ -5029,18 +5531,21 @@ mod tests {
             region: String::from_str(&env, "NG"),
             nationality: String::from_str(&env, "GH"),
         };
-        let hashes = vec![&env, String::from_str(&env, "QmTest")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestx111111111111111111111111111111111111111"),
+        ];
         assert_eq!(
             client.try_register_player(&wallet1, &vitals_bad_pos, &hashes),
             Err(Ok(ScoutChainError::InvalidInput))
         );
 
-        // 2. Confirm register_player rejects oversized region (> 100 bytes)
+        // 2. Confirm register_player rejects oversized region (> 64 bytes)
         let wallet2 = Address::generate(&env);
         let vitals_bad_reg = PlayerVitals {
             age: 20,
             position: String::from_str(&env, "ST"),
-            region: String::from_str(&env, &"R".repeat(101)),
+            region: String::from_str(&env, &"R".repeat(65)),
             nationality: String::from_str(&env, "GH"),
         };
         assert_eq!(
@@ -5076,7 +5581,10 @@ mod tests {
         assert_eq!(profile_init.vitals.nationality, vitals_max.nationality);
 
         // 5. Update profile only accepts new ipfs_hashes — confirm vitals remain unchanged
-        let new_hashes = vec![&env, String::from_str(&env, "QmUpdatedHash")];
+        let new_hashes = vec![
+            &env,
+            String::from_str(&env, "QmUpdatedHashx11111111111111111111111111111111"),
+        ];
         client.update_profile(&player_id, &new_hashes);
 
         let profile_updated = client.get_player(&player_id);
@@ -5226,7 +5734,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmTestFallback")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmTestFaLLbackx1111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         // Remove the stored PlayerLevel to simulate a pre-tracking player.
@@ -5307,7 +5818,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmHash1")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmHash1x11111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         // `events().all()` only holds the most recent invocation's events.
@@ -5334,7 +5848,10 @@ mod tests {
 
         let wallet = Address::generate(&env);
         let vitals = dummy_vitals(&env);
-        let hashes = vec![&env, String::from_str(&env, "QmHash2")];
+        let hashes = vec![
+            &env,
+            String::from_str(&env, "QmHash2x11111111111111111111111111111111111111"),
+        ];
         let player_id = client.register_player(&wallet, &vitals, &hashes);
 
         // Deactivate first, then reactivate.
@@ -5429,6 +5946,66 @@ mod tests {
 
         let fetched = client.get_scout_by_wallet(&wallet);
         assert_eq!(fetched.scout_id, scout_id);
+    }
+}
+
+#[cfg(test)]
+mod iso_validation_tests {
+    use super::*;
+
+    fn ok_region(env: &Env, s: &str) -> Result<String, ScoutChainError> {
+        canonicalize_region(env, &String::from_str(env, s))
+    }
+
+    fn ok_nat(env: &Env, s: &str) -> Result<String, ScoutChainError> {
+        canonicalize_nationality(env, &String::from_str(env, s))
+    }
+
+    // Issue #2135
+    #[test]
+    fn region_accepts_assigned_codes() {
+        let env = Env::default();
+        assert_eq!(ok_region(&env, "NG").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_region(&env, "ng").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(
+            ok_region(&env, " NG-LA ").unwrap(),
+            String::from_str(&env, "NG-LA")
+        );
+        assert_eq!(ok_region(&env, "XK").unwrap(), String::from_str(&env, "XK"));
+    }
+
+    #[test]
+    fn region_rejects_unassigned_codes() {
+        let env = Env::default();
+        for s in ["ZZ", "QQ", "ZZ-LA", "XX-1"] {
+            assert_eq!(ok_region(&env, s), Err(ScoutChainError::InvalidInput));
+        }
+        assert_eq!(
+            normalize_filter_region(&env, &String::from_str(&env, "ZZ")),
+            Err(ScoutChainError::InvalidInput)
+        );
+    }
+
+    // Issue #2136
+    #[test]
+    fn nationality_accepts_assigned_codes() {
+        let env = Env::default();
+        assert_eq!(ok_nat(&env, "ng").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_nat(&env, "NG").unwrap(), String::from_str(&env, "NG"));
+        assert_eq!(ok_nat(&env, " GB ").unwrap(), String::from_str(&env, "GB"));
+    }
+
+    #[test]
+    fn nationality_rejects_unassigned_codes() {
+        let env = Env::default();
+        for s in ["ZZ", "AA", "QQ"] {
+            assert_eq!(ok_nat(&env, s), Err(ScoutChainError::InvalidInput));
+        }
+    }
+
+    #[test]
+    fn iso_table_is_sorted() {
+        assert!(types::ISO_3166_ALPHA2.windows(2).all(|w| w[0] < w[1]));
     }
 }
 
