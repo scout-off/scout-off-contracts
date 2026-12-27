@@ -35,7 +35,7 @@ measured-cost trends can be tracked across commits.
 | Contract       | Operation                       | Budget (CPU instructions) |
 |----------------|----------------------------------|---------------------------|
 | registration   | `register_player`                | 20,000,000                |
-| registration   | `update_profile`                 | 10,000,000                |
+| registration   | `update_profile`                 | 200,000                   |
 | registration   | `filter_players`                 | 15,000,000                |
 | registration   | `set_player_level` (typical)     |   950,000                 |
 | registration   | `set_player_level` (large bucket)| 3,000,000                 |

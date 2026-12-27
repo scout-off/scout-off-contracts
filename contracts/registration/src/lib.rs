@@ -28,8 +28,7 @@ pub use types::PlayerVitals;
 
 use scoutchain_shared_types::{
     read_wiring_link, require_admin, safe_math::safe_add_u64, sharded_index, validate_cid,
-    write_wiring_link,
-    MAX_REG_COOLDOWN_SECS,
+    write_wiring_link, MAX_REG_COOLDOWN_SECS,
 };
 use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
 

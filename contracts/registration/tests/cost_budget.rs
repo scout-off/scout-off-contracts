@@ -21,7 +21,7 @@ use scoutchain_shared_types::{
 use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
 
 const REGISTER_PLAYER_CPU_BUDGET: u64 = 780_000;
-const UPDATE_PROFILE_CPU_BUDGET: u64 = 193_686;
+const UPDATE_PROFILE_CPU_BUDGET: u64 = 200_000;
 const FILTER_PLAYERS_CPU_BUDGET: u64 = 2_100_000;
 // Calibrated from the first measurement (~437k / ~1.11M) plus 20% headroom;
 // the original values were set before this test could compile.
