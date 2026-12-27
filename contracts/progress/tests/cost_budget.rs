@@ -22,10 +22,11 @@ use scoutchain_registration::{PlayerVitals, RegistrationContract, RegistrationCo
 use scoutchain_shared_types::ProgressLevel;
 use soroban_sdk::{testutils::Address as _, Address, Env, String, Vec};
 
-// Both include the mandatory cross-contract registration sync (#1409);
-// measured ~915k / ~1.03M, plus 20% headroom.
-const ADVANCE_LEVEL_CPU_BUDGET: u64 = 1_100_000;
-const RESET_PLAYER_LEVEL_CPU_BUDGET: u64 = 1_250_000;
+// Both include the mandatory cross-contract registration sync (#1409). The
+// sharded registration indexes (#1037) add index bookkeeping to that sync;
+// measured ~1,270,304 / ~1,362,181, plus 20% headroom.
+const ADVANCE_LEVEL_CPU_BUDGET: u64 = 1_530_000;
+const RESET_PLAYER_LEVEL_CPU_BUDGET: u64 = 1_640_000;
 const GET_PROGRESS_HISTORY_PAGE_CPU_BUDGET: u64 = 195_802;
 const LONG_HISTORY_ADVANCE_LEVEL_CPU_BUDGET: u64 = 35_000_000;
 // No cost test currently exercises verify_history_proof.

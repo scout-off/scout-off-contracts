@@ -143,12 +143,7 @@ fn find_in_shard0<S: ShardedIndexSpec>(env: &Env, id: &S::Id, item: &S::Item) ->
         .persistent()
         .get(&S::shard_key(id, 0))
         .unwrap_or_else(|| Vec::new(env));
-    for i in 0..shard.len() {
-        if &shard.get(i).unwrap() == item {
-            return Some(i);
-        }
-    }
-    None
+    (0..shard.len()).find(|i| &shard.get(*i).unwrap() == item)
 }
 
 /// Whether `item` is currently a member of `id`.
@@ -179,12 +174,9 @@ pub fn get<S: ShardedIndexSpec>(
             .extend_ttl(&key, ttl_min, ttl_max);
         return Some(value);
     }
-    if find_in_shard0::<S>(env, id, item).is_none() {
-        return None;
-    }
+    let slot = find_in_shard0::<S>(env, id, item)?;
     let key = S::shard_key(id, 0);
     let shard: Vec<S::Item> = env.storage().persistent().get(&key)?;
-    let slot = find_in_shard0::<S>(env, id, item)?;
     let value = shard.get(slot)?;
     env.storage()
         .persistent()
@@ -271,13 +263,7 @@ pub fn insert_many<S: ShardedIndexSpec>(
         if contains::<S>(env, id, &item) {
             continue;
         }
-        let mut shard_idx = if meta.len == 0 {
-            0
-        } else if meta.len % SHARD_CAP == 0 {
-            meta.len / SHARD_CAP
-        } else {
-            meta.len / SHARD_CAP
-        };
+        let mut shard_idx = meta.len / SHARD_CAP;
         if dirty && shard_idx != current_shard_idx {
             flush(env, id, current_shard_idx, &current_shard, ttl_min, ttl_max);
             current_shard = Vec::new(env);
