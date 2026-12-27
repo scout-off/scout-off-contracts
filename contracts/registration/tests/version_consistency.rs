@@ -4,7 +4,7 @@ use soroban_sdk::{testutils::Address as _, Address, Env, String};
 /// Current workspace version documented in docs/VERSIONING.md (no `v` prefix).
 /// Update this literal in all four contracts' tests/version_consistency.rs files
 /// together with Cargo.toml, docs/VERSIONING.md and CHANGELOG.md.
-const DOCUMENTED_VERSION: &str = "2.0.0";
+const DOCUMENTED_VERSION: &str = "3.0.0";
 
 #[test]
 fn test_version_consistency() {
