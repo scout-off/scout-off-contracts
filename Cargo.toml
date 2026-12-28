@@ -15,7 +15,7 @@ edition = "2021"
 
 [workspace.dependencies]
 soroban-sdk = "25.3.1"
-ed25519-dalek = "=3.0.0-rc.0"
+ed25519-dalek = "=3.0.0"
 
 [profile.release]
 opt-level = "z"
