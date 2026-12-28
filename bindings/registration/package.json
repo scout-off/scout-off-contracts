@@ -40,14 +40,14 @@
     "check:package": "publint && attw --pack . --profile esm-only"
   },
   "devDependencies": {
-    "typescript": "^5.4.0",
-    "vitest": "^2.1.0",
-    "@stellar/stellar-sdk": "^13.0.0",
-    "publint": "^0.2.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "publint": "^0.3.25",
     "@arethetypeswrong/cli": "^0.18.5"
   },
   "peerDependencies": {
-    "@stellar/stellar-sdk": "^13.0.0"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "peerDependenciesMeta": {
     "@stellar/stellar-sdk": {
