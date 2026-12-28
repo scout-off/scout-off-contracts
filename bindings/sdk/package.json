@@ -43,12 +43,12 @@
     "@scoutchain/bindings-registration": "file:../registration",
     "@scoutchain/bindings-scout_access": "file:../scout_access",
     "@scoutchain/bindings-verification": "file:../verification",
-    "@stellar/stellar-sdk": "^13.0.0"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "devDependencies": {
-    "typescript": "^5.4.0"
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
-    "@stellar/stellar-sdk": "^13.0.0"
+    "@stellar/stellar-sdk": "^17.5.0"
   }
 }
