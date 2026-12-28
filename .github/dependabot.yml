@@ -51,7 +51,8 @@ updates:
   # intentionally limited to keep PR noise down; bump them manually when
   # regenerating bindings.
   - package-ecosystem: npm
-    directory: /bindings
+    directories:
+      - /bindings/*
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

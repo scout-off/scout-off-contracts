@@ -244,10 +244,10 @@ Run mutation testing on the configured scope (scout_access payment/escrow functi
 cargo mutants --config mutants.toml
 
 # Sharded run (faster on multi-core machines)
+cargo mutants --config mutants.toml --shard 0/4
 cargo mutants --config mutants.toml --shard 1/4
 cargo mutants --config mutants.toml --shard 2/4
 cargo mutants --config mutants.toml --shard 3/4
-cargo mutants --config mutants.toml --shard 4/4
 ```
 
 The workspace tests must pass before mutation testing runs:

@@ -38,18 +38,12 @@ The following are excluded from mutation testing:
 The `mutants.toml` file at the repository root configures the mutation testing scope:
 
 ```toml
-[package]
-workspace_members = [
-    "scoutchain-scout-access",
-    "scoutchain-shared-types",
+examine_globs = [
+    "contracts/scout_access/src/lib.rs",
+    "contracts/shared-types/src/lib.rs",
 ]
 
-[exclude]
-files = [
-    "contracts/scout_access/src/events.rs",
-]
-
-patterns = [
+exclude_re = [
     "progress_contract",
     "registration_contract",
 ]
@@ -81,20 +75,20 @@ cargo mutants --config mutants.toml
 
 ### Sharded Run (Recommended)
 
-For faster results on multi-core machines, use sharding:
+For faster results on multi-core machines, use sharding. Shard numbers are zero-based:
 
 ```bash
 # Run shard 1 of 4
-cargo mutants --config mutants.toml --shard 1/4
+cargo mutants --config mutants.toml --shard 0/4
 
 # Run shard 2 of 4
-cargo mutants --config mutants.toml --shard 2/4
+cargo mutants --config mutants.toml --shard 1/4
 
 # Run shard 3 of 4
-cargo mutants --config mutants.toml --shard 3/4
+cargo mutants --config mutants.toml --shard 2/4
 
 # Run shard 4 of 4
-cargo mutants --config mutants.toml --shard 4/4
+cargo mutants --config mutants.toml --shard 3/4
 ```
 
 ### In-Place Mode
