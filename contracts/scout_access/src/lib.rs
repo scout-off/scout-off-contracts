@@ -5508,6 +5508,46 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    fn test_validate_fee_config_accepts_fees_at_maximum() {
+        let max_fees = FeeConfig {
+            basic_sub_stroops: MAX_SUB_FEE_STROOPS,
+            pro_sub_stroops: MAX_SUB_FEE_STROOPS,
+            elite_sub_stroops: MAX_SUB_FEE_STROOPS,
+            contact_fee_stroops: MAX_CONTACT_FEE_STROOPS,
+            ..default_fees()
+        };
+        assert_eq!(ScoutAccessContract::validate_fee_config(&max_fees), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_fee_config_accepts_sub_fees_at_minimum() {
+        let min_fees = FeeConfig {
+            basic_sub_stroops: MIN_SUB_FEE_STROOPS,
+            pro_sub_stroops: MIN_SUB_FEE_STROOPS,
+            elite_sub_stroops: MIN_SUB_FEE_STROOPS,
+            ..default_fees()
+        };
+        assert_eq!(ScoutAccessContract::validate_fee_config(&min_fees), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_fee_config_rejects_only_elite_above_maximum() {
+        let bad_fees = FeeConfig {
+            elite_sub_stroops: MAX_SUB_FEE_STROOPS + 1,
+            ..default_fees()
+        };
+        assert_eq!(
+            ScoutAccessContract::validate_fee_config(&bad_fees),
+            Err(ScoutAccessError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn test_contact_quota_period_is_thirty_days() {
+        assert_eq!(CONTACT_QUOTA_PERIOD_SECS, 2_592_000);
+    }
+
+    #[test]
     fn test_initialize_zero_contact_fee_returns_invalid_input() {
         let bad_fees = FeeConfig {
             contact_fee_stroops: 0,
