@@ -2,6 +2,10 @@ import { jwtVerify } from "jose";
 import { Request, Response, NextFunction } from "express";
 import { prisma } from "../db";
 import { config } from "../config";
+import { StrKey } from "@stellar/stellar-sdk";
+import { Role, isRole, UNKNOWN_ROLE } from "../roles";
+
+export { UNKNOWN_ROLE };
 
 // Extend the Express Request type so downstream handlers can access req.user
 // without casting.
@@ -10,7 +14,7 @@ declare global {
     interface Request {
       user?: {
         sub: string;
-        role: string;
+        role: Role;
         jti: string;
         /** Session id (#1978) when the token was minted by a session. */
         sid?: string;
@@ -21,10 +25,6 @@ declare global {
   }
 }
 
-// Sentinel role assigned to wallets that have not registered as any known role.
-// Tokens carrying this role are only accepted by routes that explicitly opt in
-// via `requireAuth({ allowUnknown: true })`.
-export const UNKNOWN_ROLE = "unknown";
 
 export interface RequireAuthOptions {
   /**
@@ -48,7 +48,10 @@ export async function isTokenRevoked(jti: string): Promise<boolean> {
 
 // Session revocation lookups (#1978) are cached briefly so requireAuth does
 // not hit the database on every request; revoking a session clears its entry.
+// The cache is bounded so a long-running process does not keep one entry per
+// session ever seen; once full, the oldest-inserted entry is evicted.
 const SESSION_CACHE_TTL_MS = 30_000;
+export const SESSION_CACHE_MAX_ENTRIES = 10_000;
 const sessionRevocationCache = new Map<string, { revoked: boolean; expiresAt: number }>();
 
 export function clearSessionRevocationCache(sessionIds?: string[]): void {
@@ -61,17 +64,32 @@ export function clearSessionRevocationCache(sessionIds?: string[]): void {
   }
 }
 
+/** Current number of cached session revocation entries (for tests/metrics). */
+export function getSessionRevocationCacheSize(): number {
+  return sessionRevocationCache.size;
+}
+
 /** True when the session is unknown or has been revoked (fails closed). */
 export async function isSessionRevoked(sid: string): Promise<boolean> {
   const cached = sessionRevocationCache.get(sid);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.revoked;
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.revoked;
+    }
+    sessionRevocationCache.delete(sid);
   }
   const session = await prisma.session.findUnique({
     where: { id: sid },
     select: { revokedAt: true },
   });
   const revoked = !session || session.revokedAt !== null;
+  // Re-check after the await: concurrent lookups may have filled the cache.
+  sessionRevocationCache.delete(sid);
+  while (sessionRevocationCache.size >= SESSION_CACHE_MAX_ENTRIES) {
+    const oldest = sessionRevocationCache.keys().next().value;
+    if (oldest === undefined) break;
+    sessionRevocationCache.delete(oldest);
+  }
   sessionRevocationCache.set(sid, {
     revoked,
     expiresAt: Date.now() + SESSION_CACHE_TTL_MS,
@@ -85,6 +103,28 @@ const BEARER_JWT_PATTERN =
   /^Bearer\s+([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*)$/i;
 
 /**
+ * Send a 401 with a conforming WWW-Authenticate challenge (RFC 6750 §3).
+ *
+ * @param error       Omit for "no credentials" case; use "invalid_request" or
+ *                    "invalid_token" for the two error sub-types.
+ * @param description Optional human-readable hint (error_description).
+ */
+function unauthorized(
+  res: Response,
+  error?: "invalid_request" | "invalid_token",
+  description?: string
+): void {
+  let challenge = 'Bearer realm="scoutchain"';
+  if (error) {
+    challenge += `, error="${error}"`;
+    if (description) {
+      challenge += `, error_description="${description}"`;
+    }
+  }
+  res.set("WWW-Authenticate", challenge).status(401).json({ error: `Unauthorized${description ? ` - ${description}` : ""}` });
+}
+
+/**
  * Verify a JWT using the active signing configuration.
  *
  * - Asymmetric (EdDSA): look up the public key by `kid`; reject tokens with
@@ -94,9 +134,24 @@ const BEARER_JWT_PATTERN =
  * - `alg: none` and cross-algorithm confusion are prevented by pinning
  *   the allowed algorithms list.
  */
+/**
+ * Check that a verified payload carries a Stellar public key in `sub` and a
+ * known role in `role`. Throws otherwise; requireAuth maps that to 401.
+ */
+function assertClaims(payload: { sub?: unknown; role?: unknown }): { sub: string; role: Role } {
+  const { sub, role } = payload;
+  if (typeof sub !== "string" || sub.length === 0 || !StrKey.isValidEd25519PublicKey(sub)) {
+    throw new Error("invalid sub claim");
+  }
+  if (!isRole(role)) {
+    throw new Error("invalid role claim");
+  }
+  return { sub, role };
+}
+
 export async function verifyToken(token: string): Promise<{
   sub: string;
-  role: string;
+  role: Role;
   jti?: string;
   sid?: string;
   scope?: string;
@@ -117,9 +172,10 @@ export async function verifyToken(token: string): Promise<{
       issuer: config.jwtIssuer || undefined,
       audience: config.jwtAudience || undefined,
     });
+    const { sub, role } = assertClaims(payload);
     return {
-      sub: payload.sub as string,
-      role: payload.role as string,
+      sub,
+      role,
       jti: payload.jti as string | undefined,
       sid: typeof payload.sid === "string" ? payload.sid : undefined,
       scope: typeof payload.scope === "string" ? payload.scope : undefined,
@@ -133,8 +189,16 @@ export async function verifyToken(token: string): Promise<{
       algorithms: ["HS256"],
       issuer: config.jwtIssuer || undefined,
       audience: config.jwtAudience || undefined,
-    }) as { sub: string; role: string; jti?: string; sid?: string; scope?: string };
-    return payload;
+    });
+    if (typeof payload !== "object" || payload === null) throw new Error("invalid payload");
+    const { sub, role } = assertClaims(payload);
+    return {
+      sub,
+      role,
+      jti: typeof payload.jti === "string" ? payload.jti : undefined,
+      sid: typeof payload.sid === "string" ? payload.sid : undefined,
+      scope: typeof payload.scope === "string" ? payload.scope : undefined,
+    };
   }
 
   throw new Error("No verification key available");
@@ -150,17 +214,14 @@ export async function requireAuth(
   const authHeader = req.headers["authorization"]?.trim();
 
   if (!authHeader || !/^Bearer(\s|$)/i.test(authHeader)) {
-    res.status(401).json({ error: "Unauthorized - no token provided" });
+    unauthorized(res, undefined, "no token provided");
     return;
   }
 
   const match = BEARER_JWT_PATTERN.exec(authHeader);
 
   if (!match) {
-    res
-      .set("WWW-Authenticate", 'Bearer error="invalid_request"')
-      .status(401)
-      .json({ error: "Unauthorized - malformed authorization header" });
+    unauthorized(res, "invalid_request", "malformed authorization header");
     return;
   }
 
@@ -170,23 +231,19 @@ export async function requireAuth(
     const payload = await verifyToken(token);
 
     if (!payload.jti) {
-      res.status(401).json({ error: "Unauthorized - token has no jti claim" });
+      unauthorized(res, "invalid_token", "token has no jti claim");
       return;
     }
 
     const revoked = await isTokenRevoked(payload.jti);
 
     if (revoked) {
-      res
-        .status(401)
-        .json({ error: "Unauthorized - token has been revoked" });
+      unauthorized(res, "invalid_token", "token has been revoked");
       return;
     }
 
     if (payload.sid !== undefined && (await isSessionRevoked(payload.sid))) {
-      res
-        .status(401)
-        .json({ error: "Unauthorized - session has been revoked" });
+      unauthorized(res, "invalid_token", "session has been revoked");
       return;
     }
 
@@ -205,7 +262,7 @@ export async function requireAuth(
 
     next();
   } catch {
-    res.status(401).json({ error: "Unauthorized - invalid token" });
+    unauthorized(res, "invalid_token", "invalid token");
   }
 }
 
@@ -221,7 +278,7 @@ export function requireAuthAllowUnknown(
   return requireAuth(req, res, next, { allowUnknown: true });
 }
 
-export function requireRole(allowedRoles: string[]) {
+export function requireRole(allowedRoles: readonly Role[]) {
   return function (req: Request, res: Response, next: NextFunction): void {
     if (!req.user || !req.user.role) {
       res.status(401).json({ error: "Unauthorized - no user role" });

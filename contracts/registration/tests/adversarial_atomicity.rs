@@ -27,14 +27,17 @@ fn valid_vitals(env: &Env) -> PlayerVitals {
     PlayerVitals {
         age: 20,
         position: String::from_str(env, "ST"),
-        region: String::from_str(env, "EU"),
+        region: String::from_str(env, "GB"),
         nationality: String::from_str(env, "FR"),
     }
 }
 
 fn one_hash(env: &Env) -> Vec<String> {
     let mut v = Vec::new(env);
-    v.push_back(String::from_str(env, "bafytestcid"));
+    v.push_back(String::from_str(
+        env,
+        "bafytestcidxaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ));
     v
 }
 
@@ -80,7 +83,7 @@ fn test_invalid_registration_commits_no_state() {
     let bad = PlayerVitals {
         age: 0,
         position: String::from_str(&h.env, "ST"),
-        region: String::from_str(&h.env, "EU"),
+        region: String::from_str(&h.env, "GB"),
         nationality: String::from_str(&h.env, "FR"),
     };
     let res = h

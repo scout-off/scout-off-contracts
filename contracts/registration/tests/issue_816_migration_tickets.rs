@@ -49,7 +49,13 @@ fn vitals(env: &Env) -> PlayerVitals {
 }
 
 fn ipfs_hashes(env: &Env) -> Vec<String> {
-    Vec::from_slice(env, &[String::from_str(env, "QmCID1")])
+    Vec::from_slice(
+        env,
+        &[String::from_str(
+            env,
+            "QmCiD1x111111111111111111111111111111111111111",
+        )],
+    )
 }
 
 /// Mirrors `RegistrationContract::profile_data_hash` exactly.

@@ -130,6 +130,12 @@ const EXPIRE_TRIAL_OFFERS_MAX_LIMIT: u32 = 20;
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `ExpiryBucket` granularity: one bucket per UTC day.
 const SECS_PER_DAY: u64 = 86_400;
+/// Length of a Pro contact-quota bucket (30 days, wall-clock aligned to the Unix epoch).
+///
+/// Buckets are epoch-aligned (`timestamp / CONTACT_QUOTA_PERIOD_SECS`), not
+/// anniversary-aligned to the scout's subscription start. A scout can therefore
+/// use up to 2x the monthly limit across a bucket boundary; that is the current design.
+const CONTACT_QUOTA_PERIOD_SECS: u64 = 30 * SECS_PER_DAY;
 
 // Minimum interval (seconds) between subscribe calls for the same scout
 // to prevent race conditions / double-charging on rapid upgrades.
@@ -465,22 +471,80 @@ impl ScoutAccessContract {
         Ok(())
     }
 
+    /// Withdraw **all** accumulated platform fees to `to` (admin only).
+    ///
+    /// Kept for compatibility; equivalent to calling
+    /// [`withdraw_fees_amount`](Self::withdraw_fees_amount) with the full
+    /// `AccumulatedFees` balance. Returns the amount withdrawn in stroops.
+    ///
+    /// # Errors
+    /// - `Unauthorized` — caller is not the admin.
+    /// - `NoFeesToWithdraw` — `AccumulatedFees` is zero.
+    /// - `InvalidInput` — `to` is this contract's own address.
     pub fn withdraw_fees(env: Env, to: Address) -> Result<i128, ScoutAccessError> {
-        Self::bump_instance_ttl(&env);
-        let admin = require_admin(&env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        Self::withdraw_fees_inner(&env, to, None)
+    }
+
+    /// Withdraw exactly `amount` stroops of accumulated platform fees to `to`
+    /// (admin only), leaving the rest in `AccumulatedFees`.
+    ///
+    /// Lets treasury operations move a specific amount (pay an invoice, keep
+    /// an operating buffer, split between wallets) without withdrawing
+    /// everything and redistributing off-chain. Returns `amount`.
+    ///
+    /// Follows checks-effects-interactions: `AccumulatedFees` is decremented
+    /// before the token transfer. Emits `fees_withdrawn` whose `remaining`
+    /// field is the `AccumulatedFees` balance left after this withdrawal.
+    ///
+    /// # Errors
+    /// - `Unauthorized` — caller is not the admin.
+    /// - `InvalidInput` — `amount <= 0`, or `to` is this contract's own address.
+    /// - `NoFeesToWithdraw` — `amount` exceeds `AccumulatedFees` (including
+    ///   when the balance is zero).
+    pub fn withdraw_fees_amount(
+        env: Env,
+        to: Address,
+        amount: i128,
+    ) -> Result<i128, ScoutAccessError> {
+        Self::withdraw_fees_inner(&env, to, Some(amount))
+    }
+
+    /// Shared implementation of `withdraw_fees` (`amount == None`, withdraw
+    /// all) and `withdraw_fees_amount` (`amount == Some(n)`).
+    fn withdraw_fees_inner(
+        env: &Env,
+        to: Address,
+        amount: Option<i128>,
+    ) -> Result<i128, ScoutAccessError> {
+        Self::bump_instance_ttl(env);
+        let admin = require_admin(env, &DataKey::Admin, ADMIN_BUMP_LEDGERS)?;
+        if let Some(requested) = amount {
+            if requested <= 0 {
+                return Err(ScoutAccessError::InvalidInput);
+            }
+        }
+        let contract_addr = env.current_contract_address();
+        // Transferring to ourselves would decrement AccumulatedFees while the
+        // tokens never leave the contract, desyncing the fee ledger.
+        if to == contract_addr {
+            return Err(ScoutAccessError::InvalidInput);
+        }
         let key = DataKey::AccumulatedFees;
         let fees: i128 = env.storage().instance().get(&key).unwrap_or(0i128);
-        if fees == 0 {
+        let withdraw = amount.unwrap_or(fees);
+        if fees <= 0 || withdraw > fees {
             return Err(ScoutAccessError::NoFeesToWithdraw);
         }
-        // Checks-effects-interactions: zero the balance before the external
-        // token transfer so that a reentrant call cannot double-withdraw.
-        env.storage().instance().set(&key, &0i128);
-        let xlm = Self::get_token(&env)?;
-        let contract_addr = env.current_contract_address();
-        token::Client::new(&env, &xlm).transfer(&contract_addr, &to, &fees);
-        events::fees_withdrawn(&env, &admin, &to, fees);
-        Ok(fees)
+        // 0 < withdraw <= fees, so this cannot underflow.
+        let remaining = fees - withdraw;
+        // Checks-effects-interactions: decrement the balance before the
+        // external token transfer so that a reentrant call cannot
+        // double-withdraw.
+        env.storage().instance().set(&key, &remaining);
+        let xlm = Self::get_token(env)?;
+        token::Client::new(env, &xlm).transfer(&contract_addr, &to, &withdraw);
+        events::fees_withdrawn(env, &admin, &to, withdraw, remaining);
+        Ok(withdraw)
     }
 
     pub fn pause_contract(env: Env) -> Result<(), ScoutAccessError> {
@@ -1040,8 +1104,7 @@ impl ScoutAccessContract {
 
     /// `ContactCount` key for `scout` in the current 30-day wall-clock bucket.
     fn contact_count_key(env: &Env, scout: &Address) -> DataKey {
-        const SECONDS_PER_MONTH: u64 = 2_592_000;
-        let month_bucket = env.ledger().timestamp() / SECONDS_PER_MONTH;
+        let month_bucket = env.ledger().timestamp() / CONTACT_QUOTA_PERIOD_SECS;
         DataKey::ContactCount(scout.clone(), month_bucket)
     }
 
@@ -2908,6 +2971,9 @@ impl ScoutAccessContract {
     }
 
     /// Returns the contract health status including migration window state.
+    ///
+    /// All `ContractHealth` fields are meaningful here: scout_access is the only
+    /// contract with the `pay_to_contact_paused` breaker.
     pub fn health(env: Env) -> ContractHealth {
         let initialized = env
             .storage()
@@ -3206,8 +3272,7 @@ impl ScoutAccessContract {
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
 
-        const HISTORY_CAP: u32 = 5;
-        if history.len() > HISTORY_CAP {
+        if history.len() > FEE_CONFIG_HISTORY_CAP {
             return Err(ScoutAccessError::InvalidInput);
         }
 
@@ -3240,8 +3305,7 @@ impl ScoutAccessContract {
         Self::require_initialized(&env)?;
         Self::require_migration_active(&env)?;
 
-        const HISTORY_CAP: u32 = 5;
-        if history.len() > HISTORY_CAP {
+        if history.len() > FEE_CONFIG_HISTORY_CAP {
             return Err(ScoutAccessError::InvalidInput);
         }
 
@@ -5442,6 +5506,46 @@ mod tests {
     // -------------------------------------------------------------------------
     // validate_fee_config tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_validate_fee_config_accepts_fees_at_maximum() {
+        let max_fees = FeeConfig {
+            basic_sub_stroops: MAX_SUB_FEE_STROOPS,
+            pro_sub_stroops: MAX_SUB_FEE_STROOPS,
+            elite_sub_stroops: MAX_SUB_FEE_STROOPS,
+            contact_fee_stroops: MAX_CONTACT_FEE_STROOPS,
+            ..default_fees()
+        };
+        assert_eq!(ScoutAccessContract::validate_fee_config(&max_fees), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_fee_config_accepts_sub_fees_at_minimum() {
+        let min_fees = FeeConfig {
+            basic_sub_stroops: MIN_SUB_FEE_STROOPS,
+            pro_sub_stroops: MIN_SUB_FEE_STROOPS,
+            elite_sub_stroops: MIN_SUB_FEE_STROOPS,
+            ..default_fees()
+        };
+        assert_eq!(ScoutAccessContract::validate_fee_config(&min_fees), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_fee_config_rejects_only_elite_above_maximum() {
+        let bad_fees = FeeConfig {
+            elite_sub_stroops: MAX_SUB_FEE_STROOPS + 1,
+            ..default_fees()
+        };
+        assert_eq!(
+            ScoutAccessContract::validate_fee_config(&bad_fees),
+            Err(ScoutAccessError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn test_contact_quota_period_is_thirty_days() {
+        assert_eq!(CONTACT_QUOTA_PERIOD_SECS, 2_592_000);
+    }
 
     #[test]
     fn test_initialize_zero_contact_fee_returns_invalid_input() {

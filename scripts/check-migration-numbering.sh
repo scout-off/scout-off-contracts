@@ -68,6 +68,15 @@ for num in $(printf "%s\n" "${numbers[@]}" | sort -n); do
   expected=$((num + 1))
 done
 
+README="$MIGRATIONS_DIR/README.md"
+for filepath in "${files[@]}"; do
+  filename="$(basename "$filepath")"
+  if ! grep -qF "\`$filename\`" "$README"; then
+    echo "FAIL: Migration '$filename' is not described in migrations/README.md"
+    FAIL=1
+  fi
+done
+
 if [[ $FAIL -ne 0 ]]; then
   echo ""
   echo "Migration numbering check FAILED. Please ensure every file in migrations/ has a unique, contiguous 3-digit prefix (001, 002, 003, ...)."

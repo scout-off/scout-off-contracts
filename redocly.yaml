@@ -1,0 +1,6 @@
+# Redocly CLI config for docs/openapi.yaml (`npm run lint:openapi`, CI job "openapi-lint").
+extends:
+  - recommended
+rules:
+  # GET /openapi.json serves a static document and has no client-error case.
+  operation-4xx-response: off

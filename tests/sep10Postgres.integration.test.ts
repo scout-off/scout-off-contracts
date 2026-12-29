@@ -78,7 +78,7 @@ describeDb("SEP-10 flow against Postgres", () => {
     const signed = sign(await getChallenge());
     await login(signed).expect(200);
     const res = await login(signed).expect(401);
-    expect(res.body).toEqual({ error: "challenge_replayed" });
+    expect(res.body).toMatchObject({ error: "challenge_replayed" });
   });
 
   it("lets exactly one of concurrent identical submissions succeed", async () => {

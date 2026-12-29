@@ -4,12 +4,16 @@ import { Keypair } from "@stellar/stellar-base";
 
 jest.mock("../src/logger", () => ({ logger: { error: jest.fn() } }));
 
+jest.mock("../src/db", () => ({
+  prisma: { revokedToken: { findUnique: jest.fn(async () => null) } },
+}));
+
+import { config } from "../src/config";
 import { createApp } from "../src/evidenceApp";
 import { logger } from "../src/logger";
 
 describe("evidence app error handler", () => {
   it("logs unhandled errors and returns a generic 500", async () => {
-    const jwtSecret = "evidence-test-secret";
     const app = createApp({
       database: {
         async query() {
@@ -22,10 +26,10 @@ describe("evidence app error handler", () => {
         },
       },
       masterKey: Buffer.alloc(32),
-      jwtSecret,
-      isTokenRevoked: async () => false,
     });
-    const token = jwt.sign({ sub: Keypair.random().publicKey(), role: "scout" }, jwtSecret, {
+    const token = jwt.sign({ sub: Keypair.random().publicKey(), role: "scout" }, config.jwtSecret, {
+      issuer: config.jwtIssuer,
+      audience: config.jwtAudience,
       algorithm: "HS256",
       jwtid: "test-jti",
       expiresIn: 3600,

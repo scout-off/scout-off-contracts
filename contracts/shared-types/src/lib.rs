@@ -1045,4 +1045,98 @@ mod tests {
         let cid = s(&env, "zdj7WgYnAMFGPMT7eaZMcFr3BzURoW1KYJdH6EBtEaHJQ");
         assert!(validate_cid(&cid).is_err());
     }
+
+    /// Well-formed base32 of a valid length must still be rejected unless the
+    /// whole `baf` prefix matches, not just part of it.
+    #[test]
+    fn test_validate_cid_v1_rejects_partial_baf_prefix() {
+        let env = Env::default();
+        let valid = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+        for prefix in ["aaa", "baa", "bbf", "aaf", "caf"] {
+            let mut bytes = [0u8; 59];
+            bytes.copy_from_slice(valid.as_bytes());
+            bytes[..3].copy_from_slice(prefix.as_bytes());
+            let cid = String::from_bytes(&env, &bytes);
+            assert!(validate_cid(&cid).is_err(), "accepted prefix {prefix}");
+        }
+    }
+
+    #[test]
+    fn test_max_reg_cooldown_is_seven_days() {
+        assert_eq!(MAX_REG_COOLDOWN_SECS, 604_800);
+    }
+
+    // ── verify_peer tests ─────────────────────────────────────────────────────
+
+    /// Peer that reports kind `registration` and a configurable version.
+    mod versioned_peer {
+        use soroban_sdk::{contract, contractimpl, symbol_short, Env, String, Symbol};
+
+        #[contract]
+        pub struct VersionedPeer;
+
+        #[contractimpl]
+        impl VersionedPeer {
+            pub fn __constructor(env: Env, version: String) {
+                env.storage()
+                    .instance()
+                    .set(&symbol_short!("version"), &version);
+            }
+
+            pub fn contract_kind(env: Env) -> Symbol {
+                Symbol::new(&env, "registration")
+            }
+
+            pub fn version(env: Env) -> String {
+                env.storage()
+                    .instance()
+                    .get(&symbol_short!("version"))
+                    .unwrap()
+            }
+        }
+    }
+
+    fn peer_accepted(version: &str, expected_kind: &str, min_major: u32) -> bool {
+        let env = Env::default();
+        let peer = env.register(versioned_peer::VersionedPeer, (s(&env, version),));
+        verify_peer(&env, &peer, expected_kind, min_major)
+    }
+
+    #[test]
+    fn test_verify_peer_checks_kind() {
+        assert!(peer_accepted("2.0.0", "registration", 2));
+        assert!(!peer_accepted("2.0.0", "progress", 2));
+    }
+
+    #[test]
+    fn test_verify_peer_enforces_min_major() {
+        assert!(peer_accepted("3.1.0", "registration", 2));
+        assert!(peer_accepted("12.0.0", "registration", 12));
+        assert!(!peer_accepted("1.9.9", "registration", 2));
+        assert!(!peer_accepted("12.0.0", "registration", 13));
+    }
+
+    #[test]
+    fn test_verify_peer_rejects_malformed_version() {
+        assert!(!peer_accepted("", "registration", 0));
+        assert!(!peer_accepted("v2.0.0", "registration", 0));
+        // Major component does not fit in a u32.
+        assert!(!peer_accepted("4294967296.0.0", "registration", 0));
+    }
+
+    #[test]
+    fn test_verify_peer_version_length_limit() {
+        let at_limit = "2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let over_limit = "2.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!((at_limit.len(), over_limit.len()), (32, 33));
+        assert!(peer_accepted(at_limit, "registration", 2));
+        assert!(!peer_accepted(over_limit, "registration", 2));
+    }
+
+    #[test]
+    fn test_verify_peer_rejects_non_contract_address() {
+        let env = Env::default();
+        let addr = Address::generate(&env);
+        assert!(!verify_peer(&env, &addr, "registration", 0));
+    }
 }

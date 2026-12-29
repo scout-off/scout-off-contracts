@@ -19,6 +19,7 @@ prisma.$use(async (params, next) => {
     const end = process.hrtime.bigint();
     const durationSeconds = Number(end - start) / 1e9;
 
-    dbQueryDuration.labels(model as string, action as string).observe(durationSeconds);
+    // Raw queries ($queryRaw, e.g. /readyz) have no model.
+    dbQueryDuration.labels(model ?? "raw", action).observe(durationSeconds);
   }
 });

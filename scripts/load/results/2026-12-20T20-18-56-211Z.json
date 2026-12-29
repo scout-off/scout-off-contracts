@@ -1,0 +1,60 @@
+{
+  "recordedAt": "2026-12-20T20:18:56.211Z",
+  "commit": "f16b9ca",
+  "hardware": {
+    "cpuModel": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "logicalCpus": 2,
+    "memoryGiB": 7.8,
+    "os": "Linux 6.8.0-1073-azure x64",
+    "node": "v24.22.2",
+    "docker": "2 CPUs, 8327012352 bytes, 29.9.2-2",
+    "note": "Load generator, backend and Postgres share this host."
+  },
+  "settings": {
+    "connections": 10,
+    "duration": 10,
+    "warmup": 2,
+    "dataset": {
+      "players": 10000,
+      "scouts": 10
+    },
+    "baseUrl": "http://127.0.0.1:3200"
+  },
+  "scenarios": {
+    "login": {
+      "title": "Full SEP-10 login (GET /auth → sign → POST /auth)",
+      "connections": 10,
+      "durationS": 11,
+      "requests": 0,
+      "throughputRps": 0,
+      "errorRate": 1,
+      "statusCodes": {},
+      "connectionErrors": 174860,
+      "timeouts": 0,
+      "latencyMs": {
+        "count": 0,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null
+      },
+      "legs": {
+        "GET /auth": {
+          "count": 0,
+          "p50": null,
+          "p95": null,
+          "p99": null,
+          "max": null
+        },
+        "POST /auth": {
+          "count": 0,
+          "p50": null,
+          "p95": null,
+          "p99": null,
+          "max": null
+        }
+      },
+      "operationsPerSec": 0
+    }
+  }
+}
