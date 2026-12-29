@@ -83,7 +83,7 @@ app.get("/readyz", async (_req: Request, res: Response) => {
   } finally {
     if (timer) clearTimeout(timer);
   }
-});
+}));
 
 // SEP-1 stellar.toml — how SEP-10 wallets discover WEB_AUTH_ENDPOINT and the
 // SIGNING_KEY that signs challenges. Public and unauthenticated; the CORS
@@ -159,10 +159,13 @@ app.use(pinoMiddleware);
 
 // Metrics endpoint must come before other routes to avoid being captured by request duration middleware
 app.use("/metrics", metricsAuthMiddleware);
-app.get("/metrics", async (req: Request, res: Response) => {
-  res.set("Content-Type", register.contentType);
-  res.send(await register.metrics());
-});
+app.get(
+  "/metrics",
+  asyncHandler(async (req: Request, res: Response) => {
+    res.set("Content-Type", register.contentType);
+    res.send(await register.metrics());
+  })
+);
 
 // Request duration tracking middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -593,7 +596,7 @@ app.get("/api/me", requireAuthAllowUnknown, async (req: Request, res: Response) 
 });
 
 // Player discovery endpoint — scouts only
-// GET /api/players?region=NG&position=FW&minLevel=2&cursor=...&limit=...
+// GET /api/players?region=NG&position=ST&minLevel=2&cursor=...&limit=...
 app.get(
   "/api/players",
   requireAuth,

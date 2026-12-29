@@ -58,7 +58,7 @@ export function refreshTokenTtlSeconds(role?: Role): number {
 }
 
 export async function issueSep10Token(
-  payload: Sep10TokenPayload,
+  payload: Sep10TokenPayload & { sid?: string },
   cfg: {
     signingKeys: SigningKeys | null;
     allowHs256Migration: boolean;
@@ -71,6 +71,7 @@ export async function issueSep10Token(
     sub: payload.sub,
     role: payload.role,
     ...(payload.scope ? { scope: payload.scope } : {}),
+    ...(payload.sid ? { sid: payload.sid } : {}),
   };
 
   if (signingKeys) {
@@ -251,23 +252,33 @@ export async function verifyChallengeTx(
  */
 export async function issueSession(account: string) {
   const role = await deriveRole(account);
-  const payload: Sep10TokenPayload & { scope?: string } =
-    role === "unknown"
-      ? { sub: account, role, scope: ONBOARDING_SCOPE }
-      : { sub: account, role };
-  const token = await issueSep10Token(payload, config);
-
+  const sessionId = uuidv4();
   const refreshToken = randomBytes(32).toString("base64url");
-  await prisma.refreshToken.create({
+  const now = new Date();
+
+  await prisma.session.create({
     data: {
-      tokenHash: sha256Hex(refreshToken),
+      id: sessionId,
       account,
-      expiresAt: new Date(Date.now() + refreshTokenTtlSeconds(role) * 1000),
+      refreshTokens: {
+        create: {
+          id: sha256Hex(refreshToken),
+          role,
+          createdAt: now,
+        },
+      },
     },
   });
 
+  const payload: Sep10TokenPayload & { scope?: string; sid?: string } =
+    role === "unknown"
+      ? { sub: account, role, scope: ONBOARDING_SCOPE, sid: sessionId }
+      : { sub: account, role, sid: sessionId };
+  const token = await issueSep10Token(payload, config);
+
   return {
     token,
+    accessToken: token,
     refreshToken,
     expiresIn: accessTokenTtlSeconds(),
     refreshExpiresIn: refreshTokenTtlSeconds(role),
