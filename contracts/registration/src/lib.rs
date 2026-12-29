@@ -2187,12 +2187,7 @@ impl RegistrationContract {
                     for player_id in ids.iter() {
                         local = local.saturating_add(1);
                         examined = examined.saturating_add(1);
-                        if env
-                            .storage()
-                            .persistent()
-                            .get::<DataKey, bool>(&DataKey::PlayerDeactivated(player_id))
-                            .unwrap_or(false)
-                        {
+                        if Self::is_excluded_from_discovery(&env, player_id) {
                             continue;
                         }
                         if let Ok(profile) = Self::load_player(&env, player_id) {
