@@ -45,7 +45,7 @@ impl RegStub {
     }
 
     pub fn version(env: Env) -> soroban_sdk::String {
-        soroban_sdk::String::from_str(&env, "2.0.0")
+        soroban_sdk::String::from_str(&env, "3.0.0")
     }
 
     pub fn initialize(env: Env, owner: Address) {

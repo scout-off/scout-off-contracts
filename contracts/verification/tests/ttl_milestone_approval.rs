@@ -93,7 +93,7 @@ fn test_commit_approved_milestone_extends_all_related_keys() {
     let vm = get_ttl(
         &env,
         &contract_id,
-        &DataKey::ValidatorMilestones(validator1.clone()),
+        &DataKey::ValidatorMilestonesShard(validator1.clone(), 0),
     );
     assert!(
         vm >= PERSISTENT_TTL_MAX - EPSILON,
@@ -157,7 +157,7 @@ fn test_commit_approved_milestone_extends_all_related_keys() {
     let vm2 = get_ttl(
         &env,
         &contract_id,
-        &DataKey::ValidatorMilestones(validator2.clone()),
+        &DataKey::ValidatorMilestonesShard(validator2.clone(), 0),
     );
     assert!(
         vm2 >= PERSISTENT_TTL_MAX - EPSILON,

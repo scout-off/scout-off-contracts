@@ -46,6 +46,15 @@
 #   auto-renew flags through their migration-window-gated admin seeders. It
 #   closes every migration window before returning, including on failure.
 #
+#   SHARDED INDEX RECHUNKING (issue #1037) — old deployments stored
+#   PlayersByLevelRegion, PlayersByLevel, ScoutContacts, PlayerContacts,
+#   ScoutTrialOffers and ValidatorMilestones as unbounded per-key Vecs. This
+#   script never reads or writes those raw flat-Vec keys: it exports the
+#   logical records through the OLD contracts' public getters and re-seeds them
+#   through admin_seed_player / admin_seed_contact / admin_seed_trial_offer /
+#   admin_seed_milestone on the NEW contracts, which rebuilds the sharded
+#   layout (*Meta + bounded 64-entry *Shard pages + *Pos entries) from scratch.
+#
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
@@ -524,7 +533,7 @@ while IFS= read -r scout; do
 done < <(jq -c '.[]' "$SCOUTS_EXPORT")
 
 # ===========================================================================
-# PART 8 — CONTACT RECORDS
+# PART 8 — CONTACT RECORDS / SHARDED CONTACT INDEXES (rechunked by seeders)
 # ===========================================================================
 echo "==> [8/10] Replaying contact records and reverse indexes..."
 CONTACT_EXPORT="$EXPORT_DIR/contacts-$TS.json"
@@ -545,7 +554,7 @@ while IFS= read -r scout; do
 done < <(jq -c '.[]' "$SCOUTS_EXPORT")
 
 # ===========================================================================
-# PART 9 — TRIAL OFFERS AND IN-FLIGHT ESCROWS
+# PART 9 — TRIAL OFFERS AND IN-FLIGHT ESCROWS / SHARDED TRIAL INDEX
 # ===========================================================================
 echo "==> [9/10] Replaying trial offers and escrow records..."
 TRIAL_EXPORT="$EXPORT_DIR/trial-offers-$TS.json"
@@ -570,9 +579,9 @@ while IFS= read -r player; do
 done < <(jq -c '.[]' "$PLAYERS_EXPORT")
 
 # ===========================================================================
-# PART 10 — CLOSE WINDOWS AND VERIFY READ-BACK
+# PART 10 — CLOSE WINDOWS AND VERIFY SHARDED-INDEX READ-BACK
 # ===========================================================================
-echo "==> [10/10] Closing migration windows and completing replay..."
+echo "==> [10/10] Closing migration windows and completing sharded-index replay..."
 if [[ "$DRY_RUN" -eq 0 ]]; then
   close_migration_windows
 fi
@@ -592,6 +601,7 @@ else
 fi
 echo "  Players    : $PLAYER_COUNT exported to $PLAYERS_EXPORT"
 echo "  Scouts     : $SCOUT_COUNT exported to $SCOUTS_EXPORT"
+echo "  Indexes    : sharded Meta/Shard/Pos entries rebuilt from exported records"
 echo ""
 echo "  Players and scouts were re-seeded on the new contract via"
 echo "  admin-only registration entrypoints (admin_seed_player /"

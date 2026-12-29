@@ -24,7 +24,7 @@ they request it.
 | Data | Contract | Key(s) | Treatment |
 |------|----------|--------|-----------|
 | Player profile (wallet, vitals, IPFS hashes) | `registration` | `Player(id)`, `PlayerByWallet(wallet)`, `PlayerLevel(id)`, `PlayerDeactivated(id)` | **Deleted** by `deregister_player` |
-| Player index membership | `registration` | `PlayerIndex`, `PlayersByLevel(level)`, `PlayersByLevelRegion(level, region)` | **Removed** by `deregister_player` |
+| Player index membership | `registration` | `PlayerIndex`, `PlayersByLevel*` sharded index, `PlayersByLevelRegion*` sharded index | **Removed** by `deregister_player` |
 | Progress level | `progress` | `PlayerLevel(id)` | **Deleted** by `purge_player_data` (final page) |
 | Progress history entries | `progress` | `HistoryEntry(id, idx)`, `HistoryPage(id, page)` | **Deleted** paged by `purge_player_data` |
 | History counter, Merkle root & frontier | `progress` | `HistoryCounter(id)`, `HistoryRoot(id)`, `HistoryVec(id)`, `HistoryFrontier(id)` | **Deleted** by `purge_player_data` (counter and frontier on the final page) |
@@ -32,7 +32,7 @@ they request it.
 | Milestones (description, evidence CID) | `verification` | `Milestone(id, idx)` | **Deleted** paged by `purge_player_data` |
 | Milestone disputes | `verification` | `MilestoneDispute(id, idx)`, `PlayerDisputes(id)` | **Deleted** by `purge_player_data` |
 | Milestone counter, player affiliations | `verification` | `MilestoneCounter(id)`, `PlayerAffiliations(id)` | **Deleted** by `purge_player_data` |
-| Scout contact records (keyed by player) | `scout_access` | `PlayerContacts(id)` | **Deleted** by `purge_player_data` |
+| Scout contact records (keyed by player) | `scout_access` | `PlayerContactsMeta/Shard/Pos(id, ...)` | **Deleted** by `purge_player_data` |
 | Trial offers and escrows | `scout_access` | `TrialOffer(id, idx)`, `TrialEscrow(id, idx)`, `TrialCounter(id)` | **Deleted** by `purge_player_data` (only after escrows are expired/refunded) |
 | Evidence access grants | `scout_access` | `EvidenceAccessGrant(id, scout)`, `EvidenceAccessGrantPage(id, page)`, `EvidenceAccessGrantCount(id)` | **Deleted** by `purge_player_data` |
 
@@ -119,7 +119,7 @@ and whether it is purged or retained during erasure, along with justification.
 | `OpenDisputeIndex` | verification | **Purged** | Global open dispute index; entries removed when disputes close |
 | `DisputeVote(player, idx, round, validator)` | verification | **Purged** | Individual jury vote; removed when dispute purged |
 | `DisputeVoteCount(player, idx, round)` | verification | **Purged** | Vote count index; removed when dispute purged |
-| `ValidatorMilestones(validator)` | verification | **Retained** | Validator-scoped index; player-specific entries kept for audit |
+| `ValidatorMilestonesMeta/Shard/Pos(validator)` | verification | **Retained** | Validator-scoped sharded index; player-specific entries kept for audit |
 | `EvidenceUsed(evidence_hash)` | verification | **Retained** | Global uniqueness check; evidence hash is not player-specific |
 | `ActiveDisputesCount` | verification | **Retained** | Global counter; not player-keyed |
 | `ActiveValidatorCount` | verification | **Retained** | Global counter; not player-keyed |
@@ -136,8 +136,8 @@ and whether it is purged or retained during erasure, along with justification.
 | `Player(player)` | registration | **Purged** | Full player profile; removed during deregistration |
 | `PlayerByWallet(player_wallet)` | registration | **Purged** | Wallet→player index; removed during deregistration |
 | `PlayerDeactivated(player)` | registration | **Purged** | Deactivation flag; removed during deregistration |
-| `PlayersByLevel(player)` | registration | **Purged** | Level index membership; removed during deregistration |
-| `PlayersByLevelRegion(player)` | registration | **Purged** | Level+region index membership; removed during deregistration |
+| `PlayersByLevelMeta/Shard/Pos(level, shard, player)` | registration | **Purged** | Level sharded index membership; removed during deregistration |
+| `PlayersByLevelRegionMeta/Shard/Pos(level, region, shard, player)` | registration | **Purged** | Level+region sharded index membership; removed during deregistration |
 
 ### Notes on retained keys
 

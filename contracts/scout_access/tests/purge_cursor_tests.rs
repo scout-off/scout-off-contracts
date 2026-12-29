@@ -57,7 +57,10 @@ fn setup() -> (Env, ScoutAccessContractClient<'static>) {
     env.as_contract(&id, || {
         let storage = env.storage().persistent();
         storage.set(&DataKey::TrialCounter(PLAYER), &TOTAL);
-        storage.set(&DataKey::PlayerContacts(PLAYER), &true);
+        storage.set(
+            &DataKey::PlayerContactsShard(PLAYER, 0),
+            &soroban_sdk::Vec::<Address>::new(&env),
+        );
         storage.set(&DataKey::EvidenceAccessGrantCount(PLAYER), &0u32);
     });
 
@@ -108,7 +111,7 @@ fn purge_rejects_wrong_stale_and_out_of_range_cursors_and_completes_normally() {
     env.as_contract(&client.address, || {
         let storage = env.storage().persistent();
         assert!(!storage.has(&DataKey::TrialCounter(PLAYER)));
-        assert!(!storage.has(&DataKey::PlayerContacts(PLAYER)));
+        assert!(!storage.has(&DataKey::PlayerContactsShard(PLAYER, 0)));
         assert!(!storage.has(&DataKey::EvidenceAccessGrantCount(PLAYER)));
         assert!(!storage.has(&DataKey::PurgeCursor(PLAYER)));
         for idx in 1..=TOTAL {

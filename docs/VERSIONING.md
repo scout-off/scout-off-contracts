@@ -10,7 +10,7 @@ ScoutChain contracts follow [Semantic Versioning 2.0.0](https://semver.org/) â€”
 | **MINOR** | Backward-compatible addition â€” new function, new event, new error code appended at end of enum |
 | **PATCH** | Backward-compatible fix â€” bug fix, gas optimisation, documentation update in source |
 
-The current workspace version of all four contracts is **v2.0.0**. Contract-specific
+The current workspace version of all four contracts is **v3.0.0**. Contract-specific
 releases in the Version History table may describe changes that were deployed to
 only one contract, but the shared workspace version remains the build-time value
 reported by every contract's `version()` function.
@@ -70,7 +70,7 @@ The upgrade procedure is implemented in `scripts/upgrade.sh` (see [DEPLOYMENT.md
 
 - [ ] Read all BREAKING CHANGES listed in the release notes for the target version
 - [ ] Snapshot current on-chain state that lives in **instance** storage (fee config, initialized flag, contract links) â€” these survive the WASM swap but must be re-verified
-- [ ] Check `version()` on all four contracts to confirm the baseline version before upgrade. Each contract should return the expected deployed workspace version (currently `2.0.0`, from `CARGO_PKG_VERSION`, with no `v` prefix).
+- [ ] Check `version()` on all four contracts to confirm the baseline version before upgrade. Each contract should return the expected deployed workspace version (currently `3.0.0`, from `CARGO_PKG_VERSION`, with no `v` prefix).
 - [ ] Run `cargo test --workspace` against the new code locally
 - [ ] Rehearse the upgrade locally with the storage-survival harness â€” **no testnet fees required.** For each contract it deploys v1, seeds representative state, calls `upgrade()`, and asserts every row of the "What survives an upgrade" table in `docs/DEPLOYMENT.md` (persistent state unchanged; instance `Initialized`/`Paused` flags intact; cross-contract links re-wirable), including the `verification` `AlreadyConfigured` re-wire quirk. Run:
   - `cargo test -p scoutchain-registration  --test upgrade_rehearsal`
@@ -150,6 +150,8 @@ When adding new entries to the Version History table:
 | v0.4.0 (verification) | 2026-08-19 | MAJOR | BREAKING: Added dispute-jury escalation for high-impact milestone disputes. `MilestoneDispute` grows with `impact_score`, `jury_required`, `quorum`, `votes_for`, `votes_against`, and `voting_deadline`; `set_jury_config`, `cast_dispute_vote`, and `tally_dispute` add the full jury flow, while low-impact disputes remain admin-resolved. Requires migration for existing stored disputes. |
 | v1.0.0 (verification) | 2026-08-19 | MAJOR | BREAKING: `revoke_validator` and `batch_revoke_validators` parameter lists changed â€” explicit `RevocationSeverity` enum replaces magic-string severity inference. Added for-cause cascade sweep (`run_cascade_sweep`, `continue_revocation_cascade`), `is_milestone_flagged`, `rereview_milestone`, `get_revocation_record`. New error codes 32 (`NotEligibleToReReview`) and 33 (`MilestoneNotFlagged`). New events: `milestone_flagged`, `milestone_flag_cleared`, `revocation_cascade_complete`, `revocation_cascade_continued`. See CHANGELOG.md and docs/VALIDATOR_REVOCATION_REREVIEW.md for full details. |
 | v1.1.0 (all) | 2026-08-20 | MINOR | Added unauthenticated scalar peer-address getters (issue #1116) for six of the platform's eight cross-contract wiring links (see `docs/WIRING_REGISTRY_DESIGN.md` for the full list); each returns `None` until configured and leaves the aggregate wiring-state APIs unchanged. |
+| v1.2.0 (all) | 2026-08-21 | MINOR | Added admin-only, idempotent migration-replay seed entrypoints (issue #1038): `admin_seed_history` (with Merkle-root verification gate) on `progress`; `admin_seed_milestone` and `admin_seed_dispute` on `verification`; `admin_seed_subscription`, `admin_seed_contact`, `admin_seed_trial_offer`, and `admin_seed_auto_renew` on `scout_access`. New error variants appended at the end of each enum; seed surface gated to a one-time migration window. No existing storage shape or non-migration write path changed. |
+| v3.0.0 (registration, scout_access, verification, shared-types) | 2026-12-22 | MAJOR | BREAKING storage-layout change implementing issue #1037: replaced unbounded per-key Vec indexes (PlayersByLevelRegion, PlayersByLevel, ScoutContacts, PlayerContacts, ScoutTrialOffers, ValidatorMilestones) with the shared bounded, paginated sharded index (ShardedIndexMeta / ShardedIndexPos in shared-types). Existing exported state is rechunked by replaying through admin_seed_* / normal entrypoints; scripts/replay-state.sh, scripts/migrate-contract.sh and docs/MIGRATION_GAPS.md row 15 document the migration path. Acknowledge with docs/breaking-change-ack-1037.md. |
 <!-- Template / Example for future entries: -->
 <!-- | v0.2.0 (verification) | YYYY-MM-DD | MINOR | Added batch verification helper functions | -->
 <!-- | v1.0.0 (all) | YYYY-MM-DD | MAJOR | BREAKING: Updated storage key layout across all contracts | -->
@@ -174,7 +176,7 @@ Bump `CODE_SCHEMA_VERSION` **only** when the storage *layout* changes:
 |--------|-------|
 | A new `DataKey` variant is added | **Yes** |
 | A stored field changes type or meaning | **Yes** |
-| A new entrypoint writes keys of its own | No — older readers ignore unknown keys |
+| A new entrypoint writes keys of its own | No ï¿½ older readers ignore unknown keys |
 | A new query function is added | No |
 | A fix that does not alter the layout | No |
 
@@ -193,17 +195,17 @@ stellar contract invoke --id $PROGRESS_CONTRACT_ID -- schema_version
 
 `migrate(target_version, max_items)` is admin-only, bounded, and resumable:
 
-- **Bounded** — it does at most `max_items` units of work per call, so a
+- **Bounded** ï¿½ it does at most `max_items` units of work per call, so a
   migration that cannot fit in one transaction can be spread across several.
-- **Resumable** — progress is recorded in `DataKey::MigrationCursor`, so a
+- **Resumable** ï¿½ progress is recorded in `DataKey::MigrationCursor`, so a
   repeated call continues rather than restarting.
-- **Idempotent** — calling it when storage is already at `target_version`
+- **Idempotent** ï¿½ calling it when storage is already at `target_version`
   reports `complete` and rewrites nothing, so a retried script is harmless.
-- **Refuses downgrades** — a target below the stored version returns
+- **Refuses downgrades** ï¿½ a target below the stored version returns
   `SchemaVersionTooNew` instead of discarding data the current code expects.
-- **Rejects unknown targets** — a target above `CODE_SCHEMA_VERSION` returns
+- **Rejects unknown targets** ï¿½ a target above `CODE_SCHEMA_VERSION` returns
   `UnknownSchemaTarget`.
-- **No-op on `max_items == 0`** — zero would otherwise advance the stored
+- **No-op on `max_items == 0`** ï¿½ zero would otherwise advance the stored
   version without doing any work, silently marking the migration complete.
 
 Each call that changes the version emits `schema_migrated(from, to)`.

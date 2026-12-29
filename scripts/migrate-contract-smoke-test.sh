@@ -154,8 +154,10 @@ stellar contract invoke --id "$OLD_REG_ID" --source smoke-player --network "$NET
 echo "==> Capturing BEFORE state (old contracts)..."
 BEFORE_VALIDATORS="$(stellar contract invoke --id "$OLD_VER_ID" --source smoke-admin --network "$NETWORK" -- get_validators | jq -S '.')"
 BEFORE_PLAYER_COUNT="$(stellar contract invoke --id "$OLD_REG_ID" --source smoke-admin --network "$NETWORK" -- get_player_count | tr -dc '0-9')"
+BEFORE_FILTER_IDS="$(stellar contract invoke --id "$OLD_REG_ID" --source smoke-admin --network "$NETWORK" -- filter_players --region EU --position ST --min_level Unverified --offset 0 --limit 50 | jq -S '[.profiles[].player_id]')"
 echo "    OLD validators   : $BEFORE_VALIDATORS"
 echo "    OLD player_count : $BEFORE_PLAYER_COUNT"
+echo "    OLD filter ids   : $BEFORE_FILTER_IDS"
 
 # ---------------------------------------------------------------------------
 # 6. Run the migration (non-interactive), then replay.
@@ -172,8 +174,10 @@ NEW_REG_ID="$(grep -E '^REGISTRATION_CONTRACT_ID=' .env.contracts | cut -d= -f2-
 echo "==> Capturing AFTER state (new contracts)..."
 AFTER_VALIDATORS="$(stellar contract invoke --id "$NEW_VER_ID" --source smoke-admin --network "$NETWORK" -- get_validators | jq -S '.')"
 AFTER_PLAYER_COUNT="$(stellar contract invoke --id "$NEW_REG_ID" --source smoke-admin --network "$NETWORK" -- get_player_count | tr -dc '0-9')"
+AFTER_FILTER_IDS="$(stellar contract invoke --id "$NEW_REG_ID" --source smoke-admin --network "$NETWORK" -- filter_players --region EU --position ST --min_level Unverified --offset 0 --limit 50 | jq -S '[.profiles[].player_id]')"
 echo "    NEW validators   : $AFTER_VALIDATORS"
 echo "    NEW player_count : $AFTER_PLAYER_COUNT"
+echo "    NEW filter ids   : $AFTER_FILTER_IDS"
 
 echo ""
 echo "=========================================================================="
@@ -196,6 +200,17 @@ if [ "${AFTER_PLAYER_COUNT:-0}" -eq "${BEFORE_PLAYER_COUNT:-0}" ]; then
   echo "  PASS: player count preserved across migration."
 else
   echo "  FAIL: player count changed (before=${BEFORE_PLAYER_COUNT:-0}, after=${AFTER_PLAYER_COUNT:-0})."
+  FAIL=1
+fi
+
+# The sharded level+region index must be rebuilt from the old export, so
+# filter_players on the NEW contract returns the exact same player IDs.
+if [ "$BEFORE_FILTER_IDS" = "$AFTER_FILTER_IDS" ]; then
+  echo "  PASS: sharded PlayersByLevelRegion index rebuilt from old export."
+else
+  echo "  FAIL: filter_players results differ after sharded-index replay."
+  echo "        before=$BEFORE_FILTER_IDS"
+  echo "        after =$AFTER_FILTER_IDS"
   FAIL=1
 fi
 
