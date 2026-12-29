@@ -145,7 +145,10 @@ export function decodeTokenExpiry(token: string): number | null {
  * The SDK derives the time bounds from the current server time
  * (`minTime = now`, `maxTime = now + config.sep10ChallengeTtlSeconds`).
  */
-export async function buildChallengeTx(account: string): Promise<string> {
+export async function buildChallengeTx(
+  account: string,
+  persist?: (tx: Prisma.TransactionClient) => Promise<void>
+): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
     sep10Config();
 

@@ -138,6 +138,23 @@ async function cleanupRevokedTokens(prisma: CleanupPrisma, now: Date): Promise<n
 }
 
 /**
+ * Delete revoked sessions older than the cleanup window.
+ * Session refresh tokens are removed by the ON DELETE CASCADE relation.
+ */
+async function cleanupSessions(): Promise<number> {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - SESSION_CLEANUP_DAYS);
+
+  const result = await prisma.session.deleteMany({
+    where: {
+      revokedAt: { lt: cutoff },
+    },
+  });
+
+  return result.count;
+}
+
+/**
  * Run all cleanup jobs and return summary of deleted rows.
  *
  * @param prisma Prisma client (or fake) to run against. Defaults to the app client.
@@ -150,6 +167,7 @@ export async function runCleanup(
   sep10Challenges: number;
   refreshTokens: number;
   revokedTokens: number;
+  sessions: number;
 }> {
   const sep10Challenges = await cleanupSep10Challenges(prisma, now);
   const refreshTokens = await cleanupRefreshTokens(prisma, now);
@@ -159,7 +177,13 @@ export async function runCleanup(
     sep10Challenges,
     refreshTokens,
     revokedTokens,
+    sessions,
   };
+}
+
+export interface CleanupJobHandle {
+  /** Stop the scheduled cleanup runs. */
+  stop(): void;
 }
 
 /**

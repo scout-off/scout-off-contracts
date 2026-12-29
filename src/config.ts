@@ -54,6 +54,8 @@ export interface Config {
   /** SEP-10 challenge lifetime in seconds (time bounds and DB expiry). */
   sep10ChallengeTtlSeconds: number;
   trustProxy: boolean;
+  /** Shared rate-limit store backend: "postgres" or "memory". */
+  rateLimitStore: "postgres" | "memory";
   getAuthIpLimit: number;
   getAuthAccountLimit: number;
   postAuthIpLimit: number;
