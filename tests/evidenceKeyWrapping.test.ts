@@ -3,6 +3,11 @@ import jwt from "jsonwebtoken";
 import request from "supertest";
 import { Keypair } from "@stellar/stellar-base";
 import sodium from "libsodium-wrappers";
+jest.mock("../src/db", () => ({
+  prisma: { revokedToken: { findUnique: jest.fn(async () => null) } },
+}));
+
+import { config } from "../src/config";
 import { createApp } from "../src/evidenceApp";
 import type { EvidenceDatabase } from "../src/routes/evidence";
 import {
@@ -10,7 +15,6 @@ import {
   encryptEvidenceDataKey,
 } from "../src/services/evidenceKeyCrypto";
 
-const jwtSecret = "evidence-test-secret";
 const masterKey = randomBytes(32);
 const playerId = "42";
 const milestoneIndex = "3";
@@ -74,12 +78,12 @@ function createHarness(options?: {
       hasEvidenceAccess: async () => grant,
     },
     masterKey,
-    jwtSecret,
-    isTokenRevoked: async () => false,
   });
 
   function token(sub: string, role: string, expiresIn = 3600) {
-    return jwt.sign({ sub, role }, jwtSecret, {
+    return jwt.sign({ sub, role }, config.jwtSecret, {
+      issuer: config.jwtIssuer,
+      audience: config.jwtAudience,
       algorithm: "HS256",
       jwtid: randomBytes(16).toString("hex"),
       expiresIn,

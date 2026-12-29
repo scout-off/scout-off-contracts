@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ScoutChain — post-deploy health check
 # Calls health() on every deployed contract and asserts initialized: true, paused: false.
-# Usage: ./scripts/health-check.sh [testnet|mainnet|local]
+# Usage: ./scripts/health-check.sh [testnet|mainnet|local] [--strict]
 # Requires .env.contracts to exist (written by deploy.sh).
 set -euo pipefail
 
@@ -18,6 +18,8 @@ for arg in "$@"; do
       ;;
   esac
 done
+# shellcheck source=scripts/network.sh disable=SC1091
+source "$(dirname "$0")/network.sh" "$NETWORK"
 # `stellar contract invoke` requires a --source-account even for read-only
 # calls. Any funded account works for a simulation-only read; callers set
 # STELLAR_SOURCE_ACCOUNT (an identity name or secret key), falling back to
@@ -71,6 +73,9 @@ try:
     init = d.get("initialized", False)
     paused = d.get("paused", False)
     # Field is absent on older deployments; treat absence as not paused.
+    # pay_to_contact_paused is meaningful only for scout_access; it is always
+    # false (N/A) elsewhere, so it never alerts for other contracts. Likewise
+    # migration_window_open is always false (N/A) for registration.
     pay_paused = bool(d.get("pay_to_contact_paused", False))
     mig_open = d.get("migration_window_open", False)
     

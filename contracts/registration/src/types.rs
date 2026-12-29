@@ -10,8 +10,6 @@ const MAX_MIGRATION_NONCES: u32 = 1024;
 /// search below finds it.
 /// Kept as a compact `&[[u8; 2]]` table so validation is a binary search
 /// costing well under 1 KB of WASM.
-// Not yet used by region/nationality validation (#1746 added the table).
-#[allow(dead_code)]
 pub const ISO_3166_ALPHA2: &[[u8; 2]] = &[
     *b"AD", *b"AE", *b"AF", *b"AG", *b"AI", *b"AL", *b"AM", *b"AO", *b"AQ", *b"AR", *b"AS", *b"AT",
     *b"AU", *b"AW", *b"AX", *b"AZ", *b"BA", *b"BB", *b"BD", *b"BE", *b"BF", *b"BG", *b"BH", *b"BI",
@@ -39,8 +37,6 @@ pub const ISO_3166_ALPHA2: &[[u8; 2]] = &[
 /// Returns `true` when `code` is a known ISO 3166-1 alpha-2 code (or an
 /// agreed exceptional code such as "XK"). Uses binary search over the sorted
 /// `ISO_3166_ALPHA2` table.
-// Not yet used by region/nationality validation (#1746 added the table).
-#[allow(dead_code)]
 pub fn is_valid_alpha2(code: &[u8; 2]) -> bool {
     ISO_3166_ALPHA2.binary_search(code).is_ok()
 }
@@ -277,6 +273,14 @@ pub enum DataKey {
     /// contracts only delete a player's data while this is set (or the player
     /// no longer exists).
     ErasurePending(u64),
+
+    // ── Player self-service visibility ──
+    /// Player-controlled discovery opt-out. Present (value `true`) only while
+    /// the player has hidden themselves via `set_profile_visibility(.., false)`;
+    /// removed when they un-hide and by `deregister_player`. Independent of the
+    /// admin-owned `PlayerDeactivated` flag: `filter_players` skips a player
+    /// when either flag is set.
+    PlayerHidden(u64),
 }
 
 /// Snapshot of the single cross-contract peer address pointer held by the

@@ -25,6 +25,12 @@ const logOutput: LogEntry[] = [];
 
 type LogFunction = (obj: unknown, ...args: unknown[]) => void;
 
+// Strip query strings (which may carry tokens) from URL-like strings.
+function stripQueryString(value: string): string {
+  const queryIndex = value.indexOf("?");
+  return queryIndex === -1 ? value : value.slice(0, queryIndex);
+}
+
 // Redact sensitive fields from log objects
 function redactSensitiveFields(obj: unknown): unknown {
   if (obj === null || typeof obj !== "object") {
@@ -52,6 +58,9 @@ function redactSensitiveFields(obj: unknown): unknown {
       // Redact sensitive fields
       if (sensitivePaths.includes(key)) {
         result[key] = "[REDACTED]";
+      } else if (typeof value === "string") {
+        // Never log query strings (e.g. ?token=...) in URL-like values.
+        result[key] = stripQueryString(value);
       } else {
         // Only recurse for non-sensitive primitive or object values
         // to avoid circular reference issues
@@ -135,6 +144,24 @@ const mockLogger: {
 
 // Export the captured logs for assertion
 export { logOutput, mockLogger };
+
+// Helper for tests asserting that no captured log entry contains a secret.
+export function getCapturedLogsAsString(): string {
+  return logOutput
+    .map((entry) =>
+      entry.args
+        .map((arg) => {
+          if (typeof arg === "string") return arg;
+          try {
+            return JSON.stringify(arg);
+          } catch {
+            return String(arg);
+          }
+        })
+        .join(" "),
+    )
+    .join("\n");
+}
 
 // Mock the logger module
 jest.mock("../src/logger", () => ({

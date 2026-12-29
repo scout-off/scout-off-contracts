@@ -1,3 +1,5 @@
+import { logger } from "./logger";
+
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 export function getShutdownTimeoutMs(): number {
@@ -27,6 +29,8 @@ export interface ShutdownOptions {
   timeoutMs?: number;
   exit?: (code: number) => void;
   log?: (message: string) => void;
+  /** Hooks run before the server stops accepting connections. */
+  beforeClose?: Array<() => void>;
 }
 
 let inProgress: Promise<void> | null = null;
@@ -60,11 +64,20 @@ async function runShutdown({
   timeoutMs = getShutdownTimeoutMs(),
   exit = (code: number) => process.exit(code),
   log = (message: string) => {
-    // eslint-disable-next-line no-console
-    console.log(message);
+    logger.info(message);
   },
+  beforeClose = [],
 }: ShutdownOptions): Promise<void> {
   log(`Received ${signal}, starting graceful shutdown...`);
+
+  for (const hook of beforeClose) {
+    try {
+      hook();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log(`Error in beforeClose hook: ${message}`);
+    }
+  }
 
   let timedOut = false;
   let closeFailed = false;

@@ -364,6 +364,32 @@ async function reconcilePlayers(pg, cfg, report) {
       );
     }
 
+    const hiddenResult = await invoke(
+      cfg.network,
+      cfg.source,
+      cfg.registrationId,
+      "is_player_hidden",
+      ["--player_id", key],
+    );
+    if (hiddenResult.ok) {
+      report.check(
+        "players",
+        key,
+        "hidden",
+        hiddenResult.value === true,
+        Boolean(dbRow.hidden),
+      );
+    } else {
+      report.add(
+        "players",
+        key,
+        "hidden",
+        "getter_failed",
+        dbRow.hidden,
+        hiddenResult.error,
+      );
+    }
+
     const levelResult = await invoke(
       cfg.network,
       cfg.source,

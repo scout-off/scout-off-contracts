@@ -236,6 +236,8 @@ pub enum VerificationError {
     /// `purge_player_data` was called but the registration contract is not
     /// wired or did not confirm a pending erasure for the player (#1807).
     ErasureNotAuthorized = 67,
+    // Code 68 is reserved: declared by #1996 for a duplicate seed surface that never compiled.
+    // Code 69 is reserved: declared by #1996 for a duplicate seed surface that never compiled.
 }
 
 impl AdminError for VerificationError {

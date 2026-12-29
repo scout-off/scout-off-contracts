@@ -125,7 +125,10 @@ impl Harness {
             Operation::RegisterPlayer => {
                 let wallet = Address::generate(&self.env);
                 let mut hashes = Vec::new(&self.env);
-                hashes.push_back(String::from_str(&self.env, "QmCID2"));
+                hashes.push_back(String::from_str(
+                    &self.env,
+                    "QmCiD2x111111111111111111111111111111111111111",
+                ));
                 let result = self.registration.try_register_player(
                     &wallet,
                     &PlayerVitals {

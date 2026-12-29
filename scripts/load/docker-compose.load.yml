@@ -1,0 +1,76 @@
+# Isolated stack for the backend load test (scripts/load/run.js).
+#
+# Runs Postgres 15 and the backend built from Dockerfile.backend under its own
+# compose project and on non-default host ports, so it never touches the dev
+# stack's data volume. No Stellar network is involved: SEP-10 challenges are
+# built and verified offline against the standalone passphrase.
+#
+#   docker compose -p scoutchain-load -f scripts/load/docker-compose.load.yml up -d --build --wait
+#
+# `npm run load` does this for you and tears the stack down afterwards.
+#
+# Variables (set by run.js; defaults are for manual use):
+#   LOAD_PG_PORT            host port for Postgres   (default 55432)
+#   LOAD_BACKEND_PORT       host port for the API    (default 3100)
+#   LOAD_JWT_SIGNING_KEYS   kid,PEM Ed25519 key (run.js generates one per run)
+#   LOAD_SEP10_SIGNING_SECRET  server SEP-10 secret (run.js generates one per run)
+
+name: scoutchain-load
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: scoutchain
+      POSTGRES_PASSWORD: scoutchain
+      POSTGRES_DB: scoutchain_load
+    ports:
+      - "127.0.0.1:${LOAD_PG_PORT:-55432}:5432"
+    # Migrations run once, in filename order, when the data directory is
+    # initialised. The data directory lives in the container (no volume), so
+    # `down` discards it and each run starts from a clean schema.
+    volumes:
+      - ../../migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scoutchain -d scoutchain_load"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "3000"
+      DATABASE_URL: postgresql://scoutchain:scoutchain@postgres:5432/scoutchain_load
+      # Production-shaped auth: EdDSA access tokens, no HS256 fallback.
+      JWT_SIGNING_KEYS: ${LOAD_JWT_SIGNING_KEYS:-}
+      SEP10_SIGNING_SECRET: ${LOAD_SEP10_SIGNING_SECRET:-}
+      # `custom` + the standalone passphrase: valid under NODE_ENV=production
+      # and unusable on any public network.
+      STELLAR_NETWORK: custom
+      NETWORK_PASSPHRASE: "Standalone Network ; February 2017"
+      HOME_DOMAIN: loadtest.scoutchain.internal
+      WEB_AUTH_DOMAIN: loadtest.scoutchain.internal
+      LOG_LEVEL: ${LOAD_LOG_LEVEL:-info}
+      # The cleanup job would add background DB load mid-run.
+      CLEANUP_INTERVAL_SECONDS: "0"
+      # All load comes from one IP and a small pool of accounts: raise every
+      # per-minute limit, as tests/setupEnv.ts does for the jest suites.
+      GET_AUTH_IP_LIMIT: "10000000"
+      GET_AUTH_ACCOUNT_LIMIT: "10000000"
+      POST_AUTH_IP_LIMIT: "10000000"
+      POST_AUTH_REFRESH_IP_LIMIT: "10000000"
+      ADMIN_IP_LIMIT: "10000000"
+    ports:
+      - "127.0.0.1:${LOAD_BACKEND_PORT:-3100}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s

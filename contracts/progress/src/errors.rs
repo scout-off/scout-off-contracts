@@ -111,6 +111,9 @@ pub enum ProgressError {
     /// `purge_player_data` was called but the registration contract is not
     /// wired or did not confirm a pending erasure for the player (#1807).
     ErasureNotAuthorized = 31,
+    // Code 32 is reserved: declared by #1996 for a duplicate seed surface that never compiled.
+    // Code 33 is reserved: declared by #1996 for a duplicate seed surface that never compiled.
+    // Code 34 is reserved: declared by #1996 for a duplicate seed surface that never compiled.
 }
 
 impl AdminError for ProgressError {
@@ -151,5 +154,6 @@ mod tests {
         assert_eq!(ProgressError::HistoryRootMissing as u32, 28);
         assert_eq!(ProgressError::InvalidPurgeCursor as u32, 29);
         assert_eq!(ProgressError::PlayerErased as u32, 30);
+        assert_eq!(ProgressError::ErasureNotAuthorized as u32, 31);
     }
 }

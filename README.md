@@ -160,13 +160,15 @@ The backend service provides REST endpoints for player discovery and authenticat
 - `POST /auth` — Submit signed challenge to receive access token
 - `POST /auth/refresh` — Refresh access token using refresh token
 
+The full contract for the auth API — request/response schemas, stable error codes (`challenge_expired`, `challenge_replayed`, `account_mismatch`, `bad_signature`, `invalid_challenge`, `invalid_refresh_token`) and bearer auth requirements — is the OpenAPI 3 spec in [`docs/openapi.yaml`](docs/openapi.yaml), served at `GET /openapi.json`. Responses are validated against it in `tests/openapi.test.ts`; lint it with `npm run lint:openapi`.
+
 #### Player Discovery (Scout-Only)
 
 - `GET /api/players?region=NG&position=ST&minLevel=2&cursor=...&limit=...` — Search players with filters and keyset pagination
   - Requires valid JWT with `scout` or `admin` role
   - Filters: `region` (ISO 3166-1 alpha-2 with optional ISO 3166-2 subdivision, e.g., `NG`, `NG-LA`), `position` (canonical codes: GK, CB, LB, RB, FB, DM, CM, AM, LM, RM, LW, RW, W, ST, CF, SS, WB, SW), `minLevel` (0-3)
   - Pagination: opaque `cursor` for keyset pagination, `limit` (1-50, default 20)
-  - Tier visibility: wallet and IPFS hashes omitted for under-tier scouts
+  - Tier visibility: players above the scout's tier are not returned (`GET /api/players/:playerId` answers 404); scouts without an active subscription never receive wallets or IPFS hashes
   - Deactivated/erased players are excluded
 - `GET /api/players/:playerId` — Get single player profile
   - Accessible to the player themselves (full data), scouts (tier-gated), or admins (full data)
@@ -207,7 +209,8 @@ Each tier controls which player progress levels a scout can view and what action
 - `initialize(admin, platform_token, fee_config)` — One-time contract setup
 - `update_fee_config(fee_config)` — Adjust subscription and contact fee rates immediately, no delay (admin only)
 - `propose_fee_config(fee_config)` / `activate_fee_config()` — Propose a new fee configuration; increases require a 7-day timelock before `activate_fee_config` takes effect, while pure decreases activate immediately (admin only)
-- `withdraw_fees(to)` — Withdraw accumulated platform fees (admin only)
+- `withdraw_fees(to)` — Withdraw all accumulated platform fees (admin only)
+- `withdraw_fees_amount(to, amount)` — Withdraw exactly `amount` stroops of accumulated fees, leaving the rest in the contract (admin only)
 - `pause_contract()` / `unpause_contract()` — Emergency circuit breaker (admin only)
 - `propose_admin(new_admin)` / `accept_admin()` — Rotate each contract's admin after the new address proves control
 - `verify_scout(scout_id)` — Mark a scout profile as verified, gating Sybil-resistant discovery (admin only)
@@ -361,7 +364,7 @@ sequenceDiagram
 
 1. **Tamper-Proof History — independently verifiable, not just asserted**: Every milestone approval is an immutable on-chain transaction, and the progress contract additionally maintains a cryptographic Merkle commitment (`get_progress_root`) over each player's full history. Any caller — a light client, an off-chain indexer, a dispute-resolution process — can call `verify_history_proof` to check that a specific historical entry is genuinely part of the on-chain record, entirely on-chain, without trusting whichever Soroban RPC node served the query. See [Merkle history commitment](docs/CONTRACT_REFERENCE.md#merkle-history-commitment) for the construction.
 2. **Authorized Validators Only**: Only admin-registered validators can approve milestones, preventing self-reported fake stats
-3. **Atomic Fee Settlement**: Scout contact fees and token transfers settle in a single transaction. Every token-transfer call site (`subscribe`, `pay_to_contact`, `log_trial_offer` escrow, `confirm_trial_offer` expiry-refund, `withdraw_fees`, `refund_subscription`) is enumerated and proven atomic in [`contracts/scout_access/tests/atomic_fee_settlement.rs`](contracts/scout_access/tests/atomic_fee_settlement.rs) — if the XLM transfer fails, no storage mutation from that function persists.
+3. **Atomic Fee Settlement**: Scout contact fees and token transfers settle in a single transaction. Every token-transfer call site (`subscribe`, `pay_to_contact`, `log_trial_offer` escrow, `confirm_trial_offer` expiry-refund, `withdraw_fees` / `withdraw_fees_amount`, `refund_subscription`) is enumerated and proven atomic in [`contracts/scout_access/tests/atomic_fee_settlement.rs`](contracts/scout_access/tests/atomic_fee_settlement.rs) — if the XLM transfer fails, no storage mutation from that function persists.
 4. **Authorization Checks**: All state-changing operations require proper Stellar account authorization
 5. **Overflow Protection**: Safe arithmetic throughout all fee calculations
 6. **Circuit Breaker**: Admin can pause the contract in an emergency without losing state
@@ -569,7 +572,7 @@ Both session-issuing endpoints — `POST /auth` (SEP-10 login) and `POST /auth/r
 | Field | Description |
 |-------|-------------|
 | `token` | Access token to send as `Authorization: Bearer <token>` on API calls |
-| `refreshToken` | Token to exchange at `POST /auth/refresh` for a new session |
+| `refreshToken` | Token to exchange at `POST /auth/refresh` for a new session. Omitted when `REFRESH_TOKEN_TRANSPORT=cookie`: the token is then set as an `HttpOnly` `sc_rt` cookie instead (see [docs/BACKEND_AUTH.md](docs/BACKEND_AUTH.md#refresh-token-transport-body-vs-cookie)) |
 | `expiresIn` | Access-token lifetime in seconds |
 | `refreshExpiresIn` | Refresh-token lifetime in seconds (default 7 days, configurable via `REFRESH_TOKEN_TTL_SECONDS`) |
 
@@ -803,7 +806,7 @@ Each contract defines its own error enum. The same numeric code can mean differe
 | 10 | `Unauthorized` | Wrong account for a privileged operation | Confirm you are using the correct Stellar account |
 | 11 | `Overflow` | Counter or fee arithmetic overflowed | Use amounts within safe range |
 | 12 | `ScoutNotFound` | Invalid `scout_id` | Verify the `scout_id` from the registration transaction |
-| 13 | `InvalidInput` | Field too long, bad hash count, or empty value | Check field length limits in the function docs |
+| 13 | `InvalidInput` | Field too long, bad hash count, invalid or duplicate content hash (CID), or empty value | Check field length limits in the function docs; every `ipfs_hashes` entry must be a distinct CIDv0 (`Qm…`) or CIDv1 base32 (`baf…`) |
 | 14 | `PendingAdminNotSet` | `accept_admin` called without a proposal | Call `propose_admin` first |
 | 15 | `PlayerCapReached` | Player registration cap reached | Hard stop; no retry — the platform is full |
 | 16 | `RegistrationCooldown` | Caller attempted to register again before the cooldown period elapsed | Wait for the cooldown window to pass, then retry |
@@ -1026,4 +1029,6 @@ Quick checklist:
 
 ## Wallet login (SEP-10)
 
-Wallets discover the server key and auth endpoint at /.well-known/stellar.toml, request a challenge with GET /auth, and submit the signed challenge with POST /auth. Multisig accounts are verified against their medium threshold, and client_domain wallet attribution is supported. Full flow, error codes and config: [docs/SEP10_WALLET_LOGIN.md](docs/SEP10_WALLET_LOGIN.md).
+Wallets discover the signing key and auth endpoint at `/.well-known/stellar.toml`, request a challenge with `GET /auth?account=G…`, sign it, and submit it with `POST /auth`, which returns an access token and a refresh token. `POST /auth/refresh` rotates them. Only single-signer (master key) accounts are supported for now. Full flow, error codes and config: [docs/BACKEND_AUTH.md](docs/BACKEND_AUTH.md) and [docs/AUTH_SESSIONS.md](docs/AUTH_SESSIONS.md).
+
+Not yet supported: multisig accounts ([#2006](https://github.com/scout-off/scout-off-contracts/issues/2006)) and client_domain attribution ([#2005](https://github.com/scout-off/scout-off-contracts/issues/2005)).
