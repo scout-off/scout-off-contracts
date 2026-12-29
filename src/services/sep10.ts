@@ -58,7 +58,7 @@ export function refreshTokenTtlSeconds(role?: Role): number {
 }
 
 export async function issueSep10Token(
-  payload: Sep10TokenPayload & { sid?: string },
+  payload: Sep10TokenPayload,
   cfg: {
     signingKeys: SigningKeys | null;
     allowHs256Migration: boolean;
@@ -71,7 +71,6 @@ export async function issueSep10Token(
     sub: payload.sub,
     role: payload.role,
     ...(payload.scope ? { scope: payload.scope } : {}),
-    ...(payload.sid ? { sid: payload.sid } : {}),
   };
 
   if (signingKeys) {
@@ -146,10 +145,7 @@ export function decodeTokenExpiry(token: string): number | null {
  * The SDK derives the time bounds from the current server time
  * (`minTime = now`, `maxTime = now + config.sep10ChallengeTtlSeconds`).
  */
-export async function buildChallengeTx(
-  account: string,
-  persist?: (tx: Prisma.TransactionClient) => Promise<void>
-): Promise<string> {
+export async function buildChallengeTx(account: string): Promise<string> {
   const { serverKeypair, homeDomain, webAuthDomain, networkPassphrase } =
     sep10Config();
 
@@ -252,33 +248,23 @@ export async function verifyChallengeTx(
  */
 export async function issueSession(account: string) {
   const role = await deriveRole(account);
-  const sessionId = uuidv4();
-  const refreshToken = randomBytes(32).toString("base64url");
-  const now = new Date();
+  const payload: Sep10TokenPayload & { scope?: string } =
+    role === "unknown"
+      ? { sub: account, role, scope: ONBOARDING_SCOPE }
+      : { sub: account, role };
+  const token = await issueSep10Token(payload, config);
 
-  await prisma.session.create({
+  const refreshToken = randomBytes(32).toString("base64url");
+  await prisma.refreshToken.create({
     data: {
-      id: sessionId,
+      tokenHash: sha256Hex(refreshToken),
       account,
-      refreshTokens: {
-        create: {
-          id: sha256Hex(refreshToken),
-          role,
-          createdAt: now,
-        },
-      },
+      expiresAt: new Date(Date.now() + refreshTokenTtlSeconds(role) * 1000),
     },
   });
 
-  const payload: Sep10TokenPayload & { scope?: string; sid?: string } =
-    role === "unknown"
-      ? { sub: account, role, scope: ONBOARDING_SCOPE, sid: sessionId }
-      : { sub: account, role, sid: sessionId };
-  const token = await issueSep10Token(payload, config);
-
   return {
     token,
-    accessToken: token,
     refreshToken,
     expiresIn: accessTokenTtlSeconds(),
     refreshExpiresIn: refreshTokenTtlSeconds(role),

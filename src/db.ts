@@ -57,9 +57,10 @@ const queryMetricsExtension = Prisma.defineExtension({
         const end = process.hrtime.bigint();
         const durationSeconds = Number(end - start) / 1e9;
 
-    // Raw queries ($queryRaw, e.g. /readyz) have no model.
-    dbQueryDuration.labels(model ?? "raw", action).observe(durationSeconds);
-  }
+        dbQueryDuration.labels(labels.model, labels.action).observe(durationSeconds);
+      });
+    },
+  },
 });
 
 // Single shared Prisma client instance used across the entire application.

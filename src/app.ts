@@ -30,6 +30,7 @@ import { buildJwks } from "./jwks";
 import { listPlayers, getPlayer } from "./services/players";
 import { getMe } from "./services/me";
 import { applyHttpHardening } from "./httpHardening";
+import { asyncHandler } from "./http/asyncHandler";
 import { buildStellarToml, STELLAR_TOML_PATH } from "./stellarToml";
 import {
   checkCookieCsrf,
@@ -83,7 +84,7 @@ app.get("/readyz", async (_req: Request, res: Response) => {
   } finally {
     if (timer) clearTimeout(timer);
   }
-}));
+});
 
 // SEP-1 stellar.toml — how SEP-10 wallets discover WEB_AUTH_ENDPOINT and the
 // SIGNING_KEY that signs challenges. Public and unauthenticated; the CORS
