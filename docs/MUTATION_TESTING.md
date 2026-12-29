@@ -101,39 +101,26 @@ cargo mutants --config mutants.toml --in-place
 
 ## Baseline Results
 
-*Note: Baseline results will be populated after the initial run. Update this section with actual numbers.*
+`BASELINE_MISSED` in `.github/workflows/mutation-testing.yml` is **5**. It counts only
+equivalent mutants: changes that cannot alter behaviour, so no test can catch them. Any
+other missed mutant needs a test, not a higher baseline.
 
-### Scout Access (contracts/scout_access/src/lib.rs)
+| File | Missed baseline |
+|------|-----------------|
+| `contracts/scout_access/src/lib.rs` | 5 |
+| `contracts/shared-types/src/lib.rs` | 0 |
 
-| Category | Count |
-|----------|-------|
-| Caught   | TBD   |
-| Missed   | TBD   |
-| Unviable | TBD   |
-| Timeout  | TBD   |
+### Equivalent mutants
 
-### Shared Types (contracts/shared-types/src/lib.rs)
+All are in `contracts/scout_access/src/lib.rs`.
 
-| Category | Count |
-|----------|-------|
-| Caught   | TBD   |
-| Missed   | TBD   |
-| Unviable | TBD   |
-| Timeout  | TBD   |
-
-### Missed Mutants Analysis
-
-*Document each missed mutant in payment/escrow paths with either:*
-- *A test that kills it (with PR reference)*
-- *Justification for why it is equivalent (e.g., unreachable code, redundant check)*
-
-#### Scout Access - Payment/Escrow Functions
-
-*To be populated after initial run*
-
-#### Shared Types - Safe Math Helpers
-
-*To be populated after initial run*
+| Function | Mutation | Why it is equivalent |
+|----------|----------|----------------------|
+| `validate_fee_config` | minimum check: `pro < MIN \|\| elite < MIN` to `&&` | If only one of them is below the minimum while `basic` is not, the tiers are out of order, and the ordering check returns the same error. |
+| `validate_fee_config` | maximum check: `basic > MAX \|\| pro > MAX` to `&&` | If only one of them is above the maximum while `elite` is not, the tiers are out of order, and the ordering check returns the same error. |
+| `get_expiring_subscriptions` | outer loop: `results.len() < effective_limit` to `<=` | The inner loop has the same limit, so extra day buckets add no results. |
+| `get_trial_offers_page` | `pos < total` to `<=` | The extra step reads trial index 0. Indices are 1-based, so nothing is found and the entry is skipped. |
+| `purge_player_data` | escrow check: `(start + 1)..=end` to `(start * 1)..=end` | The extra index is 0 or the last one of the previous page, whose escrow is already removed. |
 
 ## CI Integration
 

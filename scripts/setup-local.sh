@@ -61,11 +61,11 @@ if ! stellar keys address "$IDENTITY" >/dev/null 2>&1; then
 fi
 
 # `keys generate --fund` swallows errors; fund separately and retry since
-# friendbot can lag behind the RPC endpoint.
+# friendbot can lag minutes behind the RPC endpoint on slow CI runners.
 funded=0
-for i in $(seq 1 30); do
+for i in $(seq 1 90); do
   if stellar keys fund "$IDENTITY" --network local; then funded=1; break; fi
-  echo "Friendbot not ready yet, retrying (${i}/30)..."
+  echo "Friendbot not ready yet, retrying (${i}/90)..."
   sleep 2
 done
 [[ $funded -eq 1 ]] || { echo "ERROR: unable to fund $IDENTITY" >&2; exit 1; }
