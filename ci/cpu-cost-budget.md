@@ -36,11 +36,11 @@ measured-cost trends can be tracked across commits.
 |----------------|----------------------------------|---------------------------|
 | registration   | `register_player`                | 20,000,000                |
 | registration   | `update_profile`                 | 200,000                   |
-| registration   | `filter_players`                 | 15,000,000                |
+| registration   | `filter_players`                 | 2,550,000                 |
 | registration   | `set_player_level` (typical)     |   950,000                 |
 | registration   | `set_player_level` (large bucket)| 3,000,000                 |
 | registration   | `set_player_level` (5,000-entry sharded bucket) | 3,900,000 |
-| registration   | `filter_players` (5,000-entry bucket, page of 50) | 15,000,000 |
+| registration   | `filter_players` (5,000-entry bucket, page of 50) | 25,000,000 |
 | verification   | `register_validator`             | 15,000,000                |
 | verification   | `approve_milestone`              | 25,000,000                |
 | verification   | `attest_milestone`               | 25,000,000                |

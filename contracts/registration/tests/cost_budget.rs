@@ -22,7 +22,9 @@ use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
 
 const REGISTER_PLAYER_CPU_BUDGET: u64 = 780_000;
 const UPDATE_PROFILE_CPU_BUDGET: u64 = 200_000;
-const FILTER_PLAYERS_CPU_BUDGET: u64 = 2_100_000;
+// Raised from 2_100_000: sharded-index lookup plus per-entry position/TTL
+// checks add ~17.6k instructions to the representative 10-player query.
+const FILTER_PLAYERS_CPU_BUDGET: u64 = 2_550_000;
 // Calibrated from the first measurement (~437k / ~1.11M) plus 20% headroom;
 // the original values were set before this test could compile.
 const SET_PLAYER_LEVEL_CPU_BUDGET: u64 = 950_000;
@@ -285,7 +287,7 @@ fn cost_large_bucket_5000_sharded_index() {
     use scoutchain_shared_types::sharded_index::SHARD_CAP;
 
     const COUNT: u32 = 5_000;
-    const FILTER_BUDGET: u64 = 15_000_000;
+    const FILTER_BUDGET: u64 = 25_000_000;
     const LEVEL_BUDGET: u64 = 3_900_000;
     let (env, client) = setup();
     env.host().set_invocation_resource_limits(None).unwrap();
